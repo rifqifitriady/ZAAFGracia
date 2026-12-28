@@ -46,8 +46,9 @@ pub(crate) struct Effective<'a> {
     pub host: Option<&'a str>,
 }
 
-/// The facts of a 304 the upstream sent to a revalidation, copied before
-/// Pingora merges it into the stored head.
+/// The facts of a 304 the upstream sent to a revalidation, as the route's
+/// response header modifier left them, copied before Pingora merges it into
+/// the stored head.
 #[derive(Debug, Clone)]
 pub(crate) struct Raw304 {
     head: ResponseHeader,
@@ -351,12 +352,26 @@ pub(crate) fn hit_filter(cctx: &CacheCtx, is_fresh: bool) -> Option<ForcedFreshn
     (!is_fresh && cctx.head_request).then_some(ForcedFreshness::ForceMiss)
 }
 
-/// Called from `upstream_response_filter` for every upstream head: a 304 is
-/// copied before Pingora merges it into the stored head.
-pub(crate) fn note_upstream_head(head: &ResponseHeader, cctx: &mut CacheCtx) {
+/// A 304 is copied before Pingora merges it into the stored head (the merge
+/// takes only a few of its headers; the decision needs the rest).
+fn note_upstream_head(head: &ResponseHeader, cctx: &mut CacheCtx) {
     if cctx.enabled && head.status.as_u16() == 304 {
         cctx.raw_304 = Some(Raw304 { head: head.clone() });
     }
+}
+
+/// Called from `upstream_response_filter` for every upstream head, once: the
+/// route's response header modifier runs here, and a 304 is copied after it,
+/// so the revalidation is judged on the head an operator steered, as a 200
+/// is, and the modifier is never applied to the copy again.
+pub(crate) fn upstream_head(
+    route: &CompiledRoute,
+    head: &mut ResponseHeader,
+    cctx: &mut CacheCtx,
+) -> Result<()> {
+    crate::rewrite::apply_response(route, head)?;
+    note_upstream_head(head, cctx);
+    Ok(())
 }
 
 /// Called from `response_filter` with the head the client gets: a hit carries
@@ -396,12 +411,7 @@ pub(crate) fn response_filter(
                 // Pingora serves the stored body once and leaves the old
                 // entry; the next request must be a plain miss, not another
                 // revalidation.
-                if let Some(runtime) = route::runtime() {
-                    use pingora::cache::key::CacheHashKey;
-                    runtime
-                        .store
-                        .remove(&session.cache.cache_key().combined_bin());
-                }
+                drop_stale_entry(session, cctx);
                 RespCacheable::Uncacheable(NoCacheReason::Custom(
                     NotStored::Uncacheable304.as_str(),
                 ))
@@ -427,10 +437,32 @@ pub(crate) fn response_filter(
         }
         Err(reason) => {
             cctx.not_stored = Some(reason);
+            if reason.retires_stale_entry(resp.status.as_u16()) {
+                drop_stale_entry(session, cctx);
+            }
             Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
                 reason.as_str(),
             )))
         }
+    }
+}
+
+/// Removes the entry a request found stale, when the origin's answer shows it
+/// is no longer the resource's answer, so the next request is a plain miss
+/// instead of another revalidation. Does nothing for a request that did not
+/// find a stale entry.
+fn drop_stale_entry(session: &Session, cctx: &CacheCtx) {
+    use pingora::cache::key::CacheHashKey;
+    if cctx.entered != Some(Entered::Stale) {
+        return;
+    }
+    let store = cctx
+        .account
+        .as_ref()
+        .map(|account| account.store())
+        .or_else(|| route::runtime().map(|runtime| runtime.store));
+    if let Some(store) = store {
+        store.remove(&session.cache.cache_key().combined_bin());
     }
 }
 
@@ -462,8 +494,8 @@ fn meta_for(
 }
 
 /// A 304 to a revalidation (design section 7.4). `resp` is the stored head
-/// with the few headers Pingora merges; the decision is made from the raw
-/// 304. `None`: the 304 may not refresh the entry. The meta returned is a
+/// with the few headers Pingora merges; the decision is made from the copy of
+/// the 304 taken after the route's response header modifier. `None`: the 304 may not refresh the entry. The meta returned is a
 /// new one; Pingora merges the extensions of the meta it read (the entry
 /// sequence `update_meta` checks) into it before it calls the storage.
 fn revalidated(
@@ -499,6 +531,9 @@ pub(crate) fn body_chunk(session: &mut Session, body: &Option<Bytes>, cctx: &mut
     if let Err(reason) = account.charge(chunk.len()) {
         cctx.not_stored = Some(reason);
         cctx.storing = false;
+        if reason.retires_stale_entry(0) {
+            drop_stale_entry(session, cctx);
+        }
         let no_cache = match reason {
             NotStored::TooLargeStreamed => NoCacheReason::ResponseTooLarge,
             other => NoCacheReason::Custom(other.as_str()),
@@ -600,7 +635,7 @@ mod tests {
     use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
     use pingora::cache::trace::Span;
     use pingora::cache::{HitStatus, HttpCache};
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::super::key::{BR, GZIP, STAR};
     use super::super::store::Limits;
@@ -682,10 +717,18 @@ mod tests {
     }
 
     fn compiled() -> CompiledConfig {
-        let doc: Value = serde_json::from_str(include_str!(
+        compiled_with(None)
+    }
+
+    /// The example route with `filters` on it, when given.
+    fn compiled_with(filters: Option<Value>) -> CompiledConfig {
+        let mut doc: Value = serde_json::from_str(include_str!(
             "../../../../examples/standalone/gateway-cache.json"
         ))
         .unwrap();
+        if let Some(filters) = filters {
+            doc["spec"]["routes"][0]["filters"] = filters;
+        }
         let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
         compile_config(native, &CompileContext::standalone()).unwrap()
     }
@@ -1126,7 +1169,18 @@ mod tests {
         }
 
         fn with_store(edit: impl FnOnce(&mut CompiledCacheStore)) -> Self {
-            let mut config = compiled();
+            Self::built(None, edit)
+        }
+
+        /// The route carries a response header modifier.
+        fn with_modifier(modifier: Value) -> Self {
+            let mut modifier = modifier;
+            modifier["type"] = json!("response_header_modifier");
+            Self::built(Some(json!([modifier])), |_| {})
+        }
+
+        fn built(filters: Option<Value>, edit: impl FnOnce(&mut CompiledCacheStore)) -> Self {
+            let mut config = compiled_with(filters);
             let mut store = config.cache_store.take().unwrap();
             edit(&mut store);
             let runtime = CacheRuntime::leaked(&store);
@@ -1681,5 +1735,353 @@ mod tests {
         ));
         assert!(cctx.raw_304.is_none());
         assert_eq!(cctx.not_stored, None);
+    }
+
+    /// What Pingora does with an upstream 304 for a stale entry: the head goes
+    /// through the upstream response filter, is merged into the stored head,
+    /// the cache filter judges the merge, and the verdict is carried out.
+    struct Revalidation {
+        session: Session,
+        _client: DuplexStream,
+        cctx: CacheCtx,
+        upstream: ResponseHeader,
+        refreshed: bool,
+    }
+
+    async fn revalidate(fx: &Fixture, path: &str, mut upstream: ResponseHeader) -> Revalidation {
+        let (mut session, client) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Expired).await;
+        upstream_head(fx.route(), &mut upstream, &mut cctx).unwrap();
+        let merged = session.cache.revalidate_merge_header(&upstream);
+        let refreshed =
+            match response_filter(&session, &merged, fx.cache(), &mut cctx, SystemTime::now())
+                .unwrap()
+            {
+                RespCacheable::Cacheable(meta) => {
+                    assert!(session.cache.revalidate_cache_meta(meta).await.unwrap());
+                    true
+                }
+                RespCacheable::Uncacheable(reason) => {
+                    session.cache.response_became_uncacheable(reason);
+                    session.cache.revalidate_uncacheable(merged, reason);
+                    false
+                }
+            };
+        Revalidation {
+            session,
+            _client: client,
+            cctx,
+            upstream,
+            refreshed,
+        }
+    }
+
+    /// The entry the store holds for the key of `session`.
+    async fn stored_meta(fx: &Fixture, session: &Session) -> Option<CacheMeta> {
+        use pingora::cache::storage::Storage;
+        fx.store()
+            .lookup(session.cache.cache_key(), &Span::inactive().handle())
+            .await
+            .unwrap()
+            .map(|(meta, _)| meta)
+    }
+
+    fn public_for_a_minute() -> Value {
+        json!({ "set": [{ "name": "cache-control", "value": "public, max-age=60" }] })
+    }
+
+    #[tokio::test]
+    async fn a_304_the_modifier_made_storable_refreshes_the_entry() {
+        let fx = Fixture::with_modifier(public_for_a_minute());
+        stale_entry(&fx, "/m", Duration::ZERO).await;
+        let raw = head(304, &[("cache-control", "private"), ("etag", "\"v1\"")]);
+        let r = revalidate(&fx, "/m", raw).await;
+        assert!(
+            r.refreshed,
+            "the modifier steers the 304 as it steers a 200"
+        );
+        assert_eq!(r.cctx.not_stored, None);
+        assert_eq!(fx.store().entries(), 1);
+        let meta = stored_meta(&fx, &r.session).await.expect("the entry stays");
+        assert!(meta.is_fresh(SystemTime::now()));
+    }
+
+    #[tokio::test]
+    async fn a_304_without_a_modifier_is_judged_as_the_upstream_sent_it() {
+        let fx = Fixture::new();
+        stale_entry(&fx, "/p", Duration::ZERO).await;
+        let r = revalidate(
+            &fx,
+            "/p",
+            head(304, &[("cache-control", "private"), ("etag", "\"v1\"")]),
+        )
+        .await;
+        assert!(!r.refreshed);
+        assert_eq!(r.cctx.not_stored, Some(NotStored::Uncacheable304));
+
+        stale_entry(&fx, "/q", Duration::ZERO).await;
+        let r = revalidate(&fx, "/q", head(304, &[("etag", "\"v1\"")])).await;
+        assert!(r.refreshed);
+        assert_eq!(r.cctx.not_stored, None);
+    }
+
+    #[tokio::test]
+    async fn a_304_that_may_not_refresh_takes_its_entry_away() {
+        let fx = Fixture::new();
+        stale_entry(&fx, "/gone", Duration::ZERO).await;
+        assert_eq!(fx.store().entries(), 1);
+        let r = revalidate(&fx, "/gone", head(304, &[("set-cookie", "a=b")])).await;
+        assert!(!r.refreshed);
+        assert_eq!(fx.store().entries(), 0);
+        let (mut next, _c) = get_session("/gone").await;
+        let mut cctx = CacheCtx::default();
+        start(&fx, &mut next, &mut cctx);
+        assert!(next.cache.cache_lookup().await.unwrap().is_none());
+        // The miss holds the fill lock; the request ends here.
+        next.cache.disable(NoCacheReason::Custom("test"));
+    }
+
+    #[tokio::test]
+    async fn the_modifier_runs_once_and_the_client_gets_its_result_once() {
+        let fx = Fixture::with_modifier(json!({
+            "set": [{ "name": "cache-control", "value": "public, max-age=60" }],
+            "add": [{ "name": "x-tier", "value": "edge" }],
+        }));
+        stale_entry(&fx, "/once", Duration::ZERO).await;
+        let raw = head(304, &[("x-tier", "origin"), ("etag", "\"v1\"")]);
+        let r = revalidate(&fx, "/once", raw).await;
+        let values = |head: &ResponseHeader, name: &str| -> Vec<String> {
+            head.headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(values(&r.upstream, "x-tier"), ["origin", "edge"]);
+        assert_eq!(values(&r.upstream, "cache-control"), ["public, max-age=60"]);
+        // The decision was made from that very head, not from a second pass.
+        assert!(r.cctx.raw_304.is_none(), "the copy was used up");
+        assert!(r.refreshed);
+        // What the client is sent next is the stored head.
+        let stored = stored_meta(&fx, &r.session).await.expect("the entry stays");
+        assert_eq!(
+            values(stored.response_header(), "cache-control"),
+            ["public, max-age=60"]
+        );
+    }
+
+    #[test]
+    fn the_copy_of_a_304_is_the_head_after_the_modifier() {
+        let fx = Fixture::with_modifier(public_for_a_minute());
+        let mut cctx = enabled();
+        let mut upstream = head(304, &[("cache-control", "private")]);
+        upstream_head(fx.route(), &mut upstream, &mut cctx).unwrap();
+        let copy = cctx.raw_304.expect("copied").head;
+        assert_eq!(
+            copy.headers.get("cache-control").unwrap(),
+            "public, max-age=60"
+        );
+        // A 200 is not copied, and a 304 of another cache state neither.
+        let mut other = enabled();
+        upstream_head(fx.route(), &mut head(200, &[]), &mut other).unwrap();
+        assert!(other.raw_304.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_modifier_makes_a_304_storable_only_where_it_would_a_200() {
+        // (modifier, headers of the upstream answer): the 304 may refresh the
+        // entry exactly when the same headers on a 200 may be stored.
+        let steer = |extra: Value| {
+            let mut modifier = public_for_a_minute();
+            for (key, value) in extra.as_object().unwrap() {
+                modifier[key] = value.clone();
+            }
+            modifier
+        };
+        let cases = [
+            // The modifier does not touch the cookie: refused either way.
+            (steer(json!({})), vec![("set-cookie", "a=b")], false),
+            // It removes it: the client never gets it, either way is stored.
+            (
+                steer(json!({ "remove": ["set-cookie"] })),
+                vec![("set-cookie", "a=b")],
+                true,
+            ),
+            // A modifier cannot hide what it does not name.
+            (
+                json!({ "set": [{ "name": "x-tag", "value": "1" }] }),
+                vec![("cache-control", "private")],
+                false,
+            ),
+            (
+                json!({ "set": [{ "name": "x-tag", "value": "1" }] }),
+                vec![("cache-control", "no-store")],
+                false,
+            ),
+            // A `Vary` the keyed headers do not cover stays refused.
+            (steer(json!({})), vec![("vary", "cookie")], false),
+        ];
+        for (index, (modifier, headers, storable)) in cases.into_iter().enumerate() {
+            let fx = Fixture::with_modifier(modifier);
+            let mut ok = vec![("content-length", "3")];
+            ok.extend_from_slice(&headers);
+            let mut as_200 = head(200, &ok);
+            upstream_head(fx.route(), &mut as_200, &mut enabled()).unwrap();
+            let on_200 = judge(&fx.cache().policy, 0, &as_200, SystemTime::now()).is_ok();
+
+            let path = format!("/sym{index}");
+            stale_entry(&fx, &path, Duration::ZERO).await;
+            let r = revalidate(&fx, &path, head(304, &headers)).await;
+            assert_eq!(on_200, storable, "case {index}: the 200");
+            assert_eq!(r.refreshed, storable, "case {index}: the 304");
+        }
+    }
+
+    /// A stale entry for `path`, then the origin's answer `resp` to the
+    /// request that found it; the cache filter judges it and Pingora disables
+    /// the cache when it is refused.
+    async fn answer_for_stale(fx: &Fixture, path: &str, resp: &ResponseHeader) -> bool {
+        stale_entry(fx, path, Duration::ZERO).await;
+        let (mut session, _c) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Expired).await;
+        match response_filter(&session, resp, fx.cache(), &mut cctx, SystemTime::now()).unwrap() {
+            RespCacheable::Uncacheable(why) => {
+                session.cache.disable(why);
+                false
+            }
+            RespCacheable::Cacheable(meta) => {
+                session.cache.set_cache_meta(meta);
+                session.cache.set_miss_handler().await.unwrap();
+                body_chunk(&mut session, &Some(Bytes::from_static(b"abc")), &mut cctx);
+                let handler = session.cache.miss_handler().unwrap();
+                handler
+                    .write_body(Bytes::from_static(b"abc"), true)
+                    .await
+                    .unwrap();
+                session.cache.finish_miss_handler().await.unwrap();
+                true
+            }
+        }
+    }
+
+    async fn the_key_is_stored(fx: &Fixture, path: &str) -> bool {
+        let (mut next, _c) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(fx, &mut next, &mut cctx);
+        let found = next.cache.cache_lookup().await.unwrap().is_some();
+        if !found {
+            next.cache.disable(NoCacheReason::Custom("test"));
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_goes_when_the_answer_is_uncacheable_for_a_stable_reason() {
+        let fx = Fixture::new();
+        let sized = |status: u16, headers: &[(&str, &str)]| {
+            let mut all = vec![("content-length", "3")];
+            all.extend_from_slice(headers);
+            head(status, &all)
+        };
+        let answers = [
+            sized(200, &[("cache-control", "no-store")]),
+            sized(200, &[("cache-control", "private, max-age=60")]),
+            sized(
+                200,
+                &[("cache-control", "max-age=60"), ("set-cookie", "a=b")],
+            ),
+            sized(200, &[("cache-control", "no-cache")]),
+            sized(200, &[("cache-control", "max-age=60"), ("vary", "*")]),
+            sized(200, &[("cache-control", "max-age=60"), ("vary", "cookie")]),
+            sized(
+                200,
+                &[("cache-control", "max-age=60"), ("vary", "authorization")],
+            ),
+            sized(404, &[("cache-control", "max-age=60")]),
+            sized(302, &[("cache-control", "max-age=60")]),
+        ];
+        for (index, answer) in answers.iter().enumerate() {
+            let path = format!("/stable{index}");
+            assert!(!answer_for_stale(&fx, &path, answer).await);
+            assert!(
+                !the_key_is_stored(&fx, &path).await,
+                "answer {index} leaves no stale entry: the next request is a miss"
+            );
+        }
+        assert_eq!(fx.store().entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_stays_when_the_answer_failed_for_a_reason_of_the_moment() {
+        let fx = Fixture::new();
+        // A server error or a throttle says nothing about the resource.
+        for (index, status) in [500u16, 502, 503, 429].into_iter().enumerate() {
+            let path = format!("/moment{index}");
+            let answer = head(status, &[("content-length", "3")]);
+            assert!(!answer_for_stale(&fx, &path, &answer).await);
+            assert!(the_key_is_stored(&fx, &path).await, "{status}");
+        }
+        // A cacheable answer replaces the entry only when it is committed.
+        let cacheable = cacheable_head(3);
+        assert!(answer_for_stale(&fx, "/replaced", &cacheable).await);
+        assert!(the_key_is_stored(&fx, "/replaced").await);
+        assert_eq!(fx.store().entries(), 5);
+    }
+
+    /// A stale entry, a chunked 200 that is cacheable at head time, and a body
+    /// of `chunks`; the fill runs as Pingora runs it.
+    async fn streamed_over_a_stale_entry(
+        fx: &Fixture,
+        path: &str,
+        chunks: &[usize],
+    ) -> (Session, DuplexStream, CacheCtx) {
+        stale_entry(fx, path, Duration::ZERO).await;
+        let (mut session, client) = get_session(path).await;
+        let mut cctx = CacheCtx::default();
+        start(fx, &mut session, &mut cctx);
+        found(&mut session, HitStatus::Expired).await;
+        let chunked = head(
+            200,
+            &[
+                ("transfer-encoding", "chunked"),
+                ("cache-control", "max-age=60"),
+            ],
+        );
+        let RespCacheable::Cacheable(meta) =
+            response_filter(&session, &chunked, fx.cache(), &mut cctx, SystemTime::now()).unwrap()
+        else {
+            panic!("cacheable at head time");
+        };
+        session.cache.set_cache_meta(meta);
+        session.cache.set_miss_handler().await.unwrap();
+        assert!(matches!(session.cache.phase(), CachePhase::Expired));
+        for size in chunks {
+            body_chunk(&mut session, &Some(Bytes::from(vec![0; *size])), &mut cctx);
+        }
+        (session, client, cctx)
+    }
+
+    #[tokio::test]
+    async fn a_stale_entry_goes_when_the_body_proves_too_large_but_stays_over_the_fill_budget() {
+        let fx = Fixture::new();
+        let cap = fx.cache().policy.max_body_bytes as usize;
+        let (session, _client, cctx) = streamed_over_a_stale_entry(&fx, "/big", &[cap, 1]).await;
+        assert_eq!(cctx.not_stored, Some(NotStored::TooLargeStreamed));
+        assert!(matches!(session.cache.phase(), CachePhase::Disabled(_)));
+        assert!(!the_key_is_stored(&fx, "/big").await);
+
+        let fx = Fixture::with_store(|store| store.max_fill_bytes = 5_000);
+        let (session, _client, cctx) =
+            streamed_over_a_stale_entry(&fx, "/budget", &[4_000, 4_000]).await;
+        assert_eq!(cctx.not_stored, Some(NotStored::FillBudget));
+        assert!(matches!(session.cache.phase(), CachePhase::Disabled(_)));
+        assert!(
+            the_key_is_stored(&fx, "/budget").await,
+            "a fill the budget refused says nothing about the resource"
+        );
     }
 }

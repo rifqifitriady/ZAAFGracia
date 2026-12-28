@@ -202,6 +202,48 @@ impl NotStored {
         )
     }
 
+    /// Whether an answer that is not stored for this reason takes away the
+    /// stale entry the request found for the key. The 200 that was not stored
+    /// is the origin's current answer, so the old entry is no longer the
+    /// resource's; it goes when the reason is a property of the response
+    /// (the predictor's stable reasons, and an `Age` that does not parse),
+    /// and stays when it is a property of this fill or this moment: the
+    /// fill budget, an incomplete body, a flush, a storage error, a lock
+    /// that gave up, the coding this request class cannot take, or a 5xx or
+    /// 429 that says nothing about the resource. `status` is the answer's
+    /// status code (0 when it is not known; a body that proved too large is
+    /// judged after the head). `uncacheable_304` has its own removal.
+    pub fn retires_stale_entry(self, status: u16) -> bool {
+        match self {
+            NotStored::Status => !(status >= 500 || status == 429),
+            NotStored::SetCookie
+            | NotStored::NoStore
+            | NotStored::Private
+            | NotStored::ZeroTtl
+            | NotStored::NoTtl
+            | NotStored::VaryStar
+            | NotStored::VaryUnsupported
+            | NotStored::CorsReflected
+            | NotStored::StreamingResponse
+            | NotStored::ContentRange
+            | NotStored::Unframed
+            | NotStored::AmbiguousFraming
+            | NotStored::UpstreamAge
+            | NotStored::HeadTooLarge
+            | NotStored::TooLarge
+            | NotStored::TooLargeStreamed => true,
+            NotStored::Incomplete
+            | NotStored::FillBudget
+            | NotStored::Flushed
+            | NotStored::Fingerprint
+            | NotStored::StorageError
+            | NotStored::Uncacheable304
+            | NotStored::EncodingNotAccepted
+            | NotStored::LockGiveUp
+            | NotStored::LockRetryLimit => false,
+        }
+    }
+
     /// The reason for a stable name, for the predictor's skip function.
     pub fn stable_name(name: &str) -> bool {
         Self::ALL
@@ -226,6 +268,45 @@ mod tests {
                 name.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             );
+        }
+    }
+
+    #[test]
+    fn a_stale_entry_goes_for_a_reason_of_the_response_and_stays_for_one_of_the_moment() {
+        for reason in NotStored::ALL {
+            let gone = reason.retires_stale_entry(200);
+            let expected = matches!(
+                reason,
+                NotStored::Status
+                    | NotStored::UpstreamAge
+                    | NotStored::SetCookie
+                    | NotStored::NoStore
+                    | NotStored::Private
+                    | NotStored::ZeroTtl
+                    | NotStored::NoTtl
+                    | NotStored::VaryStar
+                    | NotStored::VaryUnsupported
+                    | NotStored::CorsReflected
+                    | NotStored::StreamingResponse
+                    | NotStored::ContentRange
+                    | NotStored::Unframed
+                    | NotStored::AmbiguousFraming
+                    | NotStored::HeadTooLarge
+                    | NotStored::TooLarge
+                    | NotStored::TooLargeStreamed
+            );
+            assert_eq!(gone, expected, "{}", reason.as_str());
+            // Whatever the predictor remembers is a property of the response.
+            if reason.is_stable() {
+                assert!(gone, "{}", reason.as_str());
+            }
+        }
+        // A server error or a throttle says nothing about the resource.
+        for status in [500, 502, 503, 504, 429] {
+            assert!(!NotStored::Status.retires_stale_entry(status), "{status}");
+        }
+        for status in [301, 302, 400, 401, 403, 404, 410] {
+            assert!(NotStored::Status.retires_stale_entry(status), "{status}");
         }
     }
 

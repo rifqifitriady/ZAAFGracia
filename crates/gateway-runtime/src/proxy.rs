@@ -622,7 +622,6 @@ impl ProxyHttp for GatewayProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut RequestCtx,
     ) -> Result<()> {
-        cache_hooks::note_upstream_head(upstream_response, &mut ctx.cache);
         ctx.upstream_status = Some(upstream_response.status.as_u16());
         ctx.upstream_time = ctx.upstream_started.map(|t| t.elapsed());
         // The outcome is fixed at the final head (spec §5): a slow client or
@@ -637,9 +636,14 @@ impl ProxyHttp for GatewayProxy {
         }
         // Route filters (§5.5): the response header modifier, before the
         // CORS step in `response_filter` so it cannot undo it (it may not
-        // name `access-control-*`).
+        // name `access-control-*`). The cache copies a 304 after it, so a
+        // revalidation is judged on the head the operator steered.
         if let Some(index) = ctx.route_index {
-            rewrite::apply_response(&ctx.snapshot.config().routes[index], upstream_response)?;
+            cache_hooks::upstream_head(
+                &ctx.snapshot.config().routes[index],
+                upstream_response,
+                &mut ctx.cache,
+            )?;
         }
         Ok(())
     }

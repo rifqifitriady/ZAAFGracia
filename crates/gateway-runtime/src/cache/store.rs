@@ -693,6 +693,10 @@ impl FillAccount {
         })
     }
 
+    pub(crate) fn store(&self) -> &'static ResponseCacheStore {
+        self.store
+    }
+
     /// Counts this account as a fill in progress, once.
     fn register(&self) {
         if !self.registered.swap(true, Ordering::AcqRel) {
