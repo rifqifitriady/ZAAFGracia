@@ -20,8 +20,8 @@ from cryptography import x509
 
 NODE_URI_PREFIX = "zaaf://node/"
 NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-TLS_VERSION_KEY = "ssl_tls_version"  # grpcio's auth-context property for the negotiated version (spike S3)
-REQUIRED_TLS_VERSION = "TLSv1.3"  # decision D-D: a stream that carries secrets runs at 1.3
+TLS_VERSION_KEY = "ssl_tls_version"  # grpcio's auth-context property for the negotiated version
+REQUIRED_TLS_VERSION = "TLSv1.3"  # a stream that carries secrets runs at 1.3
 
 
 class IdentityInvalid(Exception):

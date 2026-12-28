@@ -1,5 +1,5 @@
-"""Spike S3 (E2a pre-coding items O5 and O6): facts the secret store, the publish pins and the
-distributor depend on, shown once and kept as regression tests."""
+"""Facts the secret store, the publish pins and the distributor depend on, shown once and kept as
+regression tests."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def test_a_key_file_owner_check_is_possible(tmp_path: Path) -> None:
 
 
 def test_two_revisions_may_have_the_same_content(database: str) -> None:
-    """O6, first half: the revision table has no uniqueness on content, so a publish whose only
+    """The revision table has no uniqueness on content, so a publish whose only
     change is its secret pins can be stored as a new generation with the same document."""
     set_id = insert_set(database, "assumptions")
     document = b'{"kind":"x"}'
@@ -76,22 +76,22 @@ def _handshake(port: int, ca: TestCa, node: Issued, *, maximum: ssl.TLSVersion |
 def test_the_distributor_tls_versions(
     start_distributor: Callable[..., RunningDistributor], test_ca: TestCa
 ) -> None:
-    """O5: which versions the distributor's gRPC server negotiates. Both outcomes are printed and
+    """Which versions the distributor's gRPC server negotiates. Both outcomes are printed and
     recorded; only the 1.3 handshake is asserted (grpcio has no minimum-version setting, so a 1.2 client
-    is expected to connect, and Task 15 holds secrets back on such a stream)."""
+    is expected to connect, and the distributor holds secrets back on such a stream)."""
     running = start_distributor()
     node = test_ca.issue_client("s3-node", ["zaaf://node/s3-node"])
     tls13 = _handshake(running.port, test_ca, node, maximum=None, minimum=ssl.TLSVersion.TLSv1_3)
     tls12 = _handshake(running.port, test_ca, node, maximum=ssl.TLSVersion.TLSv1_2)
-    print(f"S3.tls: tls13={tls13} tls12_only_client={tls12}")
+    print(f"tls: tls13={tls13} tls12_only_client={tls12}")
     assert tls13 == "TLSv1.3"
 
 
 def test_the_auth_context_of_a_stream_names_the_tls_version(
     start_distributor: Callable[..., RunningDistributor], connect_node: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """O5, second half, and the base of decision D-D on the distributor side (Task 15): the property
-    list grpcio gives a server handler for a stream holds the negotiated protocol version. The spike wraps
+    """The base of the TLS 1.3 requirement on the distributor side: the property list grpcio gives a
+    server handler for a stream holds the negotiated protocol version. The test wraps
     `peer_identity`, which the distributor calls first on every stream, and copies what it was given. The
     node is not registered, so the distributor refuses the stream after that call; that is enough."""
     from gateway_control.distributor import server as server_module
@@ -110,5 +110,5 @@ def test_the_auth_context_of_a_stream_names_the_tls_version(
     while not seen:
         assert time.monotonic() < deadline, "the distributor never read an auth context"
         time.sleep(0.05)
-    print(f"S3.auth_context_keys: {sorted(seen)}")
-    assert seen.get("ssl_tls_version") == [b"TLSv1.3"], "the auth context does not name the TLS version: D-D cannot be enforced on the distributor (see the rule below)"
+    print(f"auth_context_keys: {sorted(seen)}")
+    assert seen.get("ssl_tls_version") == [b"TLSv1.3"], "the auth context does not name the TLS version: the TLS 1.3 requirement cannot be enforced on the distributor"

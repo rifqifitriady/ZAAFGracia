@@ -85,7 +85,7 @@ CREATE TRIGGER revision_secrets_append_only BEFORE UPDATE OR DELETE ON revision_
 CREATE TRIGGER revision_secrets_no_truncate BEFORE TRUNCATE ON revision_secrets
     FOR EACH STATEMENT EXECUTE FUNCTION reject_change();
 
--- Why the distributor holds a node back from the revision it should run (Task 15). Cleared when the
+-- Why the distributor holds a node back from the revision it should run. Cleared when the
 -- stream connects and when a snapshot is sent.
 ALTER TABLE node_status ADD COLUMN held_reason text NULL
     CHECK (held_reason IS NULL OR held_reason IN ('secret_revoked', 'secret_provider_missing', 'secret_unavailable', 'tls_version'));

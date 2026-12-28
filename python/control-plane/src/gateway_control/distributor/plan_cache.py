@@ -86,7 +86,7 @@ class SetSnapshot:
 
     @property
     def secrets_sha256(self) -> bytes:
-        """Empty when the revision pins nothing; else the digest the node recomputes (Task 6)."""
+        """Empty when the revision pins nothing; else the digest the node recomputes."""
         return pin_digest([p.pin for p in self.pins])
 
     def message(self, open_value: Callable[[UUID, SealedPin], bytes] | None = None) -> pb.ControlMessage:

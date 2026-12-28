@@ -13,7 +13,7 @@ PR_SET_DUMPABLE = 4
 def _prctl(option: int, value: int) -> int:
     import ctypes
 
-    return int(ctypes.CDLL(None, use_errno=True).prctl(option, value, 0, 0, 0))
+    return int(ctypes.CDLL(None).prctl(option, value, 0, 0, 0))
 
 
 def clear_dumpable() -> bool:

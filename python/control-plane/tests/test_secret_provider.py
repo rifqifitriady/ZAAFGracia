@@ -145,7 +145,7 @@ def test_a_distributor_without_a_secrets_section_does_not_send_a_document_that_n
 
 
 def test_the_peer_identity_reads_the_negotiated_tls_version(test_ca: TestCa) -> None:
-    """Decision D-D, the reader: a stubbed auth context (the key spike S3 asserts on a real stream)."""
+    """The reader of the negotiated TLS version: a stubbed auth context (the key the assumptions test asserts on a real stream)."""
     pem = test_ca.issue_client("tls-node", ["zaaf://node/tls-node"]).cert_file.read_bytes()
     assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"TLSv1.3"]}).tls_version == REQUIRED_TLS_VERSION
     assert peer_identity({"x509_pem_cert": [pem], "ssl_tls_version": [b"TLSv1.2"]}).tls_version == "TLSv1.2"
@@ -157,7 +157,7 @@ def test_the_peer_identity_reads_the_negotiated_tls_version(test_ca: TestCa) -> 
 def test_a_stream_below_tls_13_is_not_sent_secrets(
     start: Start, connect_node: Connect, database: str, payments: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Decision D-D on the distributor side. A raw TLS client cannot speak the gRPC stream, so the context
+    """The TLS 1.3 requirement on the distributor side. A raw TLS client cannot speak the gRPC stream, so the context
     is stubbed: the identity the stream gets says `TLSv1.2`, as it would for a client capped at 1.2."""
     from dataclasses import replace
 
