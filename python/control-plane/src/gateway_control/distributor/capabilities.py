@@ -12,10 +12,11 @@ ALWAYS = ("routing", "managed")
 # Every name this module can require. Each is one gatewayd lists (checked end to end, the whole list in
 # tests/integration/test_distribution.py), `managed_staleness` (the node-side staleness limit, C3b) included.
 # A node that does not list it is shown incompatible for a revision that carries a limit. `python_plugins`
-# is listed by gatewayd since C4b.
+# is listed by gatewayd since C4b, `response_cache` since E4a.
 NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
+    "response_cache",
 )
 
 
@@ -62,4 +63,8 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     # re-appends its name at the end of NAMES, so this stays last.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
+    # E4: `response_cache_store` and the `response_cache` policy kind are fields an older node rejects at
+    # parse time, so either one requires the name. Re-appended last: it follows `python_plugins` in NAMES.
+    if isinstance(spec.get("response_cache_store"), dict) or "response_cache" in kinds:
+        required.append("response_cache")
     return required

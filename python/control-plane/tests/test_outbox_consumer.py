@@ -56,6 +56,7 @@ def test_required_capabilities_follow_the_document() -> None:
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
+            "response_cache_store": {},
         }
     }
     assert capabilities.required_capabilities(full, max_stale_seconds=1800) == list(capabilities.NAMES)
@@ -127,7 +128,26 @@ def test_plugin_kinds_require_their_own_capability() -> None:
         assert capabilities.required_capabilities(document) == [*base, "lua_plugins"], kind
     # A staleness limit sorts before `python_plugins`: emission order equals `NAMES` order.
     assert capabilities.required_capabilities(python, max_stale_seconds=60) == [*base, "managed_staleness", "python_plugins"]
-    assert capabilities.NAMES[-3:] == ("route_filters", "managed_staleness", "python_plugins")
+    assert capabilities.NAMES[-4:] == ("route_filters", "managed_staleness", "python_plugins", "response_cache")
+
+
+def test_the_response_cache_requires_its_own_capability() -> None:
+    """E4a: the store object or a `response_cache` policy needs `response_cache`; a node without the name
+    is shown incompatible, never sent a document it would NACK at parse time."""
+    base = ["routing", "managed"]
+    assert capabilities.required_capabilities({"spec": {"response_cache_store": {}}}) == [*base, "response_cache"]
+    assert capabilities.required_capabilities(
+        {"spec": {"policies": [{"id": "c", "kind": "response_cache"}]}}
+    ) == [*base, "response_cache"]
+    # It sorts after `python_plugins` and after the staleness limit: emission order equals `NAMES` order.
+    both = {"spec": {"plugin_servers": [], "response_cache_store": {}}}
+    assert capabilities.required_capabilities(both, max_stale_seconds=60) == [
+        *base, "managed_staleness", "python_plugins", "response_cache",
+    ]
+    # Shapes that are not a store or a policy require nothing.
+    for store in (None, [], "x", 5):
+        assert capabilities.required_capabilities({"spec": {"response_cache_store": store}}) == base, store
+    assert capabilities.required_capabilities({"spec": {"policies": [{"id": "j", "kind": "jwt"}]}}) == [*base, "jwt"]
 
 
 def test_plugin_shapes_that_are_not_plugins_require_nothing() -> None:
