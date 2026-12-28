@@ -34,6 +34,7 @@ from gateway_control.store import node_identities as identities_store
 from gateway_control.store import node_status as status_store
 from gateway_control.store import rollouts as rollouts_store
 from gateway_control.store.pool import Database
+
 from gateway_distributor.server import DistributorCore, ListenConfig, ListenUnavailable
 from gateway_distributor.sessions import Session, SessionRegistry
 
@@ -108,8 +109,8 @@ class Distributor:
         return self.core.stopping
 
     @property
-    def _streams(self) -> set[asyncio.Task[Any]]:
-        return self.core._streams
+    def _streams(self) -> frozenset[asyncio.Task[Any]]:
+        return self.core.open_streams
 
     async def start(self) -> None:
         """Raises DatabaseUnavailable, Problem (a database error after connecting) or
@@ -140,13 +141,10 @@ class Distributor:
     async def _database_reasons(self) -> list[str]:
         return [] if await self.db.ping() else ["database_unavailable"]
 
-    async def ready_reasons(self) -> list[str]:
-        return await self.core.ready_reasons()
-
     async def stop(self) -> None:
         """Closes every stream with `UNAVAILABLE shutting_down`, waits up to the grace period for
-        their handlers, then stops the server (cancelling streams still waiting for Hello), the
-        background tasks, the health endpoint and the pool. Safe to call more than once."""
+        their handlers, then stops the server (cancelling streams still waiting for Hello) and the
+        health endpoint (the core), then the background tasks and the pool. Safe to call more than once."""
         self._stop.set()
         await self.core.stop()
         tasks = [*self._tasks, *self._rechecks]

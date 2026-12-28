@@ -687,7 +687,10 @@ def test_a_start_that_fails_or_is_cancelled_part_way_stops_everything_it_started
     async def attempt() -> None:
         task = asyncio.ensure_future(second.start())
         if how == "cancelled":
-            while not second._tasks:  # the background tasks exist: start is waiting in the core's start
+            deadline = asyncio.get_running_loop().time() + 5
+            while not second._tasks:  # the background tasks exist: start is waiting for LISTEN or in the core's start
+                if asyncio.get_running_loop().time() > deadline:
+                    raise AssertionError("start did not reach its background tasks")
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
             task.cancel()
