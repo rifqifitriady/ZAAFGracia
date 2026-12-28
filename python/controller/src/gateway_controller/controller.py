@@ -37,6 +37,7 @@ from gateway_controller.watch import Key as ObjectKey
 RELEASE_TIMEOUT_SECONDS = 10.0
 SYNC_POLL_SECONDS = 0.05
 RELIST_CONCURRENCY = 1  # informers that may read a list at the same time: the memory of a relist is held once, not once per namespace
+READY_RELIST_GRACE_SECONDS = 15.0  # an informer that was synced and is relisting stays ready this long (design 11.3: a quick relist does not flip it)
 DEFAULT_MAX_PODS = 2000  # per data-plane namespace (design 9.3); K1c reads it from the sets it will have
 
 
@@ -130,6 +131,7 @@ class Controller:
         self._list_slots = asyncio.Semaphore(relist_concurrency)
         self.own_classes: frozenset[str] = frozenset()
         self._leader_tasks: list[asyncio.Task[None]] = []
+        self._leading = False  # keys are queued only while leading: a standby has no worker to take them
         self._health: asyncio.Server | None = None
         self._died = asyncio.Event()
         self._closing = False
@@ -186,19 +188,25 @@ class Controller:
         own = frozenset(name for _, name in self.classes.store.keys())
         changed = own != self.own_classes
         self.own_classes = own
-        self.queue.add(("GatewayClass", "", key[1]))
+        self._enqueue(("GatewayClass", "", key[1]))
         for informer in self.gateways:
             if changed:
                 informer.request_relist()  # objects of a class that just became ours were dropped as foreign
             for gw_key, gateway in informer.store.objects.items():
                 if gateway["spec"]["gatewayClassName"] == key[1]:
-                    self.queue.add(("Gateway", gw_key[0], gw_key[1]))
+                    self._enqueue(("Gateway", gw_key[0], gw_key[1]))
 
     def _gateway_changed(self, key: ObjectKey) -> None:
-        self.queue.add(("Gateway", key[0], key[1]))
+        self._enqueue(("Gateway", key[0], key[1]))
 
     def _pod_changed(self, key: ObjectKey) -> None:
-        self.queue.add(("Pod", key[0], key[1]))
+        self._enqueue(("Pod", key[0], key[1]))
+
+    def _enqueue(self, key: QueueKey) -> None:
+        """A standby queues nothing: no worker would take the keys, and the key of a deleted object
+        would sit there for good. The takeover seeds the queue from the stores, which are current."""
+        if self._leading:
+            self.queue.add(key)
 
     # -- state -----------------------------------------------------------------------------------
 
@@ -223,8 +231,8 @@ class Controller:
                 reasons.add(f"crd_missing:{informer.name}" if state == "crd_missing" else state)
             elif state in ("api_unreachable", "rbac_denied", "unauthorized"):
                 reasons.add(state)
-            elif not informer.synced:
-                reasons.add("informers_not_synced")
+            elif not informer.synced and not (informer.ever_synced and informer.unsynced_for() <= READY_RELIST_GRACE_SECONDS):
+                reasons.add("informers_not_synced")  # never synced, or relisting for longer than the grace
             if informer.overflow and informer.name == "pods":
                 reasons.add("informer_overflow")
         if self.elector.failure == "lease_missing":
@@ -246,6 +254,7 @@ class Controller:
     # -- leader scope ----------------------------------------------------------------------------
 
     async def _started_leading(self) -> None:
+        self._leading = True
         for key in self.all_keys():
             self.queue.add(key)
         for number in range(self.settings.queue.workers):
@@ -255,18 +264,22 @@ class Controller:
         self._leader_tasks.append(self._supervised(resync, "resync"))
 
     async def _stopped_leading(self) -> None:
+        self._leading = False  # first: nothing is queued from here on
         tasks, self._leader_tasks = self._leader_tasks, []
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise  # this task was cancelled too (the elector runs this hook): let it end
-            except Exception:
-                pass  # a worker that failed is already reported by its supervisor
+        try:
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise  # this task was cancelled too (the elector runs this hook): let it end
+                except Exception:
+                    pass  # a worker that failed is already reported by its supervisor
+        finally:
+            self.queue.clear()  # a replica that leads again starts from `all_keys()`, not from stale keys
 
     async def _reconcile(self, key: QueueKey) -> None:
         started = time.monotonic()

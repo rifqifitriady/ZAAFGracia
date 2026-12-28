@@ -7,8 +7,8 @@ annotations and labels, and any status that is not ours are dropped here.
 
 The design's field list for a Gateway (9.2) omits what section 10.1 reads from a listener (`tls`) and
 what it rejects (`spec` fields it does not support), so K1b also keeps `tls` (mode, references,
-whether options are set), `allowedRoutes` presence is not kept, and `spec.extra_fields` names, never
-values, the spec fields beyond `gatewayClassName`, `listeners` and `addresses`.
+whether options are set) and `spec.extra_fields`, which holds the names (never the values) of the spec
+fields beyond `gatewayClassName`, `listeners` and `addresses`. The presence of `allowedRoutes` is not kept.
 """
 
 from __future__ import annotations

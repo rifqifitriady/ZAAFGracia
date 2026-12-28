@@ -376,3 +376,57 @@ def test_a_lease_held_by_another_ends_leadership_at_the_first_look() -> None:
         assert rig.events == ["started", "stopped"] and not rig.elector.is_leader  # not after the 10 s deadline
 
     asyncio.run(main())
+
+
+def test_leader_work_stops_before_the_lease_can_be_taken_for_every_accepted_timing_even_with_the_latest_steps() -> None:
+    from gateway_controller.settings import parse_settings
+
+    async def stop_time(duration: int, deadline: int, retry: int) -> float:
+        api, clock = LeaseApi(), Clock()
+        rig = Rig(api, clock, settings=LeaderConfig("ns", "l", "me", float(duration), float(deadline), float(retry)))
+        await rig.elector.step()
+        acquired_at = clock.now
+        api.down = True
+        while rig.events[-1] != "stopped":
+            clock.now += retry * 1.2  # every step as late as the jitter allows
+            await rig.elector.step()
+        return clock.now - acquired_at
+
+    async def main() -> None:
+        for duration, deadline, retry in ((15, 10, 2), (15, 12, 2), (30, 20, 5), (5, 3, 1), (60, 50, 8)):
+            parse_settings({"cluster_id": "t", "namespace": "ns", "watch_namespaces": ["ns"], "leader": {"lease_duration_seconds": duration, "renew_deadline_seconds": deadline, "retry_period_seconds": retry}})
+            assert await stop_time(duration, deadline, retry) < duration, (duration, deadline, retry)
+        # The combination the validator now refuses really did outlive the Lease.
+        assert await stop_time(15, 14, 10) > 15
+
+    asyncio.run(main())
+
+
+def test_a_lease_failure_seen_earlier_is_forgotten_while_the_replica_may_not_compete() -> None:
+    async def main() -> None:
+        api, clock = LeaseApi(), Clock()
+        api.lease = None
+        rig = Rig(api, clock)
+        await rig.elector.step()
+        assert rig.elector.failure == "lease_missing"
+        rig.compete = False  # an informer lost its sync; the Lease is not asked about
+        await rig.elector.step()
+        assert rig.elector.failure is None
+
+    asyncio.run(main())
+
+
+def test_release_ends_cleanly_when_the_lease_answers_something_unexpected() -> None:
+    async def main() -> None:
+        api, clock = LeaseApi(), Clock()
+        rig = Rig(api, clock)
+        await rig.elector.step()
+
+        async def broken(resource: Resource, name: str, obj: dict[str, Any]) -> dict[str, Any]:
+            raise ValueError("the object has no resourceVersion")
+
+        api.update = broken  # type: ignore[method-assign]
+        await rig.elector.release()  # must not raise: shutdown goes on to close the informers and the client
+        assert rig.events == ["started", "stopped"]
+
+    asyncio.run(main())

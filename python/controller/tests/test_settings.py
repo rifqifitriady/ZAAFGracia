@@ -152,3 +152,33 @@ def test_the_schema_file_lists_exactly_the_keys_the_parser_accepts() -> None:
         assert node["additionalProperties"] is False, path
         assert set(node["properties"]) == KEYS[path], path
     assert set(schema["required"]) == {"cluster_id", "namespace", "watch_namespaces"}
+
+
+@pytest.mark.parametrize(
+    ("duration", "deadline", "retry"),
+    [(15, 14, 10), (15, 13, 2), (15, 14, 1), (30, 29, 5)],
+)
+def test_a_timing_that_lets_leader_work_outlive_the_lease_is_refused(duration: int, deadline: int, retry: int) -> None:
+    # The elector looks at the deadline once per step and a step can come 1.2 retry periods after the
+    # last, so work can run until deadline + 1.2 x retry: that has to be before the Lease can be taken.
+    document = config(leader={"lease_duration_seconds": duration, "renew_deadline_seconds": deadline, "retry_period_seconds": retry})
+    with pytest.raises(ConfigError, match="renew_deadline_seconds plus retry_period_seconds x 1.2 must be below lease_duration_seconds"):
+        parse_settings(document)
+
+
+@pytest.mark.parametrize(("duration", "deadline", "retry"), [(15, 10, 2), (15, 12, 2), (30, 20, 5), (5, 3, 1)])
+def test_timings_with_room_between_the_last_possible_stop_and_the_lease_are_accepted(duration: int, deadline: int, retry: int) -> None:
+    settings = parse_settings(config(leader={"lease_duration_seconds": duration, "renew_deadline_seconds": deadline, "retry_period_seconds": retry}))
+    assert (settings.leader.lease_duration_seconds, settings.leader.renew_deadline_seconds, settings.leader.retry_period_seconds) == (duration, deadline, retry)
+    assert deadline + retry * 1.2 < duration
+
+
+def test_an_invalid_ca_file_is_a_config_error_not_a_crash(tmp_path: Path) -> None:
+    token = tmp_path / "token"
+    token.write_text("x")
+    for content in (b"this is not a certificate", b""):
+        ca = tmp_path / "ca.crt"
+        ca.write_bytes(content)
+        https = parse_settings(config(kube={"api_server": "https://127.0.0.1:1", "token_file": str(token), "ca_file": str(ca)}))
+        with pytest.raises(ConfigError, match="kube.ca_file: must be a file of PEM certificates"):
+            check_files(https, in_cluster=False)

@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 import re
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -144,8 +145,13 @@ def _leader(value: Any) -> LeaderSettings:
     duration = _int(section.get("lease_duration_seconds", defaults.lease_duration_seconds), "leader.lease_duration_seconds", 5, 300)
     deadline = _int(section.get("renew_deadline_seconds", defaults.renew_deadline_seconds), "leader.renew_deadline_seconds", 3, 299)
     retry = _int(section.get("retry_period_seconds", defaults.retry_period_seconds), "leader.retry_period_seconds", 1, 60)
-    if not retry * 1.2 < deadline < duration:
-        raise ConfigError("leader: retry_period_seconds x 1.2 must be below renew_deadline_seconds, which must be below lease_duration_seconds")
+    # The elector checks the deadline once per step and a step can start up to 1.2 retry periods late, so
+    # leader work stops no later than deadline + 1.2 x retry. That has to be before the Lease can be taken.
+    if not (retry * 1.2 < deadline and deadline + retry * 1.2 < duration):
+        raise ConfigError(
+            "leader: retry_period_seconds x 1.2 must be below renew_deadline_seconds, "
+            "and renew_deadline_seconds plus retry_period_seconds x 1.2 must be below lease_duration_seconds"
+        )
     return LeaderSettings(name, duration, deadline, retry)
 
 
@@ -207,6 +213,16 @@ def check_files(settings: Settings, *, in_cluster: bool) -> None:
         if settings.kube.ca_file is not None and (in_cluster or (settings.kube.api_server or "").startswith("https://")):
             if not _readable(settings.kube.ca_file):
                 raise ConfigError("kube.ca_file: must be a readable file")
+            load_ca(settings.kube.ca_file)
+
+
+def load_ca(ca_file: Path) -> ssl.SSLContext:
+    """The TLS context that trusts the CA file and nothing else (no system roots when a file is given).
+    A file that holds no certificate is a configuration error, not a crash."""
+    try:
+        return ssl.create_default_context(cafile=str(ca_file))
+    except (ssl.SSLError, OSError, ValueError) as error:
+        raise ConfigError("kube.ca_file: must be a file of PEM certificates") from error
 
 
 def _readable(path: Path) -> bool:

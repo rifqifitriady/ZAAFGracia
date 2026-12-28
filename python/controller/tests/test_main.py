@@ -193,3 +193,15 @@ def test_the_client_the_process_builds_has_a_connection_for_every_informer(tmp_p
             await fake.stop()
 
     asyncio.run(main())
+
+
+def test_an_invalid_ca_file_exits_2_for_check_and_for_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    token = tmp_path / "token"
+    token.write_text("t")
+    ca = tmp_path / "ca.crt"
+    ca.write_text("not a certificate")
+    config = write_config(tmp_path / "c.json", kube={"api_server": "https://127.0.0.1:1", "token_file": str(token), "ca_file": str(ca)})
+    for command in ("check", "run"):
+        assert main([command, "--config", str(config)]) == EXIT_USAGE
+        err = capsys.readouterr().err
+        assert "kube.ca_file: must be a file of PEM certificates" in err and "Traceback" not in err

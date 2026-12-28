@@ -13,7 +13,9 @@ a missing Lease is `lease_missing`. The rules, each pinned by a test with a fake
   candidate can take the Lease. A request that hangs is cut at that deadline, and the age of a
   renewal counts from the moment the request was sent, so a slow answer cannot eat the margin
   between the renew deadline and the lease duration. A Lease that names another holder ends
-  leadership at once.
+  leadership at once. The deadline is looked at once per step and a step can start up to 1.2 retry
+  periods late, so the settings must satisfy deadline + 1.2 x retry < lease duration (the config
+  parser refuses anything else); only then does the work stop before the Lease can be taken.
 * If `on_started` raises, this replica is not the leader: the work it started is stopped, the Lease
   is released, and the error goes on to the caller (the controller exits and the kubelet restarts it).
 * On shutdown the leader stops its work, then clears `holderIdentity`, so a standby leads within one
@@ -121,6 +123,7 @@ class LeaderElector:
         """One iteration: compete, or renew."""
         if not self._leading:
             if not self.can_compete():
+                self.failure = None  # nothing was asked of the API this round: an older failure says nothing now
                 return
             if await self._try(acquire=True):
                 self._leading = True
@@ -174,7 +177,7 @@ class LeaderElector:
             spec["leaseDurationSeconds"] = 1
             spec["renewTime"] = micro_time(self.wall())
             await self.api.update(LEASES.at(self.config.namespace), self.config.name, lease)
-        except (ApiError, ApiUnavailable):
+        except Exception:  # noqa: BLE001 - shutdown must finish, whatever the Lease answered
             log("leader_release_failed")
             return
         if self.metrics is not None:

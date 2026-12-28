@@ -51,6 +51,8 @@ from gateway_controller.logs import log
 from gateway_controller.metrics import ControllerMetrics
 from gateway_controller.trim import Trim
 
+MAX_NAME_LENGTH = 253  # the longest object name the API server accepts
+MAX_NAMESPACE_LENGTH = 63
 Key = tuple[str, str]  # (namespace, name); the namespace of a cluster-scoped object is ""
 OnChange = Callable[[Key], None]
 
@@ -66,6 +68,7 @@ class Timings:
     backoff_max_seconds: float = 30.0
     discovery_interval_seconds: float = 30.0
     healthy_watch_seconds: float = 5.0
+    reconnect_floor_seconds: float = 0.1  # the least gap between two watches, even after events (a server that closes every watch)
     jitter: float = 0.2
 
 
@@ -119,7 +122,10 @@ def _key(obj: dict[str, Any]) -> Key | None:
     if not isinstance(meta, dict) or not isinstance(meta.get("name"), str):
         return None
     namespace = meta.get("namespace")
-    return (namespace if isinstance(namespace, str) else "", meta["name"])
+    namespace = namespace if isinstance(namespace, str) else ""
+    if len(meta["name"]) > MAX_NAME_LENGTH or len(namespace) > MAX_NAMESPACE_LENGTH:
+        return None  # no real API server sends these; nothing unbounded goes into a key, a log line or the queue
+    return (namespace, meta["name"])
 
 
 def _same(old: dict[str, Any] | None, new: dict[str, Any] | None) -> bool:
@@ -179,6 +185,7 @@ class Informer:
         self._list_slots = list_slots
         self.store = Store()
         self.synced = False
+        self.ever_synced = False
         self.unsynced_since: float | None = clock()
         self.failure: str | None = None  # crd_missing, crd_version_unsupported, rbac_denied, unauthorized, api_unreachable
         self.resource_version: str | None = None
@@ -275,6 +282,8 @@ class Informer:
         self._restart(reason)
 
     def _set_synced(self, value: bool) -> None:
+        if value:
+            self.ever_synced = True
         if value and not self.synced:
             self.unsynced_since = None
         elif not value and self.synced:
@@ -401,10 +410,13 @@ class Informer:
                 self._set_synced(True)
             if event.type != "BOOKMARK":
                 self._apply(event.type, event.object)
-        if not delivered and self.clock() - started < self.timings.healthy_watch_seconds:
+        short = self.clock() - started < self.timings.healthy_watch_seconds
+        if not delivered and short:
             await self._backoff_sleep()  # a watch that ends at once is not a healthy one
         else:
             self._backoff = 0
+            if short:  # it delivered something but ended at once: never reconnect faster than the floor
+                await self.sleep(self.timings.reconnect_floor_seconds * (1 + self.rng.uniform(0, self.timings.jitter)))
 
     def _apply(self, kind: str, obj: dict[str, Any]) -> None:
         key = _key(obj)

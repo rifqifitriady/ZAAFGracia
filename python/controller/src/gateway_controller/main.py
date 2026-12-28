@@ -24,7 +24,7 @@ from gateway_controller import __version__
 from gateway_controller.controller import Controller, ListenUnavailable, TaskDied
 from gateway_controller.kube import KubeClient, TokenSource, in_cluster_url
 from gateway_controller.logs import log
-from gateway_controller.settings import ConfigError, Settings, check_files, load_settings
+from gateway_controller.settings import ConfigError, Settings, check_files, load_ca, load_settings
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE = 0, 1, 2, 3
 PR_SET_DUMPABLE = 4
@@ -60,7 +60,7 @@ def build_client(settings: Settings) -> KubeClient:
     base = settings.kube.api_server or in_cluster_url(os.environ)
     verify: ssl.SSLContext | bool = True
     if base.startswith("https://") and settings.kube.ca_file is not None:
-        verify = ssl.create_default_context(cafile=str(settings.kube.ca_file))
+        verify = load_ca(settings.kube.ca_file)
     return KubeClient(base, TokenSource(settings.kube.token_file), verify=verify, max_streams=1 + len(settings.watch_namespaces))
 
 
@@ -89,6 +89,9 @@ def run(settings: Settings) -> int:
     except ListenUnavailable as error:
         _error(f"listen_unavailable: cannot bind {error}")
         return EXIT_UNAVAILABLE
+    except ConfigError as error:  # a CA file that changed or broke between the check and the client
+        _error(str(error))
+        return EXIT_USAGE
     except TaskDied as error:
         _error(f"task_died: {error}")
         return EXIT_FAILED

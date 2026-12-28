@@ -130,8 +130,9 @@ def test_watch_events_update_the_store_and_a_foreign_status_change_enqueues_noth
                 other["status"] = noisy["status"]
                 other["metadata"]["annotations"] = {"unrelated": "again"}
                 r.fake.apply(GW, other)  # only an annotation changed: nothing we keep
-                await asyncio.sleep(0.2)
-                assert len(r.changes) == n + 1
+                r.fake.apply(GW, gateway("sentinel"))  # events arrive in order: once this one is seen, the one before it was handled
+                await until(lambda: ("ns", "sentinel") in inf.store.objects)
+                assert r.changes[n + 1 :] == [("ns", "sentinel")]
                 r.fake.remove(GW, "ns", "a")
                 await until(lambda: ("ns", "a") not in inf.store.objects)
                 assert r.changes[-1] == ("ns", "a")
@@ -484,8 +485,11 @@ def test_after_a_failure_a_quiet_accepted_watch_does_not_restore_trust_but_an_ev
                 r.fake.drop_watchers()  # the next watch request is answered 500, the one after it is accepted and quiet
                 await until(lambda: inf.failure == "api_unreachable")
                 await until(lambda: len(r.fake.watchers) == 1)  # the server accepted the watch (HTTP 200)
-                await asyncio.sleep(0.4)
-                assert not inf.synced and inf.failure == "api_unreachable"  # accepted is not proven
+                watch_requests = [req for req in r.fake.seen("GET") if req.query.get("watch") == "true"]
+                assert len(watch_requests) >= 3  # the first watch, the one answered 500, and this one
+                for _ in range(20):  # the accepted, quiet watch stays untrusted for as long as it is quiet
+                    assert not inf.synced and inf.failure == "api_unreachable"
+                    await asyncio.sleep(0.02)
                 r.fake.apply(GW, gateway("other", cls="theirs"))  # any event proves the watch is alive and continuous
                 await until(lambda: inf.synced and inf.failure is None)
                 assert inf.relists == 1
@@ -699,3 +703,42 @@ def test_a_relist_asked_for_while_a_list_is_running_is_done_next_and_not_after_t
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(main())
+
+
+def test_a_server_that_closes_every_watch_after_a_bookmark_is_not_reconnected_to_in_a_tight_loop(tmp_path: Path) -> None:
+    async def main() -> None:
+        async with rig(tmp_path) as r:
+            r.fake.watch_cap = 0.01  # every watch ends at once, after the bookmark it sends at its end
+            slept: list[float] = []
+
+            async def record(seconds: float) -> None:
+                slept.append(seconds)
+                await asyncio.sleep(seconds)
+
+            inf = r.informer(sleep=record)
+            async with running(inf):
+                await until(lambda: inf.synced)
+                await until(lambda: len([d for d in slept if 0.1 <= d <= 0.121]) >= 3)  # a gap of the floor after every short watch
+                watches = [req for req in r.fake.seen("GET") if req.query.get("watch") == "true"]
+                assert len(watches) <= len(slept) + 2
+                assert inf.relists == 1
+
+    asyncio.run(main())
+
+
+def test_an_object_with_an_unbounded_name_or_namespace_is_ignored(tmp_path: Path) -> None:
+    async def main() -> None:
+        async with rig(tmp_path) as r:
+            r.fake.apply(GW, gateway("n" * 254))
+            r.fake.apply(GW, gateway("fine"))
+            inf = r.informer()
+            async with running(inf):
+                await until(lambda: inf.synced)
+                assert inf.store.keys() == [("ns", "fine")]
+                r.fake.apply(GW, gateway("late", namespace="x" * 64))
+                r.fake.apply(GW, gateway("sentinel"))
+                await until(lambda: ("ns", "sentinel") in inf.store.objects)
+                assert sorted(inf.store.keys()) == [("ns", "fine"), ("ns", "sentinel")]
+
+    asyncio.run(main())
+

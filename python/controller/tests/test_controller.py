@@ -291,7 +291,7 @@ def test_every_request_is_inside_the_rbac_the_design_grants(tmp_path: Path) -> N
                 fake.apply(GW, gateway("late"))
                 fake.drop_watchers()
                 fake.uninstall("gatewayclasses")
-                await asyncio.sleep(0.2)  # an informer asks API discovery after a 404
+                await until(lambda: any(r.path == "/apis/gateway.networking.k8s.io" for r in fake.requests))  # an informer asks API discovery after a 404
                 fake.install("gatewayclasses")
                 await run.shutdown()
             assert fake.requests
@@ -579,5 +579,82 @@ def test_a_dead_worker_ends_the_process(tmp_path: Path) -> None:
                     await asyncio.wait_for(run.task, 10)
         finally:
             await fake.stop()
+
+    asyncio.run(main())
+
+
+class Ticker:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_a_routine_relist_does_not_flip_readiness_but_a_long_one_or_a_never_synced_informer_does() -> None:
+    async def main() -> None:
+        clock = Ticker()
+        controller = Controller(settings_for(), None, clock=clock)  # type: ignore[arg-type]
+        assert await controller.readiness_reasons() == ["informers_not_synced"]  # nothing listed yet
+        for informer in controller.informers():
+            informer._set_synced(True)
+        assert await controller.readiness_reasons() == []
+        controller.gateways[0]._set_synced(False)  # a 410 and a relist
+        clock.now += 14
+        assert await controller.readiness_reasons() == []  # a quick relist does not flip it
+        clock.now += 2
+        assert await controller.readiness_reasons() == ["informers_not_synced"]  # but one that takes long does
+        controller.gateways[0]._set_synced(True)
+        controller.gateways[0]._set_synced(False)
+        controller.gateways[0].failure = "api_unreachable"  # a failure is reported at once
+        assert await controller.readiness_reasons() == ["api_unreachable"]
+
+    asyncio.run(main())
+
+
+def test_a_standby_queues_nothing_however_much_churn_it_sees(tmp_path: Path) -> None:
+    async def main() -> None:
+        fake = await fixture()
+        try:
+            async with started(fake, tmp_path, identity="first") as first:
+                await until(lambda: first.controller.elector.is_leader)
+                async with started(fake, tmp_path, identity="second") as second:
+                    await until(lambda: second.controller.informers_synced())
+                    for number in range(15):  # short-lived Gateways: created, seen, deleted
+                        fake.apply(GW, gateway(f"churn-{number}"))
+                        fake.remove(GW, "gateway-system", f"churn-{number}")
+                    fake.apply(GW, gateway("sentinel"))  # events come in order: once this is stored, the churn before it was handled
+                    await until(lambda: ("gateway-system", "sentinel") in second.controller.gateways[0].store.objects)
+                    assert not second.controller.elector.is_leader
+                    assert second.controller.queue.depth() == 0
+                    depth = re.search(r"^gateway_controller_queue_depth (\d+)", second.controller.render_metrics(), re.MULTILINE)
+                    assert depth is None or depth.group(1) == "0"  # never set, or set back to 0
+        finally:
+            await fake.stop()
+
+    asyncio.run(main())
+
+
+def test_losing_leadership_empties_the_queue_and_the_next_takeover_seeds_every_key() -> None:
+    async def main() -> None:
+        controller = Controller(settings_for(), None)  # type: ignore[arg-type]
+        informer = controller.gateways[0]
+        for name in ("a", "b"):
+            informer.store.objects[("gateway-system", name)] = {"metadata": {"name": name, "namespace": "gateway-system"}, "spec": {"gatewayClassName": "x"}}
+        controller._gateway_changed(("gateway-system", "a"))
+        assert controller.queue.depth() == 0  # not leading: nothing is queued
+
+        await controller._started_leading()
+        assert controller.queue.depth() == 2  # the seed: everything the standby saw
+        controller._gateway_changed(("gateway-system", "gone"))  # the key of an object that was deleted meanwhile
+        assert controller.queue.depth() == 3
+        await controller._stopped_leading()
+        assert controller.queue.depth() == 0 and "gateway_controller_queue_depth 0" in controller.metrics.render()
+        controller._gateway_changed(("gateway-system", "a"))
+        assert controller.queue.depth() == 0  # a standby again
+
+        await controller._started_leading()  # regained: it starts from all_keys(), not from stale keys
+        assert sorted(controller.queue._ready) == [("Gateway", "gateway-system", "a"), ("Gateway", "gateway-system", "b")]
+        await controller._stopped_leading()
 
     asyncio.run(main())

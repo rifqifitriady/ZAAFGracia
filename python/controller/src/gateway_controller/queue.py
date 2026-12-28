@@ -85,6 +85,16 @@ class WorkQueue:
     def failures(self, key: Key) -> int:
         return self._failures.get(key, 0)
 
+    def clear(self) -> None:
+        """Drops every waiting, delayed and failed key and the dirty marks. A key a worker is still
+        processing stays until its `done()`, which then has nothing to re-add."""
+        self._ready.clear()
+        self._delayed.clear()
+        self._due.clear()
+        self._dirty.clear()
+        self._failures.clear()
+        self._publish()
+
     # -- adding ----------------------------------------------------------------------------------
 
     def add(self, key: Key) -> bool:
