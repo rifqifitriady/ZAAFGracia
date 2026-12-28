@@ -8,6 +8,7 @@ use gateway_config::CompiledCache;
 use pingora::http::ResponseHeader;
 
 use super::NotStored;
+use super::key::{BR, DEFLATE, GZIP, NO_IDENTITY, STAR, ZSTD};
 
 /// Most header lines a stored head may have (Pingora's serialiser stops at 256).
 const MAX_HEAD_HEADERS: usize = 128;
@@ -381,6 +382,49 @@ pub(crate) fn admit(
     now: SystemTime,
 ) -> Result<Admitted, NotStored> {
     admit_with(policy, head, now, Mode::Fresh)
+}
+
+/// Whether the request that is being answered accepts the coding of the
+/// response, given the class of its `Accept-Encoding` (`key::accept_encoding_class`).
+/// The key holds only the class, so an entry is reached by every request of
+/// the same class; a response a class cannot decode must not be stored under
+/// it. This is a separate step from `admit` and runs on the response head
+/// before the entry is written, on a miss and on a refresh.
+///
+/// No `Content-Encoding`, or `identity`, is accepted unless the class forbids
+/// identity. One of `br`, `deflate`, `gzip` or `zstd` is accepted when the
+/// class has its bit or `*`. Anything else is refused: an unknown coding (the
+/// class ignores unknown request tokens, so a class-0 request would otherwise
+/// share its entry with requests that cannot decode it), several codings, an
+/// empty or unreadable value.
+pub(crate) fn encoding_accepted(
+    accept_encoding_class: u32,
+    head: &ResponseHeader,
+) -> Result<(), NotStored> {
+    let refused = Err(NotStored::EncodingNotAccepted);
+    let mut tokens: Vec<String> = Vec::new();
+    for value in head.headers.get_all("content-encoding") {
+        let Ok(value) = value.to_str() else {
+            return refused;
+        };
+        tokens.extend(value.split(',').map(|t| t.trim().to_ascii_lowercase()));
+    }
+    let identity_allowed = accept_encoding_class & NO_IDENTITY == 0;
+    let star = accept_encoding_class & STAR != 0;
+    let accepts = |bit: u32| accept_encoding_class & bit != 0 || star;
+    let accepted = match tokens.as_slice() {
+        [] => identity_allowed,
+        [token] => match token.as_str() {
+            "identity" => identity_allowed,
+            "br" => accepts(BR),
+            "deflate" => accepts(DEFLATE),
+            "gzip" => accepts(GZIP),
+            "zstd" => accepts(ZSTD),
+            _ => false,
+        },
+        _ => false,
+    };
+    if accepted { Ok(()) } else { refused }
 }
 
 /// Which rules apply: a stored response was checked for framing, size and
@@ -1050,5 +1094,131 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_response_is_stored_only_in_an_encoding_the_request_accepts() {
+        use crate::cache::key::{
+            BR, DEFLATE, GZIP, NO_IDENTITY, STAR, ZSTD, accept_encoding_class,
+        };
+        let class = |line: &str| accept_encoding_class(&[line]).unwrap();
+        let encoded = |value: &str| head(200, &[("content-encoding", value)]);
+        let plain = head(200, &[]);
+        let ok = Ok(());
+        let refused = Err(NotStored::EncodingNotAccepted);
+        // (what the request sent as its class, the response's content-encoding, verdict)
+        let cases: Vec<(u32, Option<&str>, Result<(), NotStored>)> = vec![
+            // No encoding, or identity, is stored unless identity is forbidden.
+            (0, None, ok),
+            (GZIP, None, ok),
+            (STAR, None, ok),
+            (0, Some("identity"), ok),
+            (0, Some("Identity"), ok),
+            (NO_IDENTITY, None, refused),
+            (NO_IDENTITY, Some("identity"), refused),
+            (GZIP | NO_IDENTITY, None, refused),
+            (STAR | NO_IDENTITY, Some("identity"), refused),
+            // One known coding needs its own bit, or `*`.
+            (GZIP, Some("gzip"), ok),
+            (GZIP, Some("GZIP"), ok),
+            (GZIP, Some(" gzip "), ok),
+            (BR, Some("br"), ok),
+            (DEFLATE, Some("deflate"), ok),
+            (ZSTD, Some("zstd"), ok),
+            (GZIP | BR, Some("br"), ok),
+            (BR, Some("gzip"), refused),
+            (ZSTD, Some("br"), refused),
+            (0, Some("gzip"), refused),
+            (0, Some("br"), refused),
+            (GZIP | NO_IDENTITY, Some("gzip"), ok),
+            (STAR, Some("gzip"), ok),
+            (STAR, Some("zstd"), ok),
+            (STAR | NO_IDENTITY, Some("br"), ok),
+            // Anything else is refused, whatever the request accepted.
+            (STAR, Some("x-gzip"), refused),
+            (GZIP | STAR, Some("compress"), refused),
+            (GZIP, Some("gzip2"), refused),
+            (GZIP, Some("dcb"), refused),
+            (GZIP, Some("gzip, br"), refused),
+            (GZIP | BR, Some("gzip, br"), refused),
+            (GZIP, Some("gzip, gzip"), refused),
+            (GZIP, Some("gzip,"), refused),
+            (GZIP, Some(",gzip"), refused),
+            (GZIP, Some(""), refused),
+            (GZIP, Some(" "), refused),
+            (GZIP, Some("gzip;q=1"), refused),
+            (0, Some("identity, gzip"), refused),
+        ];
+        for (class, value, expected) in cases {
+            let verdict = match value {
+                Some(value) => encoding_accepted(class, &encoded(value)),
+                None => encoding_accepted(class, &plain),
+            };
+            assert_eq!(
+                verdict, expected,
+                "class {class:#b}, content-encoding {value:?}"
+            );
+        }
+        // The class comes from the request's own Accept-Encoding text.
+        assert_eq!(
+            encoding_accepted(class("x-gzip"), &encoded("gzip")),
+            refused,
+            "an unknown name in the request is class 0"
+        );
+        assert_eq!(encoding_accepted(class("x-gzip"), &plain), ok);
+        assert_eq!(
+            encoding_accepted(class("gzip, x-gzip"), &encoded("gzip")),
+            ok
+        );
+        assert_eq!(
+            encoding_accepted(class("gzip;q=0"), &encoded("gzip")),
+            refused
+        );
+        assert_eq!(encoding_accepted(class("identity;q=0"), &plain), refused);
+        assert_eq!(encoding_accepted(class("*;q=0"), &plain), refused);
+        assert_eq!(encoding_accepted(class("*;q=0, identity"), &plain), ok);
+    }
+
+    #[test]
+    fn several_content_encoding_lines_and_unreadable_values_are_refused() {
+        use crate::cache::key::GZIP;
+        let mut two = head(200, &[("content-encoding", "gzip")]);
+        two.append_header("content-encoding", "gzip").unwrap();
+        assert_eq!(
+            encoding_accepted(GZIP, &two),
+            Err(NotStored::EncodingNotAccepted)
+        );
+        let mut raw = head(200, &[]);
+        raw.append_header("content-encoding", &b"gz\xffip"[..])
+            .unwrap();
+        assert_eq!(
+            encoding_accepted(GZIP, &raw),
+            Err(NotStored::EncodingNotAccepted)
+        );
+        let mut bad_then_good = head(200, &[]);
+        bad_then_good
+            .append_header("content-encoding", &b"\xff"[..])
+            .unwrap();
+        bad_then_good
+            .append_header("content-encoding", "gzip")
+            .unwrap();
+        assert_eq!(
+            encoding_accepted(GZIP, &bad_then_good),
+            Err(NotStored::EncodingNotAccepted)
+        );
+    }
+
+    #[test]
+    fn the_encoding_rule_does_not_change_what_admit_decides() {
+        // `admit` keeps its signature and verdicts; the encoding check is its own step.
+        let p = policy();
+        let encoded = ok(
+            &p,
+            &[
+                ("cache-control", "max-age=60"),
+                ("content-encoding", "gzip"),
+            ],
+        );
+        assert!(encoded.is_ok());
     }
 }

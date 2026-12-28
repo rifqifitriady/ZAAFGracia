@@ -106,10 +106,11 @@ pub enum NotStored {
     Fingerprint,
     StorageError,
     Uncacheable304,
+    EncodingNotAccepted,
 }
 
 impl NotStored {
-    pub const ALL: [NotStored; 23] = [
+    pub const ALL: [NotStored; 24] = [
         NotStored::Status,
         NotStored::SetCookie,
         NotStored::NoStore,
@@ -133,6 +134,7 @@ impl NotStored {
         NotStored::Fingerprint,
         NotStored::StorageError,
         NotStored::Uncacheable304,
+        NotStored::EncodingNotAccepted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -160,6 +162,7 @@ impl NotStored {
             NotStored::Fingerprint => "fingerprint",
             NotStored::StorageError => "storage_error",
             NotStored::Uncacheable304 => "uncacheable_304",
+            NotStored::EncodingNotAccepted => "encoding_not_accepted",
         }
     }
 
@@ -224,6 +227,7 @@ mod tests {
             "fingerprint",
             "storage_error",
             "uncacheable_304",
+            "encoding_not_accepted",
         ] {
             assert!(!NotStored::stable_name(name), "{name}");
         }
