@@ -160,7 +160,7 @@ def test_apply_mode_needs_a_regular_config_file(gatewayd_bin: Path, tmp_path: Pa
 
 def test_an_unexpected_startup_value_error_is_exit_3_with_a_message(gatewayd_bin: Path, tmp_path: Path, capsys,
                                                                     monkeypatch) -> None:
-    """U3a final review I1 backstop: a damaged state file never ends in a traceback."""
+    """A damaged state file never ends in a traceback."""
     import zaaf_console.app as app_module
 
     def broken(*_args, **_kwargs):

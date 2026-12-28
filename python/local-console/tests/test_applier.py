@@ -284,7 +284,7 @@ def test_audit_records_never_hold_config_bodies(env) -> None:
     assert "CANARY-SECRET-9f2c" not in log and '"phase":"finished"' in log
 
 
-# --- adaptations to the fixed Task 1-3 code and the real V6 admin server -------------------------
+# --- adaptations to the earlier code and the real V6 admin server -------------------------
 
 
 def audit_lines(state: Path) -> list[dict]:
@@ -344,7 +344,7 @@ def test_a_history_failure_writes_nothing_and_closes_the_audit_pair(env) -> None
     assert live_path.read_bytes() == serialise(BASE) and generation == 1
     started, finished = audit_lines(state)[-2:]
     assert started["phase"] == "started" and finished["phase"] == "finished"
-    # A refusal (nothing written) is closed as `refused` with its real status, never a 200 outcome (M5).
+    # A refusal (nothing written) is closed as `refused` with its real status, never a 200 outcome.
     assert finished["state"] == "refused" and finished["code"] == "file_write_failed"
     assert finished["http_status"] == 500
     assert finished["file_reverted"] is False and finished["durable"] is None
@@ -795,7 +795,7 @@ def test_an_applier_can_take_a_lock_acquired_first(env) -> None:
 
 
 def test_reconcile_finds_a_dangling_started_record_behind_other_records(env) -> None:
-    """Task 4 review I4: a reauth_failed or apply_refused written after the crash must not hide it."""
+    """A reauth_failed or apply_refused written after the crash must not hide it."""
     sock, live_path, state = env
     base_sha = sha256_hex(serialise(BASE))
     audit = AuditLog(state)
@@ -833,7 +833,7 @@ def test_reconcile_leaves_a_closed_log_alone(env) -> None:
 
 
 def test_outcome_records_carry_http_status_and_duration(env) -> None:
-    """Task 4 review M6 / spec §3.5: every outcome record says what HTTP answered and how long it took."""
+    """Spec §3.5: every outcome record says what HTTP answered and how long it took."""
     async def body(applier, gw, live_path, state):
         await applier.run(op(2, doc("a")))
         live_path.write_bytes(serialise(doc("by hand")))
@@ -861,7 +861,7 @@ def test_a_claimed_operation_is_in_flight_until_released(env) -> None:
         applier.close()
 
 
-# --- U3a fix wave: Task 4 review I1, I2, I3, M1-M5, M7 ----------------------------------------------
+# --- state, cancellation, timing and retry edge cases ----------------------------------------------
 
 
 def _twenty_then_roll_back_to_the_oldest(applier, state):
@@ -878,7 +878,7 @@ def _twenty_then_roll_back_to_the_oldest(applier, state):
 
 
 def test_the_revision_an_inconsistent_result_names_is_never_pruned(env) -> None:
-    """Task 4 review I3 (probe `history`): roll back to the oldest revision, then fail a revert."""
+    """Probe `history`: roll back to the oldest revision, then fail a revert."""
     async def body(applier, gw, live_path, state):
         oldest = await _twenty_then_roll_back_to_the_oldest(applier, state)
 
@@ -896,7 +896,7 @@ def test_the_revision_an_inconsistent_result_names_is_never_pruned(env) -> None:
 
 
 def test_the_applied_revision_survives_an_apply_that_is_rejected(env) -> None:
-    """Task 4 review I3: `applied.json.history_id` never dangles, so /history keeps its `current` entry."""
+    """`applied.json.history_id` never dangles, so /history keeps its `current` entry."""
     async def body(applier, gw, live_path, state):
         oldest = await _twenty_then_roll_back_to_the_oldest(applier, state)
         gw.reload_replies = [problem(422, "CONFIG_INVALID")]
@@ -913,7 +913,7 @@ def _enospc(*_args, **_kwargs):
 
 
 def test_an_applied_state_that_cannot_be_saved_after_the_write_is_a_warning(env, monkeypatch) -> None:
-    """Task 4 review I1 (probe `oserror`): ENOSPC in the state dir after a successful reload."""
+    """Probe `oserror`: ENOSPC in the state dir after a successful reload."""
     import zaaf_console.apply_file as apply_file
 
     async def body(applier, gw, live_path, state):
@@ -1047,7 +1047,7 @@ class FailingOnceLiveFile(LiveFile):
 @pytest.mark.parametrize(("code", "status"), [("file_write_failed", 500), ("live_file_bind_mounted", 409),
                                               ("live_dir_unavailable", 503)])
 def test_a_write_time_refusal_is_never_replayed(env, code: str, status: int) -> None:
-    """Task 5 review I1 / contract §1: nothing was written, so a retry with the same id runs again."""
+    """Contract §1: nothing was written, so a retry with the same id runs again."""
     sock, live_path, state = env
 
     async def body(applier, gw, live_path, state):
@@ -1069,7 +1069,7 @@ def test_a_write_time_refusal_is_never_replayed(env, code: str, status: int) -> 
 
 
 def test_a_cancelled_caller_does_not_stop_the_operation(env) -> None:
-    """Task 4 review I2 (probe `cancel`): the client went away or the request was cancelled mid-reload."""
+    """Probe `cancel`: the client went away or the request was cancelled mid-reload."""
     async def body(applier, gw, live_path, state):
         gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=0.3)]
         caller = asyncio.create_task(applier.run(op(2, doc("a"))))
@@ -1145,7 +1145,7 @@ def lost(reply: Reply) -> Reply:
 
 
 def test_a_lost_answer_is_never_reverted_before_the_reload_has_run(env) -> None:
-    """Task 4 review M1: old sha and old generation, but `last_reload` predates the request: not applied *yet*."""
+    """Old sha and old generation, but `last_reload` predates the request: not applied *yet*."""
     async def body(applier, gw, live_path, state):
         gw.reload_replies = [Reply(500, {}, close_without_answer=True)]  # nothing recorded: still running
         return await applier.run(op(2, doc("a"))), live_path.read_bytes()
@@ -1156,7 +1156,7 @@ def test_a_lost_answer_is_never_reverted_before_the_reload_has_run(env) -> None:
 
 
 def test_a_lost_answer_published_late_in_the_window_is_active(env) -> None:
-    """Task 4 review M1: the first status reads show the old sha; the publish lands a moment later."""
+    """The first status reads show the old sha; the publish lands a moment later."""
     async def body(applier, gw, live_path, state):
         def lost_then_published_later():
             asyncio.get_running_loop().call_later(0.1, gw._load)
@@ -1171,7 +1171,7 @@ def test_a_lost_answer_published_late_in_the_window_is_active(env) -> None:
 
 
 def test_a_lost_answer_after_an_older_failed_reload_is_not_reverted(env) -> None:
-    """Task 4 review M1: a failed `last_reload` from before this request says nothing about this request."""
+    """A failed `last_reload` from before this request says nothing about this request."""
     async def body(applier, gw, live_path, state):
         gw._record("invalid")
         gw.last_reload["at_ms"] -= 60_000  # an earlier failed reload
@@ -1183,7 +1183,7 @@ def test_a_lost_answer_after_an_older_failed_reload_is_not_reverted(env) -> None
 
 
 def test_busy_while_another_reload_published_the_file_is_unverified(env) -> None:
-    """Task 4 review M2: a SIGHUP reload held the lock and loaded the console's new file."""
+    """A SIGHUP reload held the lock and loaded the console's new file."""
     async def body(applier, gw, live_path, state):
         replies = [problem(409, "reload_in_progress") for _ in range(4)]
 
@@ -1202,7 +1202,7 @@ def test_busy_while_another_reload_published_the_file_is_unverified(env) -> None
 
 
 def test_a_refusal_while_another_reload_published_the_file_is_unverified(env) -> None:
-    """Task 4 review M2: the old snapshot is checked, not assumed, before every revert."""
+    """The old snapshot is checked, not assumed, before every revert."""
     async def body(applier, gw, live_path, state):
         def invalid_then_sighup():
             gw._load()
@@ -1222,7 +1222,7 @@ class PermissionDeniedAdmin(AdminClient):
 
 
 def test_permission_denied_at_the_probe_is_socket_permission_denied(env) -> None:
-    """Task 4 review M7: EACCES on the admin socket."""
+    """EACCES on the admin socket."""
     sock, live_path, state = env
 
     async def body(applier, gw, live_path, state):
@@ -1235,7 +1235,7 @@ def test_permission_denied_at_the_probe_is_socket_permission_denied(env) -> None
 
 
 def test_busy_is_retried_exactly_three_times_two_seconds_apart(env) -> None:
-    """Task 4 review M7: RELOAD_RETRIES = 3 and RETRY_DELAY = 2.0 are pinned."""
+    """RELOAD_RETRIES = 3 and RETRY_DELAY = 2.0 are pinned."""
     from zaaf_console.applier import RETRY_DELAY
 
     sleeps: list[float] = []
@@ -1256,7 +1256,7 @@ def test_busy_is_retried_exactly_three_times_two_seconds_apart(env) -> None:
 
 
 def test_a_status_failure_after_a_200_reload_settles_on_the_next_status(env) -> None:
-    """Task 4 review M7: the reload answered 200, the status call right after it failed once."""
+    """The reload answered 200, the status call right after it failed once."""
     async def body(applier, gw, live_path, state):
         status = gw.fake.routes[("GET", "/v1/status")]
         failures = [Reply(close_without_answer=True)]
@@ -1273,7 +1273,7 @@ def test_a_status_failure_after_a_200_reload_settles_on_the_next_status(env) -> 
 
 
 def test_a_reload_timeout_after_send_settles_by_status(env) -> None:
-    """Task 4 review M7: the reload answer arrived after the client's reload timeout (0.5 s here)."""
+    """The reload answer arrived after the client's reload timeout (0.5 s here)."""
     async def body(applier, gw, live_path, state):
         gw.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=1.0)]
         return await applier.run(op(2, doc("a")))
@@ -1283,7 +1283,7 @@ def test_a_reload_timeout_after_send_settles_by_status(env) -> None:
 
 
 def test_internal_error_with_no_status_is_unknown_and_never_reverted(env) -> None:
-    """Task 4 review M7: 500 `internal`, then the status route is gone."""
+    """500 `internal`, then the status route is gone."""
     async def body(applier, gw, live_path, state):
         def internal_and_status_gone():
             gw.fake.routes[("GET", "/v1/status")] = Reply(close_without_answer=True)
@@ -1310,7 +1310,7 @@ def test_internal_error_with_a_third_sha_is_unknown(env) -> None:
     assert (result["state"], result["code"], result["file_reverted"]) == ("unknown", "internal", False)
 
 
-# --- Task 4 review M3: reconcile closes recoverable cases from evidence, and defers when it cannot tell ---
+# --- reconcile closes recoverable cases from evidence, and defers when it cannot tell ---
 
 
 def _crashed_after_the_write(state: Path, live_path: Path, *, age_s: float = 0.0, acknowledge: bool = False) -> bytes:
@@ -1423,7 +1423,7 @@ def test_adopt_closes_an_unsettled_operation_as_unknown(env) -> None:
 
 
 def test_reconcile_with_a_live_file_holding_neither_sha_is_unknown(env) -> None:
-    """Task 4 review M7: the reconcile `unknown` branch."""
+    """The reconcile `unknown` branch."""
     async def body(applier, gw, live_path, state):
         _crashed_after_the_write(state, live_path)
         live_path.write_bytes(serialise(doc("someone else")))
@@ -1435,7 +1435,7 @@ def test_reconcile_with_a_live_file_holding_neither_sha_is_unknown(env) -> None:
     assert written == serialise(doc("someone else"))
 
 
-# --- Task 4 review M4: replay checks the operation kind ---------------------------------------------------
+# --- replay checks the operation kind ---------------------------------------------------
 
 
 def test_replay_refuses_an_operation_id_of_another_kind(env) -> None:
@@ -1458,7 +1458,7 @@ def test_replay_refuses_an_operation_id_of_another_kind(env) -> None:
     assert codes == [(409, "operation_conflict")] * 3 and generation == 2
 
 
-# --- U3a final review I2: a deferred reconcile is in flight, retried by polls, and moves the base ------
+# --- a deferred reconcile is in flight, retried by polls, and moves the base ------
 
 
 def test_unsettled_is_true_while_a_reconcile_is_deferred(env) -> None:
@@ -1550,7 +1550,7 @@ def test_a_failing_on_applied_never_changes_the_outcome(env) -> None:
 
 
 def test_a_runtime_that_does_not_serve_the_live_file_is_live_file_mismatch(env) -> None:
-    """Contract §8 (U3a final review m4): the refusal code matches the runtime reason."""
+    """Contract §8: the refusal code matches the runtime reason."""
     async def body(applier, gw, live_path, state):
         gw.active_sha = "f" * 64
         with pytest.raises(ApplyRefused) as error:

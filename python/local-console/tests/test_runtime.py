@@ -173,7 +173,7 @@ def test_status_fields_are_limited_to_the_v6_list(env) -> None:
 
 
 def test_no_drift_is_shown_while_an_operation_runs(env) -> None:
-    """Task 5 review I2: between the live write and the outcome, applied.json still names the old sha."""
+    """Between the live write and the outcome, applied.json still names the old sha."""
     sock, live, state = env
     write_applied(state, Applied(3, "a" * 64, None, 1, 0, "ok"))  # what drift looks like mid-apply
     busy = [True]
@@ -197,7 +197,7 @@ def test_no_drift_is_shown_while_an_operation_runs(env) -> None:
 
 
 def test_the_applied_state_comes_from_the_given_reader(env) -> None:
-    """Task 4 review I1: an applied state the applier holds in memory (applied.json not saved) is used."""
+    """An applied state the applier holds in memory (applied.json not saved) is used."""
     sock, live, state = env
     sha = sha256_hex(live.read_bytes())
 

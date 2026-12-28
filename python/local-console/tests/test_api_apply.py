@@ -536,7 +536,7 @@ def test_runtime_snapshot_shape(apply_env) -> None:
     assert runtime["applied"]["seq"] == 0 and runtime["applied"]["status"] == "ok"
     assert runtime["flags"] == {
         "drift": False, "file_ahead_of_runtime": False, "restart_pending": False, "inconsistent": False, "in_sync": True,
-        "apply_in_progress": False,  # Task 5 review I2
+        "apply_in_progress": False,
     }
 
 
@@ -635,7 +635,7 @@ def test_a_dangling_started_record_is_reconciled_at_startup(env) -> None:
 
 
 def test_startup_reconcile_looks_past_records_written_after_the_crash(env) -> None:
-    """Task 4 review I4: a reauth_failed after the interrupted `started` must not hide it."""
+    """A reauth_failed after the interrupted `started` must not hide it."""
     env.client.app.state.services.apply.applier.close()
     sha = sha256_hex(env.live.read_bytes())
     crashed = op_id()
@@ -649,7 +649,7 @@ def test_startup_reconcile_looks_past_records_written_after_the_crash(env) -> No
 
 
 def test_audit_records_carry_http_status_and_duration(apply_env) -> None:
-    """Task 4 review M6 / spec §3.5."""
+    """Spec §3.5."""
     client, gateway, live, clock = apply_env
     post_apply(client, edit_draft(client, rename_first_route))
     gateway.ready = False
@@ -665,7 +665,7 @@ def test_audit_records_carry_http_status_and_duration(apply_env) -> None:
     assert "wrong" not in json.dumps(records)
 
 
-# --- in flight from the moment the request is accepted (console polling, U3b Task 9) -----------------
+# --- in flight from the moment the request is accepted (console polling) -----------------
 
 
 class GatedRunner:
@@ -758,12 +758,12 @@ def test_a_refused_request_releases_its_claim(apply_env) -> None:
     assert client.app.state.services.apply.applier.in_flight(uid) is False
 
 
-# --- U3a fix wave: Task 5 review I1 and I2 ---------------------------------------------------------
+# --- a refused apply is not stored, and a running apply is reported ---------------------------------------------------------
 
 
 @pytest.mark.parametrize(("code", "status"), [("file_write_failed", 500), ("live_file_bind_mounted", 409)])
 def test_a_write_time_refusal_is_not_replayed(env, monkeypatch, code: str, status: int) -> None:
-    """Task 5 review I1 / contract §1: a refusal (nothing written) is not stored; a retry runs again."""
+    """Contract §1: a refusal (nothing written) is not stored; a retry runs again."""
     from zaaf_console.apply_file import ApplyFileError, LiveFile
 
     real_replace = LiveFile.replace
@@ -790,7 +790,7 @@ def test_a_write_time_refusal_is_not_replayed(env, monkeypatch, code: str, statu
 
 
 def test_runtime_shows_no_drift_while_an_apply_runs(env) -> None:
-    """Task 5 review I2: no false "changed outside the console" while the reload is running."""
+    """No false "changed outside the console" while the reload is running."""
     client, gateway = env.client, env.gateway
     gateway.reload_replies = [Reply(200, {"generation": 2, "previous": 1, "changed": True, "warnings": []}, delay=1.5)]
     version = edit_draft(client, rename_first_route)
@@ -813,7 +813,7 @@ def test_runtime_shows_no_drift_while_an_apply_runs(env) -> None:
 
 
 def test_an_operation_id_of_another_kind_is_a_conflict(apply_env) -> None:
-    """Task 4 review M4: an id is replayed only by the route that ran it."""
+    """An id is replayed only by the route that ran it."""
     client = apply_env[0]
     uid = op_id()
     assert post_apply(client, edit_draft(client, rename_first_route), operation_id=uid).status_code == 200
@@ -826,7 +826,7 @@ def test_an_operation_id_of_another_kind_is_a_conflict(apply_env) -> None:
 
 
 def test_a_poll_settles_a_deferred_reconcile(env) -> None:
-    """Task 4 review M3: an operation reconcile could not settle is 409 while it waits, then its outcome."""
+    """An operation reconcile could not settle is 409 while it waits, then its outcome."""
     import time
 
     client = env.client
@@ -851,7 +851,7 @@ def test_a_poll_settles_a_deferred_reconcile(env) -> None:
     assert done.status_code == 200 and (done.json()["state"], done.json()["code"]) == ("active", "interrupted")
 
 
-# --- U3a final review I1: a damaged audit line never takes down Apply, Rollback, Adopt or startup ----
+# --- A damaged audit line never takes down Apply, Rollback, Adopt or startup ----
 
 
 def test_a_garbled_audit_line_does_not_stop_apply_rollback_or_adopt(env) -> None:
@@ -916,7 +916,7 @@ def test_a_short_audit_write_is_refused_and_leaves_nothing_behind(env, monkeypat
     assert client.app.state.services.apply.audit.verify()
 
 
-# --- U3a final review I2 (contract §7, §8): a deferred reconcile is running, never drift ---------------
+# --- Contract §7, §8: a deferred reconcile is running, never drift ---------------
 
 
 def _crash_mid_reload(env) -> str:
@@ -981,7 +981,7 @@ def test_a_settled_reconcile_found_by_a_result_poll_moves_the_base(env) -> None:
     assert client.get("/api/console/diff").json()["changes"] != []  # the draft is kept; the base moved
 
 
-# --- U3a final review I3 (contract §1, §8): a replay never answers 412, for Rollback too ----------------
+# --- Contract §1, §8: a replay never answers 412, for Rollback too ----------------
 
 
 def test_a_rollback_retry_that_races_the_first_finish_replays_never_412(env, monkeypatch) -> None:
