@@ -36,13 +36,12 @@ pub const CONTACT_CAP: u64 = 4096;
 /// The credential fence: epochs, generations and revoked ids with their
 /// expiry. No verifier, key or consumer is ever written. The byte cap is the
 /// only bound, and it is sized for the most a node can hold. One tombstone is
-/// written as `["<16 characters>",<10 digits>],`: 32 bytes. A registry holds
-/// at most `MAX_KEY_SETS` (32) key sets, and a key set's fence at most 20,000
-/// tombstones (10,000 in the live set, the limit of spec section 4.3, and up
-/// to as many remembered ones). 32 x 20,000 x 32 bytes is 20,480,000 bytes,
-/// plus under 200 bytes of header and fence per key set: about 20.5 MB, under
-/// the 24 MiB (25,165,824 bytes) below. Even at the 10,000 per key set of the
-/// spec alone the file is about 10.3 MB.
+/// written as `["<16 characters>",<12 digits>],`: 34 bytes, 12 digits being
+/// the most `MAX_EXPIRY_UNIX` allows. A registry holds at most `MAX_KEY_SETS`
+/// (32) key sets, and a key set's fence at most 20,000 tombstones (10,000 in
+/// the live set and up to 10,000 remembered). 32 x 20,000 x 34 bytes is
+/// 21,760,000 bytes, plus under 200 bytes of header and fence per key set:
+/// about 21.8 MB, under the 24 MiB (25,165,824 bytes) below.
 pub const CREDENTIALS_FILE: &str = "credentials.v1";
 pub const CREDENTIALS_CAP: u64 = 25_165_824;
 pub const CACHE_DIRECTORY_INVALID: &str = "CACHE_DIRECTORY_INVALID";

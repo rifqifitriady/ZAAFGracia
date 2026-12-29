@@ -24,6 +24,10 @@ pub const MAX_VALUE_BYTES: usize = 32;
 /// A verifier key is 32 random bytes.
 pub const VERIFIER_KEY_BYTES: usize = 32;
 pub const MAX_CLAIM_BYTES: usize = 512;
+/// The latest `expires_at` or tombstone `until` accepted (9999-12-31T23:59:59Z,
+/// 12 digits). The spec bounds real expiries to at most 1,830 days ahead; this
+/// bound only keeps the persisted fence file within its size cap.
+pub const MAX_EXPIRY_UNIX: i64 = 253_402_300_799;
 /// The digest of a set, a corruption check and not an authenticator.
 pub type Digest = [u8; 32];
 
@@ -207,6 +211,12 @@ impl SetData {
             || self.keys.len() > MAX_KEY_VERSIONS
         {
             return Err(Nack::TooLarge);
+        }
+        let in_range = |t: i64| (0..=MAX_EXPIRY_UNIX).contains(&t);
+        if !self.credentials.values().all(|c| in_range(c.expires_at))
+            || !self.tombstones.values().all(|until| in_range(*until))
+        {
+            return Err(Nack::SetInvalid("an expiry is out of range"));
         }
         for consumer in self.consumers.values() {
             consumer.check()?;
@@ -514,6 +524,24 @@ pub(crate) mod tests {
         let mut d = sample();
         d.consumers.get_mut(&Arc::from("acme")).unwrap().scopes =
             Arc::from(vec!["has space".to_string()]);
+        assert!(matches!(d.validate(), Err(Nack::SetInvalid(_))));
+    }
+
+    #[test]
+    fn an_expiry_is_accepted_up_to_the_bound_and_refused_beyond_it() {
+        let mut d = sample();
+        d.credentials.get_mut(&[1; 10]).unwrap().expires_at = MAX_EXPIRY_UNIX;
+        d.tombstones.insert([8; 10], MAX_EXPIRY_UNIX);
+        assert!(d.validate().is_ok());
+        d.credentials.get_mut(&[1; 10]).unwrap().expires_at = MAX_EXPIRY_UNIX + 1;
+        assert!(matches!(d.validate(), Err(Nack::SetInvalid(_))));
+        d.credentials.get_mut(&[1; 10]).unwrap().expires_at = 2_000;
+        d.tombstones.insert([8; 10], MAX_EXPIRY_UNIX + 1);
+        assert!(matches!(d.validate(), Err(Nack::SetInvalid(_))));
+        d.tombstones.insert([8; 10], -1);
+        assert!(matches!(d.validate(), Err(Nack::SetInvalid(_))));
+        d.tombstones.remove(&[8; 10]);
+        d.credentials.get_mut(&[1; 10]).unwrap().expires_at = -1;
         assert!(matches!(d.validate(), Err(Nack::SetInvalid(_))));
     }
 
