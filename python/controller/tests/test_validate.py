@@ -1,10 +1,12 @@
-"""The `gatewayd check` runner (K1 design 6.1): bounded, no shell, the Kubernetes context, and the
+"""The `gatewayd check` runner (K1 design 4.4): bounded, no shell, the Kubernetes context, and the
 real binary for the documents the adapter builds."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +15,7 @@ from typing import Any
 import pytest
 from test_adapter import gateway, http, https, run as adapt_run
 
-from gateway_controller.validate import CheckFailure, Validator
+from gateway_controller.validate import MAX_DOCUMENT_BYTES, CheckFailure, Validator
 
 
 def run(coro: Any) -> Any:
@@ -184,3 +186,148 @@ print(json.dumps({{"valid": True}}))
     done = [r for r in results if not isinstance(r, BaseException)]
     assert len(busy) == 1 and len(done) == 4 and len(list(marks.iterdir())) == 4
     assert runner.runnable  # a busy answer says nothing about the program
+
+
+def gone(pid: int, wait: float = 3.0) -> bool:
+    """True once no process has this pid (a killed child may take a moment to be reaped by init)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+SWITCH = """
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+mode = open(config, "rb").read()
+if mode == b"slow":
+    time.sleep(30)
+if mode == b"garbage":
+    print("not json")
+    sys.exit(0)
+print(json.dumps({"valid": True}))
+"""
+
+
+def test_a_failed_run_followed_by_a_timeout_does_not_make_the_runner_runnable(fake_gatewayd: Callable[[str], Path]) -> None:
+    runner = Validator(str(fake_gatewayd(SWITCH)), timeout=5)
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"garbage"))
+    assert caught.value.kind == "failed" and not runner.runnable
+    runner._timeout = 0.3
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"slow"))
+    assert caught.value.kind == "timeout" and not runner.runnable
+    runner._timeout = 5
+    assert run(runner.check(b"{}")).valid and runner.runnable
+
+
+def test_an_unavailable_program_followed_by_a_timeout_stays_not_runnable(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    runner = Validator(str(tmp_path / "absent"), timeout=0.3)
+    with pytest.raises(CheckFailure):
+        run(runner.check(b"{}"))
+    assert not runner.runnable
+    runner._binary = str(fake_gatewayd(SWITCH))  # the program appears, but hangs
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"slow"))
+    assert caught.value.kind == "timeout" and not runner.runnable
+    runner._timeout = 5
+    assert run(runner.check(b"{}")).valid and runner.runnable
+
+
+def test_a_good_version_does_not_restore_a_runner_whose_last_check_failed(fake_gatewayd: Callable[[str], Path]) -> None:
+    runner = Validator(str(fake_gatewayd(SWITCH)))
+    with pytest.raises(CheckFailure):
+        run(runner.check(b"garbage"))
+    assert run(runner.version()) == "gatewayd fake"
+    assert not runner.runnable and runner.last_failure == "failed"
+    assert run(runner.check(b"{}")).valid and runner.runnable
+
+
+def test_a_good_version_restores_a_failure_that_the_version_check_found(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    runner = Validator(str(tmp_path / "absent"))
+    with pytest.raises(CheckFailure):
+        run(runner.version())
+    assert not runner.runnable
+    runner._binary = str(fake_gatewayd(SWITCH))
+    assert run(runner.version()) == "gatewayd fake" and runner.runnable and runner.last_failure is None
+
+
+def test_a_temp_dir_that_cannot_be_made_is_unavailable(fake_gatewayd: Callable[[str], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
+    runner = Validator(str(fake_gatewayd(SWITCH)))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "unavailable" and not runner.runnable
+
+
+def test_a_file_that_cannot_be_written_is_unavailable_and_the_temp_dir_is_removed(
+    fake_gatewayd: Callable[[str], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "tmp-root"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    real_open = os.open
+
+    def refuse(path: Any, flags: int, mode: int = 0o777, **kw: Any) -> int:
+        if str(path).endswith("config.json"):
+            raise OSError(28, "no space left")
+        return real_open(path, flags, mode, **kw)
+
+    monkeypatch.setattr("gateway_controller.validate.os.open", refuse)
+    runner = Validator(str(fake_gatewayd(SWITCH)))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "unavailable" and not runner.runnable and list(root.iterdir()) == []
+
+
+def test_output_nested_too_deeply_is_a_failure(fake_gatewayd: Callable[[str], Path]) -> None:
+    runner = Validator(str(fake_gatewayd("sys.stdout.write('[' * 400000)")))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "failed" and not runner.runnable
+
+
+def test_a_document_over_the_cap_is_refused_before_anything_runs(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    runner = Validator(str(fake_gatewayd(f"open({str(marker)!r}, 'w').close()\nprint(json.dumps({{'valid': True}}))")))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"x" * (MAX_DOCUMENT_BYTES + 1)))
+    assert caught.value.kind == "failed" and not marker.exists() and runner.runnable
+    assert run(runner.check(b"x" * MAX_DOCUMENT_BYTES)).valid and marker.exists()
+
+
+@pytest.mark.parametrize("cap", [None, 1000])
+def test_after_a_failure_the_child_is_dead_and_the_temp_dir_is_gone(fake_gatewayd: Callable[[str], Path], tmp_path: Path, cap: int | None) -> None:
+    record = tmp_path / "record.json"
+    flood = "sys.stdout.write('x' * 5000)\nsys.stdout.flush()\n" if cap else ""
+    body = f"""
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+json.dump({{"pid": os.getpid(), "config": config}}, open({str(record)!r}, "w"))
+{flood}time.sleep(30)
+"""
+    runner = Validator(str(fake_gatewayd(body)), timeout=0.5, **({"output_cap": cap} if cap else {}))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == ("output_too_large" if cap else "timeout")
+    seen = json.loads(record.read_text())
+    assert gone(seen["pid"]) and not Path(seen["config"]).parent.exists()
+
+
+def test_a_timeout_kills_what_the_program_started_too(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    record = tmp_path / "grandchild"
+    body = f"""
+import subprocess
+child = subprocess.Popen(["sleep", "30"])
+open({str(record)!r}, "w").write(str(child.pid))
+time.sleep(30)
+"""
+    runner = Validator(str(fake_gatewayd(body)), timeout=0.5)
+    started = time.monotonic()
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "timeout" and time.monotonic() - started < 0.5 + 2.5
+    assert gone(int(record.read_text()))

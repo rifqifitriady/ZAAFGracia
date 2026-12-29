@@ -176,7 +176,7 @@ class SecretSettings:
 
 @dataclass(frozen=True)
 class ValidatorSettings:
-    """The `gatewayd check` run that vets every document before it is sent (design 10.7)."""
+    """The `gatewayd check` run that vets every document before it is sent (K1 design 4.4)."""
 
     binary: str = "gatewayd"  # a bare name is looked up on PATH
     timeout_seconds: int = 5

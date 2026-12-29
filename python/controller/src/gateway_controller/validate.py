@@ -1,4 +1,4 @@
-"""The `gatewayd check` run that vets each document before it is sent (K1 design 6.1 and 10.7).
+"""The `gatewayd check` run that vets each document before it is sent (K1 design 4.4, 13 and 17).
 
 A copy of the control plane's runner, narrowed to what the controller needs (a copy per service by
 project convention, not an import): the bytes go to a private temp dir (0700) as a 0600 file, the
@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,8 @@ from typing import Any, Literal
 TIMEOUT_SECONDS = 5.0
 OUTPUT_CAP_BYTES = 1024 * 1024
 MAX_CONCURRENT_CHECKS = 4
+MAX_DOCUMENT_BYTES = 4 * 1024 * 1024  # the node's document cap (K1 design 13); a larger input is not run
+DRAIN_SECONDS = 2.0  # how long a killed child's pipes are drained
 SLOT_WAIT_SECONDS = 2.0
 HARD_FAILURES = 3  # timeouts or oversized outputs in a row after which the program counts as not runnable
 MAX_ERRORS = 8
@@ -87,27 +90,40 @@ class Validator:
         self._output_cap = output_cap
         self._slots = asyncio.Semaphore(max_concurrent)
         self._slot_wait = slot_wait
-        self.last_failure: FailureKind | None = None
-        self._hard_failures = 0  # runs in a row that timed out or wrote too much
+        self.last_failure: FailureKind | None = None  # the last failure, for reports; not what `runnable` reads
+        self._broken_by: Literal["check", "version"] | None = None  # who found the program unusable
+        self._hard_failures = 0  # checks in a row that timed out or wrote too much
 
     @property
     def runnable(self) -> bool:
-        """False once the last run could not start the program or the self-check failed, or after
-        `HARD_FAILURES` runs in a row that timed out or wrote too much; a good run makes it true again."""
-        return self.last_failure not in ("unavailable", "failed") and self._hard_failures < HARD_FAILURES
+        """False once a run could not start the program or got an answer that is not a verdict, or the
+        self-check failed, or after `HARD_FAILURES` checks in a row that timed out or wrote too much.
+        Only a good verdict makes it true again (a good `version()` restores only a failure that
+        `version()` itself found), so a later timeout cannot hide an earlier failure."""
+        return self._broken_by is None and self._hard_failures < HARD_FAILURES
+
+    def _note(self, kind: FailureKind, source: Literal["check", "version"], *, broken: bool, hard: bool = False) -> None:
+        self.last_failure = kind
+        if broken and self._broken_by != "check":
+            self._broken_by = source
+        if hard and source == "check":
+            self._hard_failures += 1
 
     async def version(self) -> str:
         """`gatewayd --version`, e.g. "gatewayd 0.2.0"; also the start-up self-check."""
-        stdout, status = await self._execute([self._binary, "--version"])
+        stdout, status = await self._execute([self._binary, "--version"], "version")
         text = stdout.decode("utf-8", errors="replace").strip()
         if status != 0 or not VERSION_RE.fullmatch(text):
-            self.last_failure = "failed"
+            self._note("failed", "version", broken=True)
             raise CheckFailure("failed", status)
-        self.last_failure = None
-        self._hard_failures = 0
+        if self._broken_by == "version":
+            self._broken_by = None
+            self.last_failure = None
         return text
 
     async def check(self, document: bytes) -> Verdict:
+        if len(document) > MAX_DOCUMENT_BYTES:
+            raise CheckFailure("failed")  # refused before a file is written; says nothing about the program
         try:
             await asyncio.wait_for(self._slots.acquire(), self._slot_wait)
         except TimeoutError:
@@ -118,26 +134,35 @@ class Validator:
             self._slots.release()
 
     async def _run(self, document: bytes) -> Verdict:
-        workdir = Path(tempfile.mkdtemp(prefix="gateway-controller-"))  # created as 0700
+        try:
+            workdir = Path(tempfile.mkdtemp(prefix="gateway-controller-"))  # created as 0700
+        except OSError as error:
+            self._note("unavailable", "check", broken=True)
+            raise CheckFailure("unavailable") from error
         try:
             config = workdir / "config.json"
-            fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(document)
+            try:
+                fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(document)
+            except OSError as error:
+                self._note("unavailable", "check", broken=True)
+                raise CheckFailure("unavailable") from error
             argv = [self._binary, "check", f"--config={config}", "--context=kubernetes", "--output=json"]
-            stdout, status = await self._execute(argv)
+            stdout, status = await self._execute(argv, "check")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
         try:
             verdict = _interpret(stdout, status)
         except CheckFailure as failure:
-            self.last_failure = failure.kind
+            self._note(failure.kind, "check", broken=True)
             raise
         self.last_failure = None
+        self._broken_by = None
         self._hard_failures = 0
         return verdict
 
-    async def _execute(self, argv: list[str]) -> tuple[bytes, int]:
+    async def _execute(self, argv: list[str], source: Literal["check", "version"]) -> tuple[bytes, int]:
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -145,9 +170,10 @@ class Validator:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"},
+                start_new_session=True,  # its own process group, so a timeout can kill what it started
             )
         except OSError as error:
-            self.last_failure = "unavailable"
+            self._note("unavailable", source, broken=True)
             raise CheckFailure("unavailable") from error
         finished = False
         try:
@@ -155,12 +181,10 @@ class Validator:
             finished = True
             return result
         except TimeoutError as error:
-            self.last_failure = "timeout"
-            self._hard_failures += 1
+            self._note("timeout", source, broken=source == "version", hard=True)
             raise CheckFailure("timeout") from error
         except _OutputTooLarge as error:
-            self.last_failure = "output_too_large"
-            self._hard_failures += 1
+            self._note("output_too_large", source, broken=source == "version", hard=True)
             raise CheckFailure("output_too_large") from error
         finally:
             if not finished:
@@ -182,14 +206,22 @@ class Validator:
 
 
 async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
-    """Kills the child, drains its pipes to EOF and reaps it."""
+    """Kills the child and everything in its process group, drains its pipes (for a short time: a
+    process that escaped the group may hold them) and reaps it."""
     if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
         with contextlib.suppress(ProcessLookupError):
             process.kill()
-    for stream in (process.stdout, process.stderr):
-        if stream is not None:
-            while await stream.read(64 * 1024):
-                pass
+
+    async def drain() -> None:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                while await stream.read(64 * 1024):
+                    pass
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(drain(), DRAIN_SECONDS)
     await process.wait()
 
 
@@ -210,7 +242,7 @@ def _interpret(stdout: bytes, status: int) -> Verdict:
         raise CheckFailure("failed", status)
     try:
         payload: Any = json.loads(stdout)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (ValueError, RecursionError) as error:  # not JSON, not UTF-8, or nested too deeply
         raise CheckFailure("failed", status) from error
     if not isinstance(payload, dict):
         raise CheckFailure("failed", status)
