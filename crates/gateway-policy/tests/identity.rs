@@ -74,6 +74,7 @@ fn evaluate_with(
         RequestFacts {
             authorization: &[auth],
             client_ip: None,
+            client_cert: None,
         },
         now,
     )
@@ -284,6 +285,7 @@ fn a_change_of_the_identity_fields_alone_keeps_the_keys_and_applies_the_new_rule
             RequestFacts {
                 authorization: &[auth.as_str()],
                 client_ip: None,
+                client_cert: None,
             },
             now,
         )
@@ -338,6 +340,7 @@ fn forward_credential_alone_keeps_the_keys_and_reaches_the_identity() {
             RequestFacts {
                 authorization: &[auth.as_str()],
                 client_ip: None,
+                client_cert: None,
             },
             now,
         )
@@ -414,6 +417,7 @@ mod authorization {
             RequestFacts {
                 authorization: &[auth],
                 client_ip: Some("10.0.0.7".parse().unwrap()),
+                client_cert: None,
             },
             Now {
                 monotonic: t0,

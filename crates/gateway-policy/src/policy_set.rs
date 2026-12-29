@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gateway_config::{JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
 
 use crate::authorization::Authorization;
+use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules};
 use crate::decision::Rejection;
 use crate::identity::{Identity, IdentityRules};
 use crate::jwks::JwksCache;
@@ -52,6 +53,8 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// A `client_cert` policy: the mapping of a verified certificate.
+    ClientCert(ClientCertRules),
     /// An `authorization` policy (E2b1): stateless, evaluated after the
     /// route's JWT policy and before its rate limits.
     Authorization(Authorization),
@@ -70,6 +73,9 @@ pub struct RequestFacts<'a> {
     /// proxy reported through the listener's `client_ip` header. `None`
     /// only for non-IP sockets.
     pub client_ip: Option<IpAddr>,
+    /// What the connection's TLS handshake found in the client certificate;
+    /// `None` when no certificate was presented.
+    pub client_cert: Option<&'a ClientCertEvidence>,
 }
 
 /// The time a request is evaluated at: monotonic for freshness and buckets,
@@ -172,10 +178,8 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
         Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
-        Policy::IpAccess(_)
-        | Policy::Cors(_)
-        | Policy::ClientCert(_)
-        | Policy::ResponseCache(_) => PolicyState::Native,
+        Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
+        Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
 
@@ -270,6 +274,7 @@ impl PolicySet {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
                 PolicyState::RateLimit { .. }
                 | PolicyState::Authorization(_)
+                | PolicyState::ClientCert(_)
                 | PolicyState::Native => None,
             })
             .collect()
@@ -308,21 +313,50 @@ impl PolicySet {
     /// token.
     pub fn decide(&self, policy_ids: &[String], request: RequestFacts<'_>, now: Now) -> Evaluation {
         let mut identity = None;
+        // Every credential the client presents has to verify, and one has to
+        // be presented (spec 7.2): a credential that is absent is not a
+        // failure while another route authenticator verifies; one that is
+        // present and wrong always is. The identity is the first verified
+        // authenticator's, in `policy_ids` order.
+        let mut missing: Option<Rejection> = None;
         for id in policy_ids {
             let Some(prepared) = self.by_id.get(id) else {
                 return Evaluation::refused(None, Rejection::InvalidToken);
             };
-            if let PolicyState::Jwt {
-                rules,
-                identity: identity_rules,
-                source,
-            } = prepared.state.as_ref()
-            {
-                match check_jwt(id, rules, identity_rules, source, request, now) {
-                    Ok(found) => identity = Some(found),
-                    Err(rejection) => return Evaluation::refused(None, rejection),
+            let checked = match prepared.state.as_ref() {
+                PolicyState::Jwt {
+                    rules,
+                    identity: identity_rules,
+                    source,
+                } => check_jwt(id, rules, identity_rules, source, request, now),
+                PolicyState::ClientCert(rules) => rules
+                    .authenticate(id, request.client_cert, unix_seconds(now.wall))
+                    .map_err(Rejection::ClientCert),
+                _ => continue,
+            };
+            match checked {
+                Ok(found) => {
+                    identity.get_or_insert(found);
                 }
+                Err(
+                    rejection @ (Rejection::MissingToken
+                    | Rejection::ClientCert(ClientCertReason::Missing)),
+                ) => {
+                    // With nothing presented the 401 carries the challenge of
+                    // every bound method that has one (spec 7.2). A client
+                    // certificate has none, so a refusal that carries a
+                    // challenge is kept, whatever the order of `policy_ids`.
+                    if missing.is_none_or(|kept| kept.headers().is_empty()) {
+                        missing = Some(rejection);
+                    }
+                }
+                Err(rejection) => return Evaluation::refused(None, rejection),
             }
+        }
+        if identity.is_none()
+            && let Some(rejection) = missing
+        {
+            return Evaluation::refused(None, rejection);
         }
         for id in policy_ids {
             if let Some(PolicyState::Authorization(authorization)) =
@@ -394,6 +428,12 @@ impl Evaluation {
             rejection: Some(rejection),
         }
     }
+}
+
+/// Whole seconds since the Unix epoch; a clock before it reads as 0.
+fn unix_seconds(wall: SystemTime) -> i64 {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn check_jwt(

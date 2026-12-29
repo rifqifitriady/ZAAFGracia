@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use gateway_config::CompiledRoute;
-use gateway_policy::{Evaluation, Now, RequestFacts};
+use gateway_policy::{ClientCertEvidence, Evaluation, Now, RequestFacts};
 use pingora::http::RequestHeader;
 
 use crate::snapshot::Snapshot;
@@ -16,6 +16,7 @@ pub(crate) fn enforce(
     route: &CompiledRoute,
     request: &RequestHeader,
     client_ip: Option<IpAddr>,
+    client_cert: Option<&ClientCertEvidence>,
 ) -> Evaluation {
     if route.policy_ids.is_empty() {
         return Evaluation {
@@ -36,6 +37,7 @@ pub(crate) fn enforce(
         RequestFacts {
             authorization: &authorization,
             client_ip,
+            client_cert,
         },
         Now::current(),
     )

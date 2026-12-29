@@ -478,6 +478,7 @@ fn spend(snapshot: &Snapshot) -> bool {
             RequestFacts {
                 authorization: &[],
                 client_ip: Some("10.0.0.9".parse().unwrap()),
+                client_cert: None,
             },
             Now::current(),
         )
