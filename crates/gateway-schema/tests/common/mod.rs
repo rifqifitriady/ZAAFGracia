@@ -1,7 +1,9 @@
 //! Helpers shared by the integration tests of this crate.
 #![allow(dead_code)]
 
-use gateway_schema::{Compiled, Keyword, Rejected, SchemaCode, Verdict, compile};
+use gateway_schema::{
+    Compiled, Keyword, Rejected, SchemaCode, ValidateLimits, Validation, Verdict, compile,
+};
 use serde_json::Value;
 
 /// Compiles and panics with the problems if the schema is rejected.
@@ -37,9 +39,28 @@ pub fn only_problem(schema: &Value) -> (SchemaCode, String, Option<String>) {
     all.into_iter().next().unwrap()
 }
 
-/// Compiles `schema` and validates `instance` against it.
+/// Compiles `schema` and validates `instance` against it with the default budget.
 pub fn check(schema: &Value, instance: &Value) -> Verdict {
-    compiled(schema).schema.validate(instance)
+    check_with(schema, instance, &ValidateLimits::default()).verdict
+}
+
+/// Compiles `schema` and validates `instance` against it under `limits`.
+pub fn check_with(schema: &Value, instance: &Value, limits: &ValidateLimits) -> Validation {
+    compiled(schema).schema.validate(instance, limits)
+}
+
+/// The steps one validation uses under a budget large enough never to matter.
+pub fn steps(schema: &Value, instance: &Value) -> u64 {
+    let limits = ValidateLimits {
+        max_steps: u64::MAX / 2,
+        ..ValidateLimits::default()
+    };
+    let validation = check_with(schema, instance, &limits);
+    assert!(
+        !matches!(validation.verdict, Verdict::Budget(_)),
+        "{schema} <- {instance}"
+    );
+    validation.steps
 }
 
 /// Asserts the instance is valid.

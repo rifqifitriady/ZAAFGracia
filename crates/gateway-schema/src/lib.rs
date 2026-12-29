@@ -30,4 +30,4 @@ pub use limits::ValidateLimits;
 pub use problem::{Note, NoteCode, SchemaCode, SchemaProblem};
 pub use text::sanitize_text;
 pub use totals::{Total, check_totals};
-pub use validate::{Verdict, Violation};
+pub use validate::{Budget, Validation, Verdict, Violation};

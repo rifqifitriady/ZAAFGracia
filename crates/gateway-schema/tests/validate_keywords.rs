@@ -427,7 +427,7 @@ fn undeclared_properties_are_checked_in_sorted_name_order() {
 
 #[test]
 fn a_hostile_instance_is_cut_by_the_schema_not_by_its_own_depth() {
-    use gateway_schema::Verdict;
+    use gateway_schema::{ValidateLimits, Verdict};
     // 5,000 levels of nesting, far beyond the default depth limit; the schema has two levels,
     // so the walk has two levels, whatever the instance does. A thread with a very small stack
     // would overflow if the call chain followed the instance.
@@ -447,7 +447,10 @@ fn a_hostile_instance_is_cut_by_the_schema_not_by_its_own_depth() {
             let mut map = serde_json::Map::new();
             map.insert("a".to_string(), deep);
             let instance = serde_json::Value::Object(map);
-            let verdict = compiled.schema.validate(&instance);
+            let verdict = compiled
+                .schema
+                .validate(&instance, &ValidateLimits::default())
+                .verdict;
             // dropping 5,000 nested arrays is the test's own cost, not the validator's
             std::mem::forget(instance);
             verdict
