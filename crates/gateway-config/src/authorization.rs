@@ -92,10 +92,37 @@ struct Needs<'a> {
     consumer_methods: Vec<&'a str>,
 }
 
-/// The consumer methods a route can authenticate: the route's `jwt` policy
-/// is the only authenticator in this slice, so a consumer of any other method
-/// is never the caller.
-const VERIFIED_METHODS: [&str; 1] = ["jwt"];
+/// The consumer methods a route can authenticate: `jwt` when the route binds a
+/// JWT policy, `api_key` when it binds an api_key policy, so a consumer of any
+/// other method is never the caller.
+fn produced_methods(jwt: bool, api_key: bool) -> Vec<&'static str> {
+    let mut methods = Vec::new();
+    if jwt {
+        methods.push("jwt");
+    }
+    if api_key {
+        methods.push("api_key");
+    }
+    methods
+}
+
+/// The `consumers_any` methods of a rule that the route never produces.
+fn dead_methods(n: &Needs<'_>, produced: &[&str]) -> Vec<String> {
+    let allowed = produced
+        .iter()
+        .map(|m| format!("`{m}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    n.consumer_methods
+        .iter()
+        .filter(|method| !produced.contains(method))
+        .map(|method| {
+            format!(
+                "consumers of method `{method}` (the route authenticates only {allowed} consumers)"
+            )
+        })
+        .collect()
+}
 
 fn needs(policy: &AuthorizationPolicy) -> Needs<'_> {
     let mut n = Needs::default();
@@ -139,13 +166,6 @@ fn missing(jwt: &JwtPolicy, n: &Needs<'_>) -> Vec<String> {
     for name in &n.claims {
         if !identity.is_some_and(|i| i.claims.iter().any(|c| c == name)) {
             out.push(format!("the claim `{name}` (not in identity.claims)"));
-        }
-    }
-    for method in &n.consumer_methods {
-        if !VERIFIED_METHODS.contains(method) {
-            out.push(format!(
-                "consumers of method `{method}` (the route authenticates only `jwt` consumers)"
-            ));
         }
     }
     out
@@ -214,7 +234,7 @@ pub(crate) fn check_bindings(
                 continue;
             }
             let wanted = needs(authorization);
-            let reasons = match jwt {
+            let mut reasons = match jwt {
                 Some(jwt) if !api_key => missing(jwt, &wanted),
                 // Scopes, roles and tenants come from the consumer of a key
                 // as well, so only the claims still depend on the JWT policy.
@@ -230,9 +250,14 @@ pub(crate) fn check_bindings(
                 }
                 None => Vec::new(),
             };
+            reasons.extend(dead_methods(
+                &wanted,
+                &produced_methods(jwt.is_some(), api_key),
+            ));
             if !reasons.is_empty() {
                 let who = match jwt {
-                    Some(jwt) => format!("the route's JWT policy `{}`", jwt.id),
+                    Some(jwt) if !api_key => format!("the route's JWT policy `{}`", jwt.id),
+                    Some(jwt) => format!("the route's JWT policy `{}` and api_key policy", jwt.id),
                     None => "the route's api_key policy".to_string(),
                 };
                 problems.push(Problem::new(

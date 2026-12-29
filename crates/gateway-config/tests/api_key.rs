@@ -282,3 +282,71 @@ fn a_document_without_key_sets_round_trips_without_the_field() {
     let written = serde_json::to_value(&config.spec).unwrap();
     assert!(written.get("credential_sets").is_none());
 }
+
+#[test]
+fn a_key_only_route_refuses_consumers_of_methods_it_does_not_produce() {
+    let at = (
+        "MISSING_DEPENDENCY",
+        "/spec/routes/0/policy_ids/1".to_string(),
+    );
+    for method in ["jwt", "introspection", "client_cert"] {
+        for side in ["require", "deny"] {
+            let rule = authz(
+                "authz",
+                json!({ side: {"consumers_any": [format!("{method}:mallory")]} }),
+            );
+            let d = doc(
+                json!([key_policy("key", json!({})), rule]),
+                &["key", "authz"],
+            );
+            assert_eq!(problems(&d), std::slice::from_ref(&at), "{side} {method}");
+        }
+    }
+    // One dead entry among live ones is still a dead entry.
+    let rule = authz(
+        "authz",
+        json!({"deny": {"consumers_any": ["api_key:alice", "jwt:mallory"]}}),
+    );
+    let d = doc(
+        json!([key_policy("key", json!({})), rule]),
+        &["key", "authz"],
+    );
+    assert_eq!(problems(&d), [at]);
+}
+
+#[test]
+fn a_key_only_route_accepts_api_key_consumers() {
+    for side in ["require", "deny"] {
+        let rule = authz(
+            "authz",
+            json!({ side: {"consumers_any": ["api_key:alice", "api_key:svc-1"]} }),
+        );
+        let d = doc(
+            json!([key_policy("key", json!({})), rule]),
+            &["key", "authz"],
+        );
+        assert_eq!(problems(&d), [], "{side}");
+    }
+}
+
+#[test]
+fn a_route_with_both_policies_accepts_both_kinds_of_consumer_and_refuses_the_rest() {
+    let both = |entries: Value| {
+        let rule = authz("authz", json!({"deny": {"consumers_any": entries}}));
+        doc(
+            json!([key_policy("key", json!({})), jwt("jwt"), rule]),
+            &["key", "jwt", "authz"],
+        )
+    };
+    assert_eq!(problems(&both(json!(["api_key:alice", "jwt:mallory"]))), []);
+    for entry in ["introspection:x", "client_cert:x"] {
+        assert_eq!(
+            problems(&both(json!(["api_key:alice", entry]))),
+            [(
+                "MISSING_DEPENDENCY",
+                "/spec/routes/0/policy_ids/2".to_string()
+            )],
+            "{entry}"
+        );
+    }
+}
