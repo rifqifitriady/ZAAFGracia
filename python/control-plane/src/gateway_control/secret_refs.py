@@ -8,13 +8,13 @@ from typing import Any
 
 
 # The kind of secret each reference field must name.
-REFERENCE_KINDS = {"certificate_ref": "tls_certificate", "private_key_ref": "tls_private_key"}
+REFERENCE_KINDS = {"certificate_ref": "tls_certificate", "private_key_ref": "tls_private_key", "ca_ref": "ca_bundle"}
 
 
 def references(document: Any) -> list[tuple[str, str]]:
     """`(secret id, JSON pointer of the reference)` in document order: `tls.certificate_ref` and
-    `tls.private_key_ref` of each HTTPS listener. The node keeps `tls` for HTTPS listeners only, so a
-    reference on an HTTP listener is not one."""
+    `tls.private_key_ref` of each HTTPS listener, then its `client_auth.ca_ref` (E2d). The node keeps `tls`
+    and `client_auth` for HTTPS listeners only, so a reference on an HTTP listener is not one."""
     spec = document.get("spec") if isinstance(document, dict) else None
     listeners = spec.get("listeners") if isinstance(spec, dict) else None
     found: list[tuple[str, str]] = []
@@ -22,13 +22,14 @@ def references(document: Any) -> list[tuple[str, str]]:
         for index, listener in enumerate(listeners):
             if not isinstance(listener, dict) or listener.get("protocol") != "HTTPS":
                 continue
-            tls = listener.get("tls")
-            if not isinstance(tls, dict):
-                continue
-            for key in REFERENCE_KINDS:
-                value = tls.get(key)
-                if isinstance(value, str):
-                    found.append((value, f"/spec/listeners/{index}/tls/{key}"))
+            for block, keys in (("tls", ("certificate_ref", "private_key_ref")), ("client_auth", ("ca_ref",))):
+                fields = listener.get(block)
+                if not isinstance(fields, dict):
+                    continue
+                for key in keys:
+                    value = fields.get(key)
+                    if isinstance(value, str):
+                        found.append((value, f"/spec/listeners/{index}/{block}/{key}"))
     return found
 
 
