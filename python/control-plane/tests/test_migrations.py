@@ -259,7 +259,7 @@ def test_the_cluster_the_tests_start_has_no_tcp_listener(pg: PgServer) -> None:
     assert pg.admin_dsn.startswith("host=/")
 
 
-# --- constraints on validations, the outbox and set epochs --------------------------------------
+# --- constraints on validations and the outbox ---------------------------------------------------
 
 
 def test_a_validation_is_per_set_sha_and_gatewayd_version(database: str) -> None:
