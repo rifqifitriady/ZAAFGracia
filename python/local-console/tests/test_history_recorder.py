@@ -19,6 +19,7 @@ from zaaf_console.history import (
 from zaaf_console.traffic import TrafficUnavailable
 
 HOUR = 3600
+START = 1_800_000_000  # a realistic wall clock, on an hour boundary
 
 
 def metrics(**routes: tuple[int, int, int]) -> str:
@@ -36,7 +37,7 @@ class Rig:
 
     def __init__(self, tmp_path: Path, address: str | None = "127.0.0.1:19090") -> None:
         self.mono = 1000.0
-        self.wall = 10 * HOUR + 30.0  # 30 s into hour 10
+        self.wall = START + 30.0  # 30 s into the first hour
         self.address = address
         self.answers: list[str | Exception] = []
         self.calls: list[tuple[str, int]] = []
@@ -72,16 +73,16 @@ def test_the_first_scrape_records_nothing_the_second_records_the_increase(tmp_pa
     rig.tick(metrics(orders=(10, 2, 1)), advance=0)
     assert rig.total() == []
     rig.tick(metrics(orders=(25, 3, 4)))
-    assert rig.store.read(0, "orders") == [HourRow(10 * HOUR, 19, 1, 3, 60)]
-    assert rig.total() == [HourRow(10 * HOUR, 19, 1, 3, 60)]
+    assert rig.store.read(0, "orders") == [HourRow(START, 19, 1, 3, 60)]
+    assert rig.total() == [HourRow(START, 19, 1, 3, 60)]
 
 
 def test_the_interval_belongs_to_the_utc_hour_of_the_later_scrape(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    rig.wall = 11 * HOUR - 20  # the first scrape is in hour 10
+    rig.wall = START + HOUR - 20  # the first scrape is in the first hour
     rig.tick(metrics(orders=(10, 0, 0)), advance=0)
-    rig.tick(metrics(orders=(30, 0, 0)), advance=60)  # 40 s into hour 11
-    assert [row.hour_utc for row in rig.total()] == [11 * HOUR]
+    rig.tick(metrics(orders=(30, 0, 0)), advance=60)  # 40 s into the second hour
+    assert [row.hour_utc for row in rig.total()] == [START + HOUR]
     assert rig.total()[0].requests == 20
 
 
@@ -99,14 +100,60 @@ def test_exactly_150_seconds_is_still_counted_with_its_length(tmp_path: Path) ->
     rig = Rig(tmp_path)
     rig.tick(metrics(orders=(10, 0, 0)), advance=0)
     rig.tick(metrics(orders=(40, 0, 0)), advance=MAX_GAP_SECONDS)
-    assert rig.total() == [HourRow(10 * HOUR, 30, 0, 0, 150)]
+    assert rig.total() == [HourRow(START, 30, 0, 0, 150)]
 
 
 def test_a_counter_reset_counts_the_new_value_as_the_increase(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
     rig.tick(metrics(orders=(100, 10, 5)), advance=0)
     rig.tick(metrics(orders=(4, 1, 0)))  # gatewayd restarted and counted these since
-    assert rig.total() == [HourRow(10 * HOUR, 5, 1, 0, 60)]
+    assert rig.total() == [HourRow(START, 5, 1, 0, 60)]
+
+
+def series(*lines: tuple[str, str, int]) -> str:
+    """A scrape of one route `orders` from (status_class, error, count) series."""
+    return "".join(
+        f'gatewayd_requests_total{{route="orders",status_class="{status}",error="{error}"}} {value}\n'
+        for status, error, value in lines
+    )
+
+
+def test_a_reset_is_found_per_series_so_the_other_series_keep_their_increase(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.tick(metrics(orders=(100, 0, 10)), advance=0)
+    rig.tick(metrics(orders=(150, 0, 5)))  # the 5xx counter restarted, the 2xx counter did not
+    assert rig.total() == [HourRow(START, 55, 0, 5, 60)]  # 50 more 2xx, and the 5 counted since the 5xx counter restarted
+
+
+def test_a_restart_whose_new_total_is_larger_still_counts_every_new_request(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.tick(series(("2xx", "none", 5)), advance=0)
+    rig.tick(series(("2xx", "none", 4), ("5xx", "upstream", 6)))  # 4 counted since the restart, plus a new series
+    assert rig.total() == [HourRow(START, 10, 0, 6, 60)]
+
+
+def test_series_that_differ_only_in_the_error_label_are_told_apart(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    rig.tick(series(("5xx", "none", 10), ("5xx", "timeout", 50)), advance=0)
+    rig.tick(series(("5xx", "none", 12), ("5xx", "timeout", 3)))
+    assert rig.total() == [HourRow(START, 5, 0, 5, 60)]
+
+
+def test_counters_that_overflow_when_summed_skip_the_interval_instead_of_raising(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = Rig(tmp_path)
+    huge = series(("2xx", "none", 10**308), ("2xx", "timeout", 10**308))
+    with caplog.at_level(logging.WARNING, logger="zaaf_console.history"):
+        rig.tick(series(("2xx", "none", 1), ("2xx", "timeout", 1)), advance=0)
+        rig.tick(huge)
+        assert rig.recorder._scrape_reason == "metrics_invalid"  # noqa: SLF001
+        rig.tick(series(("2xx", "none", 1), ("2xx", "timeout", 1)))  # a restart again: finite increases
+        rig.tick(huge)
+        assert len([r for r in caplog.records if r.name == "zaaf_console.history"]) == 1
+    assert rig.total() == [HourRow(START, 2, 0, 0, 60)]  # only the restart in between was counted
+    rig.tick(huge)
+    assert rig.recorder._scrape_reason is None  # noqa: SLF001
 
 
 def test_a_route_that_appears_between_two_scrapes_counts_from_zero(tmp_path: Path) -> None:
@@ -121,7 +168,7 @@ def test_requests_of_every_status_class_count_toward_the_total_and_only_4xx_and_
     rig = Rig(tmp_path)
     rig.tick(metrics(orders=(0, 0, 0)), advance=0)
     rig.tick(metrics(orders=(6, 3, 1)))
-    assert rig.total() == [HourRow(10 * HOUR, 10, 3, 1, 60)]
+    assert rig.total() == [HourRow(START, 10, 3, 1, 60)]
 
 
 def test_an_unreachable_gateway_is_remembered_and_the_recorder_keeps_going(tmp_path: Path) -> None:
@@ -130,7 +177,7 @@ def test_an_unreachable_gateway_is_remembered_and_the_recorder_keeps_going(tmp_p
     rig.tick(TrafficUnavailable("metrics_unreachable"))
     assert rig.recorder._scrape_reason == "metrics_unreachable"  # noqa: SLF001
     rig.tick(metrics(orders=(40, 0, 0)))  # 120 s after the last good scrape: still one counted interval
-    assert rig.total() == [HourRow(10 * HOUR, 30, 0, 0, 120)]
+    assert rig.total() == [HourRow(START, 30, 0, 0, 120)]
     assert rig.recorder._scrape_reason is None  # noqa: SLF001
 
 
@@ -165,16 +212,16 @@ def test_no_loopback_address_means_no_scrape_and_a_reason(tmp_path: Path) -> Non
 
 def test_rows_older_than_36_days_are_deleted_once_per_hour(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    cutoff = 10 * HOUR - RETENTION_DAYS * 24 * HOUR
+    cutoff = START - RETENTION_DAYS * 24 * HOUR
     rig.store.add(cutoff - HOUR, {"a": Increase(1, 0, 0)}, 60)
     rig.store.add(cutoff, {"a": Increase(1, 0, 0)}, 60)
     rig.tick(metrics(orders=(1, 0, 0)), advance=0)
-    assert [row.hour_utc for row in rig.store.read(-10**9, TOTAL_ROUTE)] == [cutoff]
+    assert [row.hour_utc for row in rig.store.read(0, TOTAL_ROUTE)] == [cutoff]
     rig.store.add(cutoff - HOUR, {"a": Increase(1, 0, 0)}, 60)  # written after the delete, same hour
     rig.tick(metrics(orders=(2, 0, 0)))
-    assert cutoff - HOUR in [row.hour_utc for row in rig.store.read(-10**9, TOTAL_ROUTE)]
+    assert cutoff - HOUR in [row.hour_utc for row in rig.store.read(0, TOTAL_ROUTE)]
     rig.tick(metrics(orders=(3, 0, 0)), advance=HOUR)  # a later hour: the delete runs again
-    assert cutoff - HOUR not in [row.hour_utc for row in rig.store.read(-10**9, TOTAL_ROUTE)]
+    assert cutoff - HOUR not in [row.hour_utc for row in rig.store.read(0, TOTAL_ROUTE)]
 
 
 def test_a_store_that_cannot_be_written_is_logged_once_per_hour_and_the_recorder_keeps_running(
@@ -197,7 +244,7 @@ def test_a_store_that_cannot_be_written_is_logged_once_per_hour_and_the_recorder
 
 def test_answer_shape_route_filter_and_the_35_day_window(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    now_hour = 10 * HOUR
+    now_hour = START
     window_start = now_hour - 35 * 24 * HOUR
     rig.store.add(window_start - HOUR, {"old": Increase(9, 0, 0)}, 60)  # outside the window
     rig.store.add(window_start, {"orders": Increase(10, 1, 2)}, 60)
@@ -227,7 +274,7 @@ def test_without_history_the_answer_says_why_the_gateway_cannot_be_read(tmp_path
 
 def test_with_history_the_answer_is_available_even_when_the_gateway_cannot_be_read_now(tmp_path: Path) -> None:
     rig = Rig(tmp_path, address=None)
-    rig.store.add(10 * HOUR, {"orders": Increase(5, 0, 0)}, 60)
+    rig.store.add(START, {"orders": Increase(5, 0, 0)}, 60)
     asyncio.run(rig.recorder.tick())
     answer = asyncio.run(rig.recorder.answer(None))
     assert answer["available"] is True and len(answer["hours"]) == 1
@@ -251,14 +298,68 @@ def test_start_scrapes_at_once_and_stop_ends_the_task(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.01)
         assert rig.calls == [("127.0.0.1", 19090)]
+        task = rig.recorder._task  # noqa: SLF001
         await rig.recorder.stop()
-        assert rig.recorder._task is None or rig.recorder._task.done()  # noqa: SLF001
+        assert task is not None and task.cancelled()
+        assert rig.recorder._task is None  # noqa: SLF001
+
+    asyncio.run(run())
+
+
+def test_an_unexpected_error_has_its_own_message_and_its_own_hour_marker(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = Rig(tmp_path)
+
+    async def boom() -> None:
+        raise RuntimeError("surprise")
+
+    async def run() -> None:
+        rig.recorder.tick = boom  # type: ignore[method-assign]
+        rig.recorder._interval = 0.01  # noqa: SLF001
+        rig.recorder.start()
+        await asyncio.sleep(0.1)
+        await rig.recorder.stop()
+
+    with caplog.at_level(logging.WARNING, logger="zaaf_console.history"):
+        asyncio.run(run())
+        messages = [r.getMessage() for r in caplog.records if r.name == "zaaf_console.history"]
+        assert len(messages) == 1
+        assert "unexpected" in messages[0] and "could not be written" not in messages[0]
+        # A write failure in the same hour is still reported: the two do not share a marker.
+        rig.recorder._log_once_per_hour(  # noqa: SLF001
+            int(rig.wall // HOUR) * HOUR, "write", "The traffic history could not be written (%s); it is tried again every minute.", "x"
+        )
+        assert len([r for r in caplog.records if r.name == "zaaf_console.history"]) == 2
+
+
+def test_stop_does_not_swallow_the_cancellation_of_its_own_caller(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+
+    async def run() -> None:
+        release = asyncio.Event()
+
+        async def stubborn() -> None:
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass  # slow to stop: stop() is still waiting for it
+
+        rig.recorder._task = asyncio.get_running_loop().create_task(stubborn())  # noqa: SLF001
+        await asyncio.sleep(0)
+        stopper = asyncio.get_running_loop().create_task(rig.recorder.stop())
+        await asyncio.sleep(0.01)
+        stopper.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await stopper
 
     asyncio.run(run())
 
 
 def test_the_fold_id_is_a_valid_route_to_ask_for(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    rig.store.add(10 * HOUR, {OTHER_ROUTE: Increase(4, 0, 0)}, 60)
+    rig.store.add(START, {OTHER_ROUTE: Increase(4, 0, 0)}, 60)
     answer = asyncio.run(rig.recorder.answer(OTHER_ROUTE))
     assert answer["hours"][0]["requests"] == 4

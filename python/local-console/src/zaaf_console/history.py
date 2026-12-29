@@ -169,12 +169,13 @@ class HistoryStore:
             return [route for (route,) in rows]
 
 
-Counts = Mapping[str, tuple[float, float, float]]  # route -> (all requests, 4xx, 5xx), cumulative
+Series = tuple[str, str]  # (status_class, error), the labels one counter series is told apart by
+Counts = Mapping[str, Mapping[Series, float]]  # route -> series -> cumulative count
 
 
-def _counts(text: str) -> dict[str, tuple[float, float, float]]:
-    """Parses one answer and keeps only `gatewayd_requests_total`, summed per route and status class."""
-    totals: dict[str, list[float]] = {}
+def _counts(text: str) -> dict[str, dict[Series, float]]:
+    """Parses one answer and keeps only `gatewayd_requests_total`, one cumulative value per route and series."""
+    routes: dict[str, dict[Series, float]] = {}
     for (name, labels), value in parse(text).items():
         if name != REQUESTS or not math.isfinite(value):
             continue
@@ -182,13 +183,10 @@ def _counts(text: str) -> dict[str, tuple[float, float, float]]:
         route, status = label.get("route"), label.get("status_class")
         if route is None or status is None:
             continue
-        row = totals.setdefault(route, [0.0, 0.0, 0.0])
-        row[0] += value
-        if status == "4xx":
-            row[1] += value
-        elif status == "5xx":
-            row[2] += value
-    return {route: (row[0], row[1], row[2]) for route, row in totals.items()}
+        series = routes.setdefault(route, {})
+        key = (status, label.get("error", ""))
+        series[key] = series.get(key, 0.0) + value
+    return routes
 
 
 @dataclass(frozen=True)
@@ -230,7 +228,7 @@ class HistoryRecorder:
         self._target: tuple[str, int] | None = None
         self._scrape_reason: str | None = None
         self._write_failed = False
-        self._logged_hour: int | None = None
+        self._logged_hours: dict[str, int] = {}
         self._pruned_hour: int | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -245,11 +243,20 @@ class HistoryRecorder:
         if not 0 < elapsed <= MAX_GAP_SECONDS:
             return None
         increases: dict[str, Increase] = {}
-        for route, (total, c4, c5) in counts.items():
-            old = before.get(route, (0.0, 0.0, 0.0))
-            step = Increase(
-                round(increase(old[0], total)), round(increase(old[1], c4)), round(increase(old[2], c5))
-            )
+        for route, series in counts.items():
+            old = before.get(route, {})
+            # Each series restarts on its own, so each one is compared with its own previous value.
+            requests = r4xx = r5xx = 0.0
+            for key, value in series.items():
+                step = increase(old.get(key, 0.0), value)
+                requests += step
+                if key[0] == "4xx":
+                    r4xx += step
+                elif key[0] == "5xx":
+                    r5xx += step
+            if not (math.isfinite(requests) and math.isfinite(r4xx) and math.isfinite(r5xx)):
+                raise MetricsFormatError("the counters are out of range")
+            step = Increase(round(requests), round(r4xx), round(r5xx))
             if step.requests > 0:
                 increases[route] = step
         return Interval(int(wall_s // HOUR_SECONDS) * HOUR_SECONDS, round(elapsed), increases)
@@ -282,7 +289,16 @@ class HistoryRecorder:
         if self._target != target:  # the address changed while this answer was on its way
             return
         self._scrape_reason = None
-        await self._write(self.observe(counts, at, wall_s), int(wall_s // HOUR_SECONDS) * HOUR_SECONDS)
+        hour = int(wall_s // HOUR_SECONDS) * HOUR_SECONDS
+        try:
+            interval = self.observe(counts, at, wall_s)
+        except (MetricsFormatError, ValueError, OverflowError) as error:
+            self._scrape_reason = "metrics_invalid"
+            self._log_once_per_hour(
+                "scrape", hour, "The gateway counters could not be added up for the traffic history (%s); this minute is skipped.", error
+            )
+            return
+        await self._write(interval, hour)
 
     async def _write(self, interval: Interval | None, hour: int) -> None:
         prune_before = None if self._pruned_hour == hour else hour - RETENTION_DAYS * 24 * HOUR_SECONDS
@@ -292,7 +308,9 @@ class HistoryRecorder:
             await asyncio.to_thread(self._apply, interval, prune_before)
         except HistoryUnavailable as error:
             self._write_failed = True
-            self._log_once_per_hour(hour, error)
+            self._log_once_per_hour(
+                "write", hour, "The traffic history could not be written (%s); it is tried again every minute.", error
+            )
             return
         self._write_failed = False
         if prune_before is not None:
@@ -304,11 +322,12 @@ class HistoryRecorder:
         if prune_before is not None:
             self.store.prune(prune_before)
 
-    def _log_once_per_hour(self, hour: int, error: Exception) -> None:
-        if self._logged_hour == hour:
+    def _log_once_per_hour(self, kind: str, hour: int, message: str, *args: object) -> None:
+        """Logs `message` at most once per UTC hour for each kind of problem, so they do not hide one another."""
+        if self._logged_hours.get(kind) == hour:
             return
-        self._logged_hour = hour
-        _log.warning("The traffic history could not be written (%s); it is tried again every minute.", error)
+        self._logged_hours[kind] = hour
+        _log.warning(message, *args)
 
     def start(self) -> None:
         """Starts the 60 s loop (the first scrape at once). Needs a running event loop."""
@@ -322,7 +341,12 @@ class HistoryRecorder:
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - the recorder must outlive any one bad minute
-                self._log_once_per_hour(int(self._wall() // HOUR_SECONDS) * HOUR_SECONDS, error)
+                self._log_once_per_hour(
+                    "unexpected",
+                    int(self._wall() // HOUR_SECONDS) * HOUR_SECONDS,
+                    "The traffic history recorder hit an unexpected error (%s); it is tried again every minute.",
+                    type(error).__name__,
+                )
             await asyncio.sleep(self._interval)
 
     async def stop(self) -> None:
@@ -330,8 +354,8 @@ class HistoryRecorder:
         if task is None:
             return
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
+        # The task's own cancellation comes back as a result; a cancellation of the caller still raises here.
+        await asyncio.gather(task, return_exceptions=True)
 
     async def answer(self, route: str | None) -> dict[str, Any]:
         """The body of `GET /api/runtime/traffic/history`."""
