@@ -6,7 +6,6 @@
 //! module only translates and persists. No verifier key, MAC or consumer is
 //! ever put into an event or an error message.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -239,7 +238,14 @@ impl Lane<'_> {
         };
         proto::CredentialApplyResult {
             node_id: self.node_id.to_string(),
-            key_set_id: key_set.to_string(),
+            // Only a slug is echoed: any other id is untrusted text of any
+            // length, and a reply over the encode cap would be refused by
+            // this node's own transport and end the stream.
+            key_set_id: if gateway_config::is_slug(key_set) {
+                key_set.to_string()
+            } else {
+                String::new()
+            },
             epoch,
             generation,
             status: status as i32,
@@ -282,33 +288,37 @@ impl Lane<'_> {
         }
     }
 
-    /// A message for a key set id the registry will not hold (not a slug, or
-    /// one too many). The event names the code only: the id is not trusted
-    /// text.
-    fn refuse_unknown_set(
+    /// A message refused before a handle was needed: it did not convert, or
+    /// its key set id is not a slug or would be one too many. The event
+    /// carries the id only when it is a slug, never the text of a message.
+    fn refuse(
         &self,
         key_set: &str,
         epoch: u64,
         generation: u64,
         nack: Nack,
     ) -> proto::CredentialApplyResult {
-        (self.events)(
-            EventLevel::Warn,
-            "credential_set_rejected",
-            json!({ "code": nack.code() }),
-        );
+        let fields = if gateway_config::is_slug(key_set) {
+            json!({ "key_set": key_set, "code": nack.code() })
+        } else {
+            json!({ "code": nack.code() })
+        };
+        (self.events)(EventLevel::Warn, "credential_set_rejected", fields);
         self.result(key_set, epoch, generation, Err(nack))
     }
 
     pub fn on_set(&self, set: &proto::CredentialSet, now: Instant) -> proto::CredentialApplyResult {
+        // The message is converted before a handle is taken, so one that does
+        // not convert never uses one of the key set slots.
+        let full = match full_from_proto(set) {
+            Ok(full) => full,
+            Err(nack) => return self.refuse(&set.key_set_id, set.epoch, set.generation, nack),
+        };
         let handle = match self.registry.try_channel(&set.key_set_id) {
             Ok(handle) => handle,
-            Err(nack) => {
-                return self.refuse_unknown_set(&set.key_set_id, set.epoch, set.generation, nack);
-            }
+            Err(nack) => return self.refuse(&set.key_set_id, set.epoch, set.generation, nack),
         };
-        let outcome = full_from_proto(set)
-            .and_then(|full| handle.apply_full(full, &mut self.persist(&set.key_set_id), now));
+        let outcome = handle.apply_full(full, &mut self.persist(&set.key_set_id), now);
         self.report(&handle, &outcome);
         self.result(
             &set.key_set_id,
@@ -323,19 +333,19 @@ impl Lane<'_> {
         delta: &proto::CredentialDelta,
         now: Instant,
     ) -> proto::CredentialApplyResult {
+        let converted = match delta_from_proto(delta) {
+            Ok(converted) => converted,
+            Err(nack) => {
+                return self.refuse(&delta.key_set_id, delta.epoch, delta.generation, nack);
+            }
+        };
         let handle = match self.registry.try_channel(&delta.key_set_id) {
             Ok(handle) => handle,
             Err(nack) => {
-                return self.refuse_unknown_set(
-                    &delta.key_set_id,
-                    delta.epoch,
-                    delta.generation,
-                    nack,
-                );
+                return self.refuse(&delta.key_set_id, delta.epoch, delta.generation, nack);
             }
         };
-        let outcome = delta_from_proto(delta)
-            .and_then(|d| handle.apply_delta(d, &mut self.persist(&delta.key_set_id), now));
+        let outcome = handle.apply_delta(converted, &mut self.persist(&delta.key_set_id), now);
         self.report(&handle, &outcome);
         self.result(
             &delta.key_set_id,
@@ -398,20 +408,6 @@ pub fn pending_process_sets(payload: &[u8]) -> Vec<String> {
     pending_sets(payload, gateway_policy::registry::credential_registry())
 }
 
-/// The fence of every key set that has one, as a copy, for tests and status.
-/// It reads the handles one by one and never persists, so it is safe anywhere.
-pub fn fence_map(registry: &CredentialRegistry) -> BTreeMap<String, Fence> {
-    registry
-        .statuses(Instant::now())
-        .into_iter()
-        .map(|status| {
-            let fence = registry.channel(&status.key_set).fence();
-            (status.key_set, fence)
-        })
-        .filter(|(_, fence)| fence.generation > 0 || !fence.tombstones.is_empty())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +416,23 @@ mod tests {
     use gateway_policy::registry::{Availability, Posture};
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::Mutex;
+
+    use std::collections::BTreeMap;
+
+    /// The fence of every key set that has one, as a copy. It reads the handles
+    /// one by one and never persists. Unlike the file, it does not drop
+    /// tombstones that expired.
+    pub fn fence_map(registry: &CredentialRegistry) -> BTreeMap<String, Fence> {
+        registry
+            .statuses(Instant::now())
+            .into_iter()
+            .map(|status| {
+                let fence = registry.channel(&status.key_set).fence();
+                (status.key_set, fence)
+            })
+            .filter(|(_, fence)| fence.generation > 0 || !fence.tombstones.is_empty())
+            .collect()
+    }
 
     const VERIFIER: [u8; 32] = [7; 32];
 
@@ -753,5 +766,72 @@ mod tests {
         assert_eq!(fence_map(&second), written);
         assert!(hello_state(&second).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_key_set_id_is_not_echoed_and_the_reply_fits_the_transport() {
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let mut set = full_set(1);
+        set.key_set_id = "x".repeat(300 * 1024);
+        let answer = lane.on_set(&set, Instant::now());
+        assert_eq!(answer.errors[0].code, "CREDENTIAL_SET_INVALID");
+        assert!(answer.key_set_id.is_empty());
+        assert!(
+            answer.encoded_len() + 1024 < crate::client::ENCODE_CAP,
+            "{}",
+            answer.encoded_len()
+        );
+        let delta = proto::CredentialDelta {
+            key_set_id: "y".repeat(300 * 1024),
+            result_sha256: vec![0; 32],
+            ..Default::default()
+        };
+        let answer = lane.on_delta(&delta, Instant::now());
+        assert!(answer.key_set_id.is_empty());
+        assert!(answer.encoded_len() + 1024 < crate::client::ENCODE_CAP);
+        let text = seen.lock().unwrap().join("\n");
+        assert!(!text.contains("xxxx") && !text.contains("yyyy"));
+        assert!(registry.statuses(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn messages_that_do_not_convert_take_no_key_set_slot() {
+        let registry = CredentialRegistry::new();
+        let (events, _) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        for n in 0..33 {
+            let mut set = full_set(1);
+            set.key_set_id = format!("set-{n}");
+            set.content_sha256.truncate(5);
+            let answer = lane.on_set(&set, Instant::now());
+            assert_eq!(answer.errors[0].code, "CREDENTIAL_SET_INVALID");
+            assert_eq!(answer.key_set_id, format!("set-{n}"));
+            let delta = proto::CredentialDelta {
+                key_set_id: format!("delta-{n}"),
+                result_sha256: vec![0; 5],
+                ..Default::default()
+            };
+            assert_eq!(
+                lane.on_delta(&delta, Instant::now()).errors[0].code,
+                "CREDENTIAL_SET_INVALID"
+            );
+        }
+        assert!(registry.statuses(Instant::now()).is_empty());
+        // The slots are all still free for a valid set.
+        let answer = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Ack as i32);
+        assert_eq!(registry.statuses(Instant::now()).len(), 1);
     }
 }
