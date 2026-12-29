@@ -1,6 +1,6 @@
 # ZAAF Gracia — U5: Traffic Map readability, client groups and traffic load
 
-Date: 2026-12-29. Status: **design accepted by the owner on 2026-12-29; nothing is implemented yet.** The decisions are listed in §2. Statements about code refer to `main` at 010baf8.
+Date: 2026-12-29. Status: **design accepted by the owner on 2026-12-29; U5a and U5b are implemented.** The decisions are listed in §2.
 Builds on: U3 (local console, Traffic Map, live traffic from V7 metrics), V7 (gateway metrics), C2/C3 (managed capability gate), E1 (capability names). Sources: `apps/web-console/src/traffic/{layout,topology,useTraffic,trafficMetrics,fixture}.ts`, `apps/web-console/src/pages/traffic/{TrafficDiagram,TopologyList,TrafficMapPage,MapCanvas}.tsx`, `apps/web-console/src/pages/routes/RouteEditorPage.tsx`, `python/local-console/src/zaaf_console/{traffic,api_traffic,files}.py`, `crates/gateway-config/src/model.rs` (`Route`), `crates/gateway-runtime/src/capability.rs`, `crates/gateway-telemetry/src/metrics.rs`, `contracts/config/native-v1alpha1.schema.json`, `contracts/config/test-vectors/`.
 Scope: four slices (§9). **U5a** map spacing, listener groups and the topology table. **U5b** traffic-load history and the weekday × hour chart. **U5c** declared client types on routes and client groups on the map. **U5d** observed client types from the User-Agent.
 
@@ -139,7 +139,7 @@ Rules for special rows and states:
 - **Requests cell:** `sum(requests) / sum(covered_s) × 3600` over the hours in that cell, which is requests per hour, coverage-weighted. Partial hours count for what they covered.
 - **Error-rate cell:** `sum(r5xx) / sum(requests)`. If requests are 0, the cell reads "no requests".
 - **No data:** a cell with no covered hour is "no data". It is drawn as an outlined empty cell, never as 0.
-- **Days:** the tooltip says how many of the 5 matching days contributed.
+- **Days:** the readout says how many of the 5 matching days contributed.
 
 The fold is a pure function `foldHeatmap(hours, timeZone)` with unit tests:
 
@@ -159,11 +159,11 @@ The fold is a pure function `foldHeatmap(hours, timeZone)` with unit tests:
 - **Colour, Requests:** 5 steps from `--color-surface-subtle` to `--color-primary`, with mixes in between made by `color-mix()` on those two tokens. A step is the cell's share of the largest cell: 0 < x ≤ 20 %, ≤ 40 %, ≤ 60 %, ≤ 80 %, ≤ 100 %.
 - **Colour, Error rate:** fixed thresholds 0, < 0.1 %, < 1 %, < 5 %, ≥ 5 %, from `--color-surface-subtle` to `--color-danger`. A cell with exactly 0 % uses the lightest step.
 - **Legend:** "Fewer ▢▢▢▢▢ More" for Requests, with the threshold labels for Error rate. "No data" gets its own swatch.
-- **Tooltip:** on hover and keyboard focus, for example "Mon 14:00–15:00 · 1,240 requests/hour · 5 of 5 days" or "… · 0.42 % errors (52 of 12,400)".
+- **Readout:** a line under the grid, on hover and keyboard focus, for example "Mon 14:00–15:00 · 1,240 requests/hour · 5 of 5 days" or "… · 0.42 % errors (52 of 12,400)".
 - **Accessibility:**
-  - The grid is a `role="grid"` with a roving tabindex; arrow keys move between cells. Each cell has an `aria-label` with the tooltip text.
+  - The grid is a `role="grid"` with a roving tabindex; arrow keys move between cells. Each cell has an `aria-label` with the readout text.
   - A visually hidden `<table>` holds the same numbers as the text alternative.
-  - Colour is never the only carrier, because the label and tooltip carry the value.
+  - Colour is never the only carrier, because the label and readout carry the value.
 - **States:**
   - loading: a skeleton grid;
   - unavailable: the existing notice style with the reason;

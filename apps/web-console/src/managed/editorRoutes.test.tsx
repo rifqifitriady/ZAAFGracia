@@ -42,6 +42,7 @@ describe('the editors in the managed console', () => {
     const editor = renderManaged('/sets/payments/traffic', fakeManagedApi(reads, 'editor'));
     expect(await screen.findByText('From the draft')).toBeInTheDocument();
     expect(screen.getByText('The managed console draws the configuration only. Live traffic is not shown.')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Traffic load' })).toBeNull();
     editor.unmount();
     renderManaged('/sets/payments/traffic', fakeManagedApi(reads, 'viewer'));
     expect(await screen.findByText('From the current revision')).toBeInTheDocument();
