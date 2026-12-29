@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 gateway-config.workspace = true
+gateway-policy.workspace = true
 http = "1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"

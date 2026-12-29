@@ -660,6 +660,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "gateway-config",
+ "gateway-policy",
  "h2",
  "http",
  "hyper-util",

@@ -1,5 +1,6 @@
-//! The disk cache (C3 spec §10.2): the last ACKed snapshot (`snapshot.v1`)
-//! and the last control-plane contact (`contact.v1`), so a node restarts
+//! The disk cache (C3 spec §10.2): the last ACKed snapshot (`snapshot.v1`),
+//! the last control-plane contact (`contact.v1`) and, since E2b2, the
+//! non-secret credential fence (`credentials.v1`), so a node restarts
 //! while the control plane is down and keeps its fencing state. Each file
 //! is one header line `zaaf-managed-cache 1 sha256=<hex>` (the SHA-256 of
 //! the rest, which detects truncation and corruption; not a signature)
@@ -8,6 +9,7 @@
 //! rename, fsync of the directory. The cache holds the published document
 //! only: never a private key or a secret value.
 
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -15,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gateway_config::Problem;
+use gateway_policy::api_key;
+use gateway_policy::registry::Fence;
 use serde_json::{Map, Value, json};
 
 use crate::client::{EventLevel, Events};
@@ -27,6 +31,14 @@ pub const SNAPSHOT_FILE: &str = "snapshot.v1";
 pub const CONTACT_FILE: &str = "contact.v1";
 pub const SNAPSHOT_CAP: u64 = 6_291_456;
 pub const CONTACT_CAP: u64 = 4096;
+
+/// The credential fence: epochs, generations and revoked ids with their
+/// expiry. No verifier, key or consumer is ever written (credentials design
+/// §5.2). At 20,000 tombstones of about 40 bytes it stays under this cap.
+pub const CREDENTIALS_FILE: &str = "credentials.v1";
+pub const CREDENTIALS_CAP: u64 = 2_097_152;
+/// Most tombstones the file keeps; a node over it refuses further sets.
+pub const CREDENTIALS_MAX_TOMBSTONES: usize = 40_000;
 pub const CACHE_DIRECTORY_INVALID: &str = "CACHE_DIRECTORY_INVALID";
 const POINTER: &str = "/cache/directory";
 const HEADER_PREFIX: &str = "zaaf-managed-cache 1 sha256=";
@@ -51,6 +63,8 @@ const REVISION_KEYS: [&str; 5] = [
     "payload_sha256",
 ];
 const CONTACT_KEYS: [&str; 4] = ["kind", "node_id", "source_id", "last_contact_at_ms"];
+
+const CREDENTIALS_KEYS: [&str; 3] = ["kind", "node_id", "key_sets"];
 
 /// The effective user id the cache files must belong to.
 pub fn euid() -> u32 {
@@ -227,7 +241,9 @@ impl Cache {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                let ours = name.starts_with(SNAPSHOT_FILE) || name.starts_with(CONTACT_FILE);
+                let ours = name.starts_with(SNAPSHOT_FILE)
+                    || name.starts_with(CONTACT_FILE)
+                    || name.starts_with(CREDENTIALS_FILE);
                 if ours && name.contains(".tmp-") {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -310,6 +326,105 @@ impl Cache {
             "last_contact_at_ms": wall_ms,
         });
         self.write_atomic(CONTACT_FILE, body.to_string().as_bytes(), CONTACT_CAP)
+    }
+
+    /// Writes `credentials.v1` before a set or delta is acknowledged. More
+    /// tombstones than the file may hold is an error, so the write fails
+    /// (and the set is refused) instead of leaving a file the next start
+    /// would set aside.
+    pub fn store_credentials(&self, fences: &BTreeMap<String, Fence>) -> std::io::Result<()> {
+        let total: usize = fences.values().map(|fence| fence.tombstones.len()).sum();
+        if total > CREDENTIALS_MAX_TOMBSTONES {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "too many credential tombstones",
+            ));
+        }
+        let key_sets: Map<String, Value> = fences
+            .iter()
+            .map(|(id, fence)| {
+                let tombstones: Vec<Value> = fence
+                    .tombstones
+                    .iter()
+                    .map(|(lookup, until)| json!([api_key::lookup_text(lookup), until]))
+                    .collect();
+                (
+                    id.clone(),
+                    json!({
+                        "epoch": fence.epoch,
+                        "generation": fence.generation,
+                        "tombstones": tombstones,
+                    }),
+                )
+            })
+            .collect();
+        let body = json!({
+            "kind": "credentials",
+            "node_id": self.node_id,
+            "key_sets": key_sets,
+        });
+        self.write_atomic(
+            CREDENTIALS_FILE,
+            body.to_string().as_bytes(),
+            CREDENTIALS_CAP,
+        )
+    }
+
+    /// Reads `credentials.v1`. A file that is missing gives nothing; one that
+    /// fails a check (permissions, size, checksum, shape, another node) is
+    /// set aside like the snapshot and gives nothing, so a bad file never
+    /// stops a node from starting. Losing it loses the memory of revocations
+    /// the control plane no longer lists, never a verifier.
+    pub fn load_credentials(&self) -> BTreeMap<String, Fence> {
+        let body = match self.read_checked(CREDENTIALS_FILE, CREDENTIALS_CAP) {
+            Ok(Some(body)) => body,
+            Ok(None) => return BTreeMap::new(),
+            Err((reason, rename)) => {
+                self.reject(CREDENTIALS_FILE, reason, rename);
+                return BTreeMap::new();
+            }
+        };
+        match self.parse_credentials(&body) {
+            Some(fences) => fences,
+            None => {
+                self.reject(CREDENTIALS_FILE, "shape", true);
+                BTreeMap::new()
+            }
+        }
+    }
+
+    fn parse_credentials(&self, body: &[u8]) -> Option<BTreeMap<String, Fence>> {
+        let value: Value = serde_json::from_slice(body).ok()?;
+        let map = exact(&value, &CREDENTIALS_KEYS)?;
+        if map.get("kind")?.as_str()? != "credentials"
+            || map.get("node_id")?.as_str()? != self.node_id
+        {
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        let mut total = 0usize;
+        for (id, entry) in map.get("key_sets")?.as_object()? {
+            let entry = exact(entry, &["epoch", "generation", "tombstones"])?;
+            let mut fence = Fence {
+                epoch: entry.get("epoch")?.as_u64()?,
+                generation: entry.get("generation")?.as_u64()?,
+                tombstones: BTreeMap::new(),
+            };
+            for pair in entry.get("tombstones")?.as_array()? {
+                let pair = pair.as_array()?;
+                if pair.len() != 2 {
+                    return None;
+                }
+                let lookup = api_key::lookup_from_text(pair[0].as_str()?)?;
+                fence.tombstones.insert(lookup, pair[1].as_i64()?);
+                total += 1;
+                if total > CREDENTIALS_MAX_TOMBSTONES {
+                    return None;
+                }
+            }
+            out.insert(id.clone(), fence);
+        }
+        Some(out)
     }
 
     fn reject(&self, name: &str, reason: &'static str, rename: bool) {
