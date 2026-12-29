@@ -3,13 +3,17 @@
 //! or filesystem code lives here: callers pass in request facts, the current
 //! time and fetched JWKS bytes, and get a typed decision back.
 
+pub mod api_key;
 mod authorization;
+pub mod base32;
+pub mod credential_set;
 mod decision;
 mod identity;
 mod jwks;
 mod jwt;
 mod policy_set;
 mod rate_limit;
+pub mod registry;
 
 pub use authorization::Authorization;
 pub use decision::Rejection;

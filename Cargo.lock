@@ -691,6 +691,7 @@ dependencies = [
 name = "gateway-policy"
 version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "base64",
  "gateway-config",
  "openssl",
