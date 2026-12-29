@@ -15,6 +15,7 @@ from conftest import insert_set, register_node, rows
 from test_credential_sets import KEK, KEY_SET, WRAP, Node, connect, create_key_set
 
 from gateway_control import api_keys
+from gateway_control.distributor import credential_lane as lane_module
 from gateway_control.distributor.credential_consumer import CredentialConsumer
 from gateway_control.secret_keys import FileKeyWrap
 from gateway_control.store import credentials as store
@@ -368,7 +369,7 @@ def test_sixteen_full_sets_at_most_are_written_at_once_over_all_streams(database
         await asyncio.sleep(0.2)  # the others had every chance to start
         gate = w.consumer.gate
         assert len(started) == 16 and len(gate.holding) == 16
-        waiting = {ticket[0] for ticket in gate.queue}
+        waiting = {ticket[0][0] for ticket in gate.queue}  # a ticket is the stream's: (node id, stream number), key set
         assert len(waiting) == 4 and waiting.isdisjoint(started)
         release.set()
         await asyncio.gather(*tasks)
@@ -409,7 +410,7 @@ def test_a_key_set_that_is_no_longer_declared_gives_up_its_place_at_the_gate(dat
         await seed(database, set_id)
         session = w.session("edge-1", set_id)
         await w.declare(session)
-        w.consumer.gate.queue[("edge-1", KEY_SET)] = None
+        w.consumer.gate.queue[(("edge-1", session.lane_state.stream), KEY_SET)] = None
         await w.declare(session, 2, needs=())
         assert not w.consumer.gate.queue and session.lane_state.lanes == {}
 
@@ -438,6 +439,51 @@ def test_a_key_set_is_sent_while_the_nodes_desired_or_newest_revision_declares_i
         assert session.lane_state.lanes[KEY_SET].held == (full.credential_set.epoch, full.credential_set.generation)
         await w.consumer.declare(session, [newest])  # neither declares it any more: least privilege
         assert set(session.lane_state.lanes) == {"internal"}
+
+    run(database, scenario)
+
+
+def fill_the_gate(w: World) -> None:
+    for n in range(lane_module.FULL_SEND_LIMIT):
+        assert w.consumer.gate.acquire((("busy", n), "elsewhere"))
+
+
+def test_a_lane_that_stops_asking_for_a_full_set_gives_up_its_place_in_line(database: str) -> None:
+    set_id = UUID(insert_set(database, "stale-ticket"))
+
+    async def scenario(w: World) -> None:
+        await seed(database, set_id)
+        fill_the_gate(w)
+        first = w.session("edge-1", set_id)
+        await w.declare(first)
+        assert await w.pump(first, after_snapshot=True) == [] and len(w.consumer.gate.queue) == 1  # it waits in line
+        conn = await connect(database)
+        try:  # the key set is deleted while the stream is open: the lane has nothing left to send
+            async with conn.transaction():
+                await store.mark_deleted(conn, set_id, KEY_SET)
+        finally:
+            await conn.close()
+        await w.consumer.refresh()
+        assert await w.pump(first, after_snapshot=True) == []
+        assert not w.consumer.gate.queue  # its place does not stay at the front of the line for as long as the stream lives
+
+    run(database, scenario)
+
+
+def test_a_superseded_stream_that_ends_leaves_the_new_streams_place_at_the_gate(database: str) -> None:
+    set_id = UUID(insert_set(database, "superseded"))
+
+    async def scenario(w: World) -> None:
+        await seed(database, set_id)
+        fill_the_gate(w)
+        old = w.session("edge-1", set_id)
+        new = w.session("edge-1", set_id)  # the node reconnected: the new stream supersedes the old one
+        await w.declare(new)
+        assert await w.pump(new, after_snapshot=True) == [] and len(w.consumer.gate.queue) == 1
+        w.consumer.close(old)  # the old stream's handler ends after the new stream asked
+        assert len(w.consumer.gate.queue) == 1
+        w.consumer.close(new)
+        assert not w.consumer.gate.queue
 
     run(database, scenario)
 

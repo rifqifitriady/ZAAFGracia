@@ -11,6 +11,7 @@ Nothing here is on the request path of a gateway."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ class Prepared:
     epoch: int
     generation: int
     message: pb.ControlMessage
-    ticket: tuple[str, str] | None = None
+    ticket: tuple[tuple[str, int], str] | None = None
 
 
 def lanes_of(session: Session) -> Lanes:
@@ -68,6 +69,7 @@ class CredentialConsumer:
         self._locks: dict[tuple[UUID, str], asyncio.Lock] = {}
         self._wake = asyncio.Event()
         self._refreshing = asyncio.Lock()
+        self._streams = itertools.count(1)
 
     # ---- the lane host the core calls -------------------------------------------------------------------------------
 
@@ -76,10 +78,16 @@ class CredentialConsumer:
         session.lane_state = Lanes(
             "credential_sets" in hello.capabilities,
             reported={s.key_set_id: (s.epoch, s.generation) for s in list(hello.credential_state)[:MAX_REPORTED_KEY_SETS] if s.key_set_id},
+            stream=next(self._streams),
         )
 
     def close(self, session: Session) -> None:
-        self.gate.release_all(session.node_id)
+        if isinstance(session.lane_state, Lanes):
+            self.gate.release_all(self._owner(session))  # this stream's places only: a newer stream of the node keeps its own
+
+    @staticmethod
+    def _owner(session: Session) -> tuple[str, int]:
+        return (session.node_id, lanes_of(session).stream)
 
     async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
         """The key sets this stream is sent: those its newest snapshot or its node's desired one declares (spec 5.2 step
@@ -90,7 +98,7 @@ class CredentialConsumer:
         if lanes.enabled and any(self.head(session.set_id, ks) is None for ks in needs):
             await self.refresh()
         for key_set in lanes.declare(needs, {ks: self.head(session.set_id, ks) for ks in needs}):
-            self.gate.release((session.node_id, key_set))  # a place in the queue for a key set no longer declared
+            self.gate.release((self._owner(session), key_set))  # a place in the queue for a key set no longer declared
         if lanes.lanes:
             session.poke_lane()  # the loop takes a turn at once: a lane that is owed a set does not wait for its timer
 
@@ -247,6 +255,9 @@ class CredentialConsumer:
         for lane in lanes.lanes.values():
             head = self.head(session.set_id, lane.key_set)
             action = lane.plan(now, head)
+            ticket = (self._owner(session), lane.key_set)
+            if action != "full":
+                self.gate.withdraw(ticket)  # a lane that waited in line and no longer asks for a full set leaves it
             if action is None or head is None or (action == "full") != full:
                 continue
             if action == "beacon":
@@ -255,6 +266,7 @@ class CredentialConsumer:
             try:
                 state = await self._state(session.set_id, lane.key_set, head)
                 if state is None:
+                    self.gate.withdraw(ticket)  # the key set is gone
                     continue
                 if action == "delta" and lane.held is not None:
                     delta = await self._delta(session, lane, state)
@@ -263,7 +275,6 @@ class CredentialConsumer:
                     # Too big, not contiguous or another epoch: a full set, which goes after the snapshot.
                     lane.resync = (head.epoch, head.generation)
                     continue
-                ticket = (session.node_id, lane.key_set)
                 if not self.gate.acquire(ticket):
                     continue
                 try:
@@ -276,6 +287,7 @@ class CredentialConsumer:
                     raise
                 return Prepared(lane, "full", message.epoch, message.generation, pb.ControlMessage(credential_set=message), ticket)
             except KeyWrapError:
+                self.gate.withdraw(ticket)
                 self._block(session, lane, head, "KEY_UNAVAILABLE")  # a verifier key does not open: never sent without it
         return None
 

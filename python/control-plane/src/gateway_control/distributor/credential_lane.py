@@ -16,6 +16,7 @@ The constants are module attributes read at use time, so tests can shorten them.
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -150,6 +151,7 @@ class Lanes:
 
     enabled: bool
     reported: dict[str, tuple[int, int]] = field(default_factory=dict)  # the node's Hello
+    stream: int = 0  # a number the distributor gives the stream: its places at the gate are the stream's, not the node's
     lanes: dict[str, Lane] = field(default_factory=dict)
     needed: dict[str, tuple[int, int]] = field(default_factory=dict)  # (epoch, generation) each must reach
 
@@ -212,14 +214,15 @@ class Lanes:
 
 class FullGate:
     """At most `FULL_SEND_LIMIT` full sets are being written at once, distributor-wide, longest waiting first.
-    A ticket is `(node id, key set)`. The queue is an insertion-ordered dict used as an ordered set, so asking, leaving
-    and looking are constant time however many streams wait."""
+    A ticket is `(owner, key set)`, the owner being one stream (a node's newer stream has its own). The queue is an
+    insertion-ordered dict used as an ordered set, so asking, leaving and looking are constant time however many streams
+    wait."""
 
     def __init__(self) -> None:
-        self.holding: set[tuple[str, str]] = set()
-        self.queue: dict[tuple[str, str], None] = {}
+        self.holding: set[tuple[Hashable, str]] = set()
+        self.queue: dict[tuple[Hashable, str], None] = {}
 
-    def acquire(self, ticket: tuple[str, str]) -> bool:
+    def acquire(self, ticket: tuple[Hashable, str]) -> bool:
         if ticket in self.holding:
             return True
         self.queue.setdefault(ticket, None)
@@ -230,10 +233,14 @@ class FullGate:
             return True
         return False
 
-    def release(self, ticket: tuple[str, str]) -> None:
+    def withdraw(self, ticket: tuple[Hashable, str]) -> None:
+        """Leaves the line (a lane that no longer asks for a full set); a place being written with is kept."""
+        self.queue.pop(ticket, None)
+
+    def release(self, ticket: tuple[Hashable, str]) -> None:
         self.holding.discard(ticket)
         self.queue.pop(ticket, None)
 
-    def release_all(self, node_id: str) -> None:
-        for ticket in [t for t in (*self.holding, *self.queue) if t[0] == node_id]:
+    def release_all(self, owner: Hashable) -> None:
+        for ticket in [t for t in (*self.holding, *self.queue) if t[0] == owner]:
             self.release(ticket)

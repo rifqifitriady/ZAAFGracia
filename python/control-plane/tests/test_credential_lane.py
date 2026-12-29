@@ -193,3 +193,15 @@ def test_the_gate_forgets_a_ticket_that_leaves_and_keeps_the_rest_in_order() -> 
     gate.release_all("held-1")
     assert gate.acquire(waiting[2]) is True
     assert len(gate.holding) == 16 and not gate.queue
+
+
+def test_withdrawing_leaves_the_line_but_keeps_a_place_being_written_with() -> None:
+    gate = FullGate()
+    for n in range(lane_module.FULL_SEND_LIMIT):
+        assert gate.acquire((f"held-{n}", "k"))
+    assert gate.acquire(("stale", "k")) is False and gate.acquire(("next", "k")) is False
+    gate.withdraw(("stale", "k"))  # its lane no longer asks for a full set
+    gate.withdraw(("held-0", "k"))
+    assert ("held-0", "k") in gate.holding  # a set being written keeps its place until the write ends
+    gate.release(("held-0", "k"))
+    assert gate.acquire(("next", "k")) is True
