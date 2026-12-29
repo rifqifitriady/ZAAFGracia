@@ -10,6 +10,7 @@ Apply mode (U3) is on when `Settings.admin_socket` is set. Startup then, in this
 
 Live traffic (U3c) reads `telemetry.metrics_address` from the configuration gatewayd runs, which is not
 always the diff base: see `RunningConfig`.
+The hourly history recorder starts with the app and scrapes every 60 s; see `history.py`.
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ from zaaf_console.auth_store import AuthStore
 from zaaf_console.drafts import DraftStore
 from zaaf_console.files import ensure_private_dir, parse_json
 from zaaf_console.gatewayd import GatewaydError, GatewaydRunner
+from zaaf_console.history import FILE_NAME as HISTORY_FILE
+from zaaf_console.history import HistoryRecorder, HistoryStore
 from zaaf_console.problems import Problem, install_problem_handlers
 from zaaf_console.runtime import RuntimeView
 from zaaf_console.security import install_local_security
@@ -168,6 +171,7 @@ class Services:
     base: BaseHolder
     apply: ApplyServices | None
     traffic: TrafficCollector
+    history: HistoryRecorder
 
 
 def _metrics_address(document: dict[str, Any]) -> str | None:
@@ -292,6 +296,7 @@ def create_app(
     gatewayd: GatewaydRunner | None = None,
     admin: AdminClient | None = None,
     traffic_fetch: Callable[[str, int], Awaitable[str]] | None = None,
+    history_fetch: Callable[[str, int], Awaitable[str]] | None = None,
 ) -> FastAPI:
     ensure_private_dir(settings.state_dir)
     # Apply mode: the lock first, so a second console fails before it touches anything in the state dir.
@@ -325,6 +330,10 @@ def create_app(
             traffic=TrafficCollector(lambda: _metrics_address(running.get()),
                                      refresh=apply.runtime.snapshot if apply is not None else None,
                                      **({"fetch": traffic_fetch} if traffic_fetch else {})),
+            history=HistoryRecorder(HistoryStore(settings.state_dir / HISTORY_FILE),
+                                    lambda: _metrics_address(running.get()),
+                                    refresh=apply.runtime.snapshot if apply is not None else None,
+                                    **({"fetch": history_fetch} if history_fetch else {})),
         )
     except BaseException:
         if apply is not None:
@@ -337,7 +346,9 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if apply is not None:
             await apply.applier.reconcile()  # no-op when startup already reconciled
+        services.history.start()
         yield
+        await services.history.stop()
         await services.traffic.stop()  # the poller ends with the app, not by accident
         if apply is not None:
             # An operation whose client went away still runs: let it settle before the loop is torn down.

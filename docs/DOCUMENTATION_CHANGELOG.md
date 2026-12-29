@@ -11,6 +11,19 @@
 - Diselaraskan: OPERATIONS (bagian baru "Downstream client certificates (E2d)", metrik, kolom log, batasan), README, ACCEPTANCE_MATRIX (FR-35), IMPLEMENTATION_PLAN (kotak E2 belum dicentang: sisa E2d-2), catatan rilis v0.3.0 (draf) dan spec E2 (8.2, 8.4, 8.5, 12, 18 mengikuti yang dibangun).
 - Belum: key set `client_cert` dari control plane dan ukuran latensi revocation (E2d-2, setelah E2b2).
 
+## U5b — Traffic Map: riwayat beban per jam dan grafik hari × jam — 29 Desember 2026
+
+- Console lokal merekam riwayat per jam: setiap 60 detik ia membaca `gatewayd_requests_total` dari `telemetry.metrics_address` (aturan loopback dan batas fetch yang sama dengan tampilan live), menghitung kenaikan per route (semua request, 4xx dan 5xx; counter yang turun dihitung nilai barunya) dan menambahkannya ke jam UTC dari scrape yang lebih baru. Jarak antar scrape lebih dari 150 detik adalah celah dan tidak dihitung. Data disimpan di `STATE_DIR/traffic-history.sqlite` (mode 0600, hanya id route dan jumlah, retensi 36 hari, paling banyak 1.000 id route per jam, sisanya masuk `(other)`). Gagal menulis dicatat satu kali per jam dan perekam tetap berjalan.
+- Endpoint baru `GET /api/runtime/traffic/history?route=` mengembalikan jam-jam yang tercakup dalam 35 hari terakhir dan daftar route yang pernah terlihat; bila file tidak dapat dipakai jawabannya `history_unavailable`; id route yang kosong atau lebih dari 128 karakter dijawab 400 `invalid_route`.
+- Traffic Map mendapat kartu "Traffic load": grid 7 × 24 (rata-rata 35 hari, request per jam atau error rate 5xx), pemilih route yang tersambung ke seleksi tabel, legenda, tabel tersembunyi untuk pembaca layar dan navigasi keyboard. Mode contoh memakai fixture 35 hari dengan pola tetap; console managed tidak menampilkan kartu.
+- Diselaraskan: OPERATIONS (bagian "Traffic history (local console)"), README console lokal, `docs/ui/REDESIGN_2026-12.md` (bagian 9) dan `docs/IMPLEMENTATION_PLAN.md` (kotak U5b).
+
+## U5a — Traffic Map: jarak kolom, grup listener dan tabel topologi — 29 Desember 2026
+
+- Jarak antara kolom Clients, Listeners, Gateway dan Routes pada peta kini 120 px dan melebar 8 px per edge di atas empat, sampai 240 px, dihitung per celah dari jumlah edge-nya; jarak ke Upstreams tetap 120 px. Listener digambar di dalam kotak grup berlabel HTTPS, HTTP dan gRPC / HTTP/2, diurutkan menurut alamat.
+- "Topology as a list" diganti tabel "Topology": route di bawah baris judul listener, kolom pencarian dengan hitungan "N of M routes", chip pipeline, bar bobot upstream dan angka live (tanda "—" bila tidak diukur, tidak pernah 0), lalu kartu per upstream. Menyorot atau memfokuskan baris route menyorot jalurnya pada peta (urutan: pointer, lalu fokus keyboard, lalu seleksi); klik memilih route (klik kedua atau Esc melepas); di bawah 900 px tiap route menjadi blok bertumpuk, dan pada mode warna paksa (forced colors) baris terpilih dan baris yang menyala ditandai dengan warna sistem.
+- Diselaraskan: `docs/ui/REDESIGN_2026-12.md` (bagian 9) dan `docs/IMPLEMENTATION_PLAN.md` (kotak U5a).
+
 ## Rancangan U5 — Traffic Map — 29 Desember 2026
 
 - Rancangan baru `docs/design/specs/2026-12-29-traffic-map-design.md`: jarak kolom dan grup listener pada peta, tabel topologi menggantikan daftar bertingkat, grafik beban trafik hari × jam (rata-rata 35 hari) dari riwayat per jam di console lokal, field `clients` pada route dan kelas client teramati dari User-Agent. `docs/IMPLEMENTATION_PLAN.md` mendapat bagian U5 dengan empat kotak.

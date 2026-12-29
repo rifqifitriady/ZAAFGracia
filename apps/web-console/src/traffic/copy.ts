@@ -69,3 +69,57 @@ export const liveTraffic = {
   section: (routeId: string) => `Traffic: ${routeId}`,
   routeIntro: 'The last 15 minutes, measured by the running gateway.',
 } as const;
+
+/** The weekday x hour traffic load card. */
+export const loadChart = {
+  title: 'Traffic load',
+  subtitle: {
+    requests: (days: number) => `Requests per hour by weekday and hour, average of the last ${days} days`,
+    errors: (days: number) => `Share of 5xx responses by weekday and hour, over the last ${days} days`,
+  },
+  metric: 'Show',
+  metrics: { requests: 'Requests', errors: 'Error rate' },
+  route: 'Route',
+  allRoutes: 'All routes',
+  notInConfiguration: (id: string) => `${id} (not in configuration)`,
+  routeLabels: {
+    _none: 'No route matched',
+    _other: 'Other routes',
+    '(other)': 'More routes (over the hourly limit)',
+  } as Record<string, string>,
+  grid: 'Traffic load by weekday and hour',
+  numbers: 'Traffic load, numbers',
+  weekday: 'Weekday',
+  hint: 'Hover or focus a cell to read its value.',
+  loading: 'Loading the traffic load…',
+  legend: 'Legend',
+  fewer: 'Fewer',
+  more: 'More',
+  noData: 'No data',
+  errorSteps: ['0 %', '< 0.1 %', '< 1 %', '< 5 %', '≥ 5 %'],
+  fewDays: (days: number) => `Averages become steadier after ${days} days of history`,
+  zone: (zone: string) =>
+    `Hours are shown in ${zone}. If its offset from UTC is not a whole hour, each hour is counted in the local hour that contains its start.`,
+  // Own wording on purpose: the map page shows the live-traffic reason in a note of its own.
+  unavailable: {
+    history_unavailable: 'The traffic history file cannot be read or written, so there is nothing to show yet.',
+    telemetry_disabled: 'The traffic load needs telemetry.metrics_address in the configuration the gateway runs.',
+    metrics_not_loopback: 'The metrics address is not a loopback address, so the console does not record the traffic load.',
+    metrics_port_unknown: 'The metrics port is chosen at startup (port 0), so the console cannot record the traffic load.',
+    metrics_unreachable: 'The gateway metrics endpoint is not answering, so no traffic load has been recorded yet.',
+    metrics_invalid: 'The gateway metrics could not be read, so no traffic load has been recorded yet.',
+    metrics_too_large: 'The gateway metrics answer is too large to record.',
+    gateway_unreachable: 'The gateway’s admin socket is not answering, so the console cannot tell which metrics address to record.',
+    running_config_unknown: 'The gateway runs a configuration the console does not have, so it cannot tell which metrics address to record.',
+    request_failed: 'The console did not answer the history request. Trying again in 5 minutes.',
+  } as Record<string, string>,
+  unknownReason: (reason: string) => `The traffic load is not available (${reason}).`,
+  requestsText: (day: string, from: string, to: string, perHour: string, days: number, weeks: number) =>
+    `${day} ${from}–${to} · ${perHour} requests/hour · ${days} of ${weeks} days`,
+  errorsText: (day: string, from: string, to: string, percent: string, part: string, whole: string, days: number, weeks: number) =>
+    `${day} ${from}–${to} · ${percent} % errors (${part} of ${whole}) · ${days} of ${weeks} days`,
+  idleText: (day: string, from: string, to: string, days: number, weeks: number) => `${day} ${from}–${to} · no requests · ${days} of ${weeks} days`,
+  noDataText: (day: string, from: string, to: string) => `${day} ${from}–${to} · no data`,
+  loadingCell: (day: string, from: string, to: string) => `${day} ${from}–${to} · loading`,
+  noRequests: 'No requests',
+} as const;

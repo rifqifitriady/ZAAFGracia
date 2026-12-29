@@ -59,6 +59,8 @@ the samples as a table. The metrics address is the one in the configuration gate
 counts only after the restart. Without numbers the console says why (no `metrics_address`, not loopback,
 port 0, not answering, still collecting the first samples, and with `--admin-socket` a gateway that does not
 answer or runs a configuration the console does not have).
+The Traffic map's "Traffic load" card asks `GET /api/runtime/traffic/history` once and then every 5 minutes
+while the tab is visible; the managed console does not draw it.
 
 ## Apply in local mode (U3)
 

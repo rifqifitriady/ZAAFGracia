@@ -1,6 +1,8 @@
 import {
   formatMetrics,
   formatShare,
+  groupListeners,
+  type ListenerGroupKey,
   type Topology,
   type TopoListener,
   type TopoRoute,
@@ -19,16 +21,30 @@ export const GEOMETRY = {
   bottom: 16,
   rowGap: 20,
   clients: { x: 0, w: 88, h: 48 },
-  listener: { x: 124, w: 184, h: 84 },
-  gateway: { x: 344, w: 144, h: 168 },
-  route: { x: 524, w: 208, h: 96 },
-  /** Gap between routes and upstreams, wide enough for the weight labels. */
-  service: { x: 852, w: 260, header: 60, pad: 16 },
+  listener: { w: 184, h: 84 },
+  gateway: { w: 144, h: 168 },
+  route: { w: 208, h: 96 },
+  /** The upstream column; its x follows the routes column, see `gap.upstream`. */
+  service: { w: 260, header: 60, pad: 16 },
   instance: { h: 40, gap: 8 },
   /** Dotted box around all upstreams. */
   outerPad: 12,
   edge: { base: 1.5, max: 6 },
+  /**
+   * Space between columns. The three gaps in front of the routes start at `base` and grow by
+   * `perExtraEdge` for every edge over `freeEdges`, up to `max` (see `columnGap`). The gap to the
+   * upstreams is wide enough for the weight labels and stays `upstream`.
+   */
+  gap: { base: 120, perExtraEdge: 8, freeEdges: 4, max: 240, upstream: 120 },
+  /** Listener group boxes: inner pad, space to the next box, and the strip that holds the label. */
+  group: { pad: 12, gap: 20, header: 28 },
 } as const;
+
+/** The gap between two columns that carry `edges` edges. */
+export function columnGap(edges: number): number {
+  const { base, perExtraEdge, freeEdges, max } = GEOMETRY.gap;
+  return Math.min(max, base + perExtraEdge * Math.max(0, edges - freeEdges));
+}
 
 export interface Point {
   x: number;
@@ -77,6 +93,17 @@ export interface LaidEdge {
   /** Route ID for route edges and balance edges; upstream ID for balance edges. */
   routeId?: string;
   backendId?: string;
+  /** Listener ID for ingress and feed edges. */
+  listenerId?: string;
+}
+
+/** The labelled box around the listeners of one group. */
+export interface LaidGroup {
+  key: ListenerGroupKey;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export interface Layout {
@@ -85,11 +112,16 @@ export interface Layout {
   clients: LaidNode<null>;
   gateway: LaidNode<null>;
   listeners: LaidNode<TopoListener>[];
+  groups: LaidGroup[];
   routes: LaidNode<TopoRoute>[];
   services: LaidService[];
   /** The dotted box around every upstream group; null when there are none. */
   upstreamBox: { x: number; y: number; w: number; h: number } | null;
   edges: LaidEdge[];
+  /** The gaps in front of the listeners, the gateway and the routes, each from its own edge count. */
+  gaps: { clients: number; listeners: number; gateway: number };
+  /** The span between the routes and the upstream column, where the "Load balancing" caption is centred. */
+  upstreamGap: { from: number; to: number };
   /** Column captions, centred over each column. */
   columns: Array<{ key: 'clients' | 'listeners' | 'gateway' | 'routes' | 'upstreams'; x: number }>;
 }
@@ -125,19 +157,33 @@ function widthFor(metrics: TrafficMetrics | undefined, busiest: number): number 
 
 export function layoutTopology(topology: Topology, feed?: TrafficFeed): Layout {
   const G = GEOMETRY;
-  const listenerHeights = topology.listeners.map(() => G.listener.h);
+  const grouped = groupListeners(topology.listeners);
+  const groupHeights = grouped.map(
+    (group) => G.group.header + stack(group.listeners.map(() => G.listener.h)) + G.group.pad,
+  );
+  const listenerColumn =
+    grouped.length === 0 ? 0 : groupHeights.reduce((sum, h) => sum + h, 0) + (grouped.length - 1) * G.group.gap;
   const routeHeights = topology.routes.map(() => G.route.h);
   const serviceHeights = topology.services.map(serviceHeight);
   const upstreamColumn = topology.services.length > 0 ? stack(serviceHeights) + 2 * G.outerPad : 0;
   const content = Math.max(
     G.clients.h,
     G.gateway.h,
-    stack(listenerHeights),
+    listenerColumn,
     stack(routeHeights),
     upstreamColumn,
   );
   const height = G.top + content + G.bottom;
   const columnTop = (columnHeight: number) => G.top + (content - columnHeight) / 2;
+  const gaps = {
+    clients: columnGap(topology.listeners.length),
+    listeners: columnGap(topology.listeners.length),
+    gateway: columnGap(topology.routes.length),
+  };
+  const listenerX = G.clients.x + G.clients.w + gaps.clients;
+  const gatewayX = listenerX + G.listener.w + gaps.listeners;
+  const routeX = gatewayX + G.gateway.w + gaps.gateway;
+  const serviceX = routeX + G.route.w + G.gap.upstream;
 
   const place = <T,>(items: T[], heights: number[], x: number, w: number): Array<LaidNode<T>> => {
     let y = columnTop(stack(heights));
@@ -149,15 +195,26 @@ export function layoutTopology(topology: Topology, feed?: TrafficFeed): Layout {
   };
 
   const clients: LaidNode<null> = { ...G.clients, y: columnTop(G.clients.h), item: null };
-  const gateway: LaidNode<null> = { ...G.gateway, y: columnTop(G.gateway.h), item: null };
-  const listeners = place(topology.listeners, listenerHeights, G.listener.x, G.listener.w);
-  const routes = place(topology.routes, routeHeights, G.route.x, G.route.w);
+  const gateway: LaidNode<null> = { ...G.gateway, x: gatewayX, y: columnTop(G.gateway.h), item: null };
+  const groups: LaidGroup[] = [];
+  const listeners: Array<LaidNode<TopoListener>> = [];
+  let groupY = columnTop(listenerColumn);
+  grouped.forEach((group, i) => {
+    groups.push({ key: group.key, x: listenerX - G.group.pad, y: groupY, w: G.listener.w + 2 * G.group.pad, h: groupHeights[i]! });
+    let y = groupY + G.group.header;
+    for (const item of group.listeners) {
+      listeners.push({ x: listenerX, y, w: G.listener.w, h: G.listener.h, item });
+      y += G.listener.h + G.rowGap;
+    }
+    groupY += groupHeights[i]! + G.group.gap;
+  });
+  const routes = place(topology.routes, routeHeights, routeX, G.route.w);
 
   const serviceTop = columnTop(upstreamColumn) + G.outerPad;
   let sy = serviceTop;
   const services: LaidService[] = topology.services.map((service, i) => {
     const h = serviceHeights[i]!;
-    const x = G.service.x;
+    const x = serviceX;
     const instances = service.endpoints.map((endpoint, j) => ({
       x: x + G.service.pad,
       y: sy + G.service.header + j * (G.instance.h + G.instance.gap),
@@ -172,7 +229,7 @@ export function layoutTopology(topology: Topology, feed?: TrafficFeed): Layout {
   const upstreamBox =
     services.length > 0
       ? {
-          x: G.service.x - G.outerPad,
+          x: serviceX - G.outerPad,
           y: serviceTop - G.outerPad,
           w: G.service.w + 2 * G.outerPad,
           h: upstreamColumn,
@@ -191,10 +248,10 @@ export function layoutTopology(topology: Topology, feed?: TrafficFeed): Layout {
   listeners.forEach((listener, i) => {
     const from = { x: right(clients), y: middle(clients) };
     const to = { x: listener.x, y: middle(listener) };
-    edges.push({ id: `ingress:${listener.item.id}`, kind: 'ingress', from, to, path: curve(from, to), width: G.edge.base });
+    edges.push({ id: `ingress:${listener.item.id}`, kind: 'ingress', from, to, path: curve(from, to), width: G.edge.base, listenerId: listener.item.id });
     const feedFrom = { x: right(listener), y: middle(listener) };
     const feedTo = { x: gateway.x, y: spread(gateway.y, gateway.h, listeners.length, i) };
-    edges.push({ id: `feed:${listener.item.id}`, kind: 'feed', from: feedFrom, to: feedTo, path: curve(feedFrom, feedTo), width: G.edge.base });
+    edges.push({ id: `feed:${listener.item.id}`, kind: 'feed', from: feedFrom, to: feedTo, path: curve(feedFrom, feedTo), width: G.edge.base, listenerId: listener.item.id });
   });
 
   routes.forEach((route, i) => {
@@ -237,21 +294,24 @@ export function layoutTopology(topology: Topology, feed?: TrafficFeed): Layout {
 
   const centre = (x: number, w: number) => x + w / 2;
   return {
-    width: upstreamBox ? upstreamBox.x + upstreamBox.w : right(G.route),
+    width: upstreamBox ? upstreamBox.x + upstreamBox.w : routeX + G.route.w,
     height,
     clients,
     gateway,
     listeners,
+    groups,
     routes,
     services,
     upstreamBox,
     edges,
+    gaps,
+    upstreamGap: { from: routeX + G.route.w, to: serviceX },
     columns: [
       { key: 'clients', x: centre(G.clients.x, G.clients.w) },
-      { key: 'listeners', x: centre(G.listener.x, G.listener.w) },
-      { key: 'gateway', x: centre(G.gateway.x, G.gateway.w) },
-      { key: 'routes', x: centre(G.route.x, G.route.w) },
-      { key: 'upstreams', x: centre(G.service.x, G.service.w) },
+      { key: 'listeners', x: centre(listenerX, G.listener.w) },
+      { key: 'gateway', x: centre(gatewayX, G.gateway.w) },
+      { key: 'routes', x: centre(routeX, G.route.w) },
+      { key: 'upstreams', x: centre(serviceX, G.service.w) },
     ],
   };
 }

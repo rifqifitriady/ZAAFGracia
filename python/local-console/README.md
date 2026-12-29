@@ -79,6 +79,7 @@ in the console, or a separate `--state-dir` per configuration.
 | `POST /api/console/explain` | `{host, method, path, headers[], listener?}` → `{version, valid, ...}` from `gatewayd explain` |
 | `GET /api/console/diff` | `{version, changes[]}`: JSON-pointer changes from base to draft (arrays by index); in apply mode also `restart_required[]` |
 | `GET /api/runtime/traffic?window=1m\|5m\|15m` | live traffic (U3c, below): `{available: true, window_s, step_s, from_ms, to_ms, routes[], backends[]}`, or `{available: false, reason}`; 400 `invalid_window` |
+| `GET /api/runtime/traffic/history[?route=ID]` | hourly history for the weekday and hour chart (below): `{available: true, days: 35, now_ms, hours[{t_ms, requests, r4xx, r5xx, covered_s}], routes[]}`, or `{available: false, reason}`; 400 `invalid_route` when `route` is empty or longer than 128 characters |
 
 The apply endpoints (`/runtime`, `/apply`, `/rollback`, `/adopt-live`, `/history`, `/activity`) are
 listed under [Apply mode](#apply-mode-u3). Without `--admin-socket`, `GET /api/console/runtime` answers
@@ -107,6 +108,16 @@ step longer than 12.5 s is a gap (`null`), and a ratio is `null` when there were
   and in apply mode `gateway_unreachable` (the admin socket did not answer, so the running configuration is
   not known) and `running_config_unknown` (gatewayd runs bytes that are neither the live file nor a kept
   revision). The console never guesses an address.
+
+### Traffic history
+
+The console records request counts per hour for the weekday and hour chart, whenever it runs. Every 60 s it
+reads `gatewayd_requests_total` from the same loopback metrics address as the live traffic, and adds the
+increase per route (all, 4xx and 5xx) to the UTC hour of the later scrape. A gap of more than 150 s between two
+scrapes counts nothing. The file is `STATE_DIR/traffic-history.sqlite` (0600): route ids and counts only,
+36 days kept, the chart reads 35, at most 1,000 route ids per hour (the rest go to `(other)`). A file that cannot
+be written gives `history_unavailable` on the endpoint and one warning per hour in the log. The managed console
+does not record or show it. Details: [Traffic history](../../docs/OPERATIONS.md#traffic-history-local-console) in `docs/OPERATIONS.md`.
 
 ## Apply mode (U3)
 
@@ -158,6 +169,7 @@ Everything is private (directory `0700`, files `0600`):
 |---|---|
 | `applied.json` | `{seq, sha256, history_id, generation_seen, applied_at_ms, status}` for what the console last wrote; `status` is `ok`, `restart_pending` or `inconsistent` |
 | `history/<13-digit ms>-<sha12>.json` | the revisions the console replaced, wrote or adopted, newest 20 kept (the applied one and the one a rollback needs are never pruned); Rollback restores one of them |
+| `traffic-history.sqlite` | hourly request counts per route for the traffic chart: route ids and numbers only, 36 days kept; see [Traffic history](#traffic-history). Deleting it only empties the chart |
 | `audit.jsonl`, `audit.jsonl.1` ... `.4` | append-only activity log, 10 MiB per file and 5 files; each line holds `prev_hash` and `hash` (SHA-256 of the line's canonical JSON without `hash`), so a removed or edited line breaks the chain. Lines hold shas, codes, generations and JSON pointers, never configuration bodies, passwords, session ids or messages. A line is written whole or not at all (a failed write is cut back). A partial last line left by a crash is dropped at the next start; any other damaged line is skipped by the console with a warning in its log, so Apply, Rollback, Adopt and Activity keep working; only the hash chain no longer verifies across it (`AuditLog.verify()` is false) |
 | `apply.lock` | held with `flock` for the lifetime of the process; a second console on the same state directory exits 3 with `state_dir_in_use` |
 

@@ -417,6 +417,18 @@ The metrics are the cache rows of the [Metrics](#metrics) table. In a healthy ca
 
 What has run: the unit and contract tests, the end-to-end tests in `tests/integration/test_response_cache.py` and the managed test run on macOS. The cache benchmark (`tests/performance/cache_hit_miss.py`) has not run: performance measurement is deferred, so this page gives no latency or throughput figure. The soak (`tests/performance/cache_soak.py`) ran for 40 s and for 70 s on macOS against a debug build with no failure; its resident-memory and open-file checks read `/proc`, so they run only on Linux. In CI on Linux amd64 and arm64 every workflow passed at commit `e7d61f7`, among them the end-to-end tests, the entry-overhead test and the Package job's cache soak with its memory and open-file checks. Measuring throughput and latency is deferred.
 
+## Traffic history (local console)
+
+The local console records an hourly history of request counts for the weekday and hour chart on the Traffic Map. It runs whenever the console runs, independent of whether anyone has the Traffic Map open, and reads the gateway's `gatewayd_requests_total` from the same loopback `telemetry.metrics_address` the live traffic view uses (same loopback-only rule, 2 s timeout and 4 MiB limit). The managed console does not record or show it.
+
+- **Scrape and counting.** One scrape every 60 s. Between two scrapes the console takes the increase per route of all requests, of the 4xx class and of the 5xx class; a counter that dropped (a gateway restart) counts its new value. Two scrapes more than 150 s apart are a gap: nothing is counted and nothing is interpolated. A counted interval is added to the UTC hour that contains the later scrape, together with its length in seconds, so a part hour counts for what it covered.
+- **File.** `STATE_DIR/traffic-history.sqlite`, mode 0600 (SQLite's journal inherits it), one table `hourly(hour_utc, route, requests, r4xx, r5xx, covered_s)`. Coverage is stored per hour on the row with the reserved route `""`, which also holds the hour's total.
+- **Retention and bounds.** Rows older than 36 days are deleted once per hour; the chart reads the last 35 days. At most 1,000 route ids are kept per hour; further ids are added to the reserved id `(other)`, so the total stays exact. Back up or delete the file like any other state file; deleting it only empties the chart.
+- **Endpoint.** `GET /api/runtime/traffic/history[?route=ID]` needs a console session. Without `route` the answer covers all routes; `route` must be 1 to 128 characters, otherwise the answer is 400 `invalid_route`. The reserved id `(other)` can be asked for like any route.
+- **Privacy.** Only route ids and counts are stored: no client addresses, User-Agents, paths or hosts.
+- **Failure.** If the file cannot be opened or written, the console logs one warning per hour and keeps running; `GET /api/runtime/traffic/history` then answers `{"available": false, "reason": "history_unavailable"}` and the chart says so. Without a history yet, and with a gateway that cannot be scraped, the answer carries the usual traffic reason (`telemetry_disabled`, `metrics_unreachable`, and so on). The chart is empty until the console has run for a while; the averages become steadier after 35 days.
+- **Not the metric.** This is a record of counts kept by the console, not a Prometheus series. Use your own Prometheus for long-term numbers.
+
 ## Reload and admin socket
 
 `serve` applies a new configuration without restarting and without dropping connections.
