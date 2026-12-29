@@ -750,7 +750,7 @@ Acceptance rows to update when evidence exists: FR-31, FR-32, FR-33, FR-35 (E2 p
 | API key | Not available (`CAPABILITY_UNAVAILABLE`); file source is a follow-up (D3) | Revocation refused within 3 s p99 on acknowledging nodes, 10 s with lost notifications (§5.3). Outage: served until `max_stale_seconds`, then 503 `credentials_stale` (or `accept_last_known` for at most `stale_grace_seconds` more). Restart with the control plane down: bound routes 503, others serve. Tests: `test_api_key.py`, `test_credential_distribution.py` | Not available (no store) |
 | JWT / JWKS | Key rotation and revocation follow the V4 JWKS refresh and stale rules, unchanged by E2; a token is revoked only by its `exp` (no per-token revocation). Test: existing `test_policy.py` JWKS cases | Same | Same |
 | Introspection | Not available (needs secret references) | Revocation visible within `cache_ttl_seconds` (≤ 300, default 30); outage: cached `active` entries serve until their expiry, misses 503, fail closed. Tests: `test_introspection.py` | Possible once the Kubernetes provider supplies the client secret (§9.7); not committed by K1 |
-| Client certificate | Static mappings and `revoked` list change at the next config reload; expiry checked per request; CA change needs a restart or hot reload per O1. Tests: `test_client_cert.py` | Static as left; dynamic key sets: as API keys; CA change per O1 | Static mappings with mounted CA files |
+| Client certificate | Static mappings and `revoked` list change at the next config reload; expiry checked per request; the CA bundle is hot (O1 answered in E2d-1); presence, mode and depth of `client_auth` need a restart. Tests: `test_client_cert.py` | Static as left; dynamic key sets: as API keys; CA change per O1 | Static mappings with mounted CA files |
 | Listener secret (private key, certificate) | Files; rotation per existing `tls` rules | References; rotation by new revision, hot if O1 holds, else rolling restart; a revoked version blocks pinning, rollback and sending (§9.3); no offline restart with refs | K1 reads the TLS Secret and supplies it through the provider seam; same node behaviour as managed |
 
 ## 18. Delivery
@@ -861,6 +861,8 @@ Each has a recommendation; the spec is written to the recommendation. D1 to D17 
 | D-H | Secret source | (a) a provider seam from the start (PostgreSQL is the managed provider, K1 supplies another) (b) PostgreSQL only in E2a | **(a)** (§9.7). Decided 2026-12-24: (a) |
 | D-I | Scope of E2a for key lifecycle and hardening | (a) KEK and verifier-key rotation procedure, re-wrap command and control-plane hardening units in E2a (b) manual procedure now, command later | **(a)** (§9.8, §9.4). Decided 2026-12-24: (a) |
 | D-J | Consumer namespace across methods | (a) method-qualified (`api_key:acme`, `jwt:<sub>`) in rules and rate-limit buckets (b) one flat namespace | **(a)** (§7.1, §7.4) |
+
+Decided 2026-12-29 for E2d (the amendments in §7.2, §8.2 to §8.5, §12 and §18 state them): a certificate without an extended key usage extension is accepted; `max_chain_depth` is OpenSSL's verify depth, intermediates counted; `auth_reason` gains `untrusted`; the gauge `gatewayd_listener_client_ca_not_after_seconds{listener}` is added; `ca_ref` is part of the static form; more than 16 names of a kind is a per-request 401 `malformed`; the static `revoked` list holds `{cert_sha256}` or `{spki_sha256}` entries; a client certificate sends no `WWW-Authenticate` challenge; the response-cache bypass reuses the `authorization` reason.
 
 ## 22. Pre-coding verification
 

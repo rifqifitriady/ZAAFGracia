@@ -8,7 +8,7 @@
 - Kapabilitas baru `client_auth` dan `client_cert` (control plane memintanya hanya untuk dokumen yang memakainya); `ca_ref` adalah referensi secret berjenis `ca_bundle` dan ditolak oleh node standalone; `ca_file` pada node managed dibatasi ke `files.allowed_roots`.
 - Nilai baru `untrusted` (sambungan yang diverifikasi di bawah trust bundle yang sudah tidak berlaku) pada `auth_reason` dan label `reason` `gatewayd_auth_rejections_total`; gauge baru `gatewayd_listener_client_ca_not_after_seconds{listener}`.
 - Konfigurasi demo `examples/standalone/gateway-demo.json` kini memuat 33 policy (dua `client_cert`) dan dua listener dengan `client_auth`; peringatan `AUTHORIZATION_NOT_BOUND` tetap 11.
-- Diselaraskan: OPERATIONS (bagian baru "Downstream client certificates (E2d)", metrik, kolom log, batasan), README, ACCEPTANCE_MATRIX (FR-35), IMPLEMENTATION_PLAN (kotak E2 belum dicentang: sisa E2d-2), catatan rilis v0.3.0 (draf) dan spec E2 (8.2, 8.4, 8.5, 12, 18 mengikuti yang dibangun).
+- Diselaraskan: OPERATIONS (bagian baru "Downstream client certificates (E2d)", metrik, kolom log, batasan), README, ACCEPTANCE_MATRIX (FR-35), IMPLEMENTATION_PLAN (kotak E2 belum dicentang: sisa E2d-2), catatan rilis v0.3.0 (draf) dan spec E2 (7.2, 8.2, 8.3, 8.4, 8.5, 12, 18 mengikuti yang dibangun).
 - Belum: key set `client_cert` dari control plane dan ukuran latensi revocation (E2d-2, setelah E2b2).
 
 ## U5b — Traffic Map: riwayat beban per jam dan grafik hari × jam — 29 Desember 2026

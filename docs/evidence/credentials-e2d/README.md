@@ -19,8 +19,6 @@ What was run for the static part of this slice (listener `client_auth`, policy `
 | Demonstration document | `gatewayd check --config examples/standalone/gateway-demo.json` | valid: 21 listeners, 30 routes, 26 backends, 33 policies (two of them `client_cert`), 8 plugins, 2 plugin servers; 11 `AUTHORIZATION_NOT_BOUND` warnings, as before this slice |
 | Not measured | performance budgets of spec 13 for the certificate callback and the per-request checks | no load test is part of this slice |
 
-One build note for whoever repeats the checks: with several worktrees building into one shared `CARGO_TARGET_DIR`, a crate such as `gateway-telemetry` can be taken from another worktree's build and the compile then fails on fields that do not exist in this tree. It happened once during these runs, after the workspace run had passed; touching the sources forced a rebuild and the spike test then passed. It is a property of sharing the directory, not of the code.
-
 ## Names added by this slice (for the release notes)
 
 | Kind | Names |
@@ -29,7 +27,7 @@ One build note for whoever repeats the checks: with several worktrees building i
 | Configuration | `listeners[].client_auth` (`mode`, `ca_file`, `ca_ref`, `max_chain_depth`), policy kind `client_cert` (`mappings`, `revoked`, `allow_any_authenticated`, `identity`) |
 | `auth_reason` and `reason` values | `untrusted`, and for client certificates `unmapped`, `ambiguous`, `expired`, `revoked`, `malformed` (`missing` already existed) |
 | Metric | `gatewayd_listener_client_ca_not_after_seconds{listener}` |
-| Warning | `NOT_ENFORCED` at `/spec/routes/{i}/policy_ids` when a route that binds `response_cache` also binds a `client_cert` policy |
+| Warning | `NOT_ENFORCED` at `/spec/routes/{i}/policy_ids` when a route that binds `response_cache` also binds a `client_cert` policy; `SECRET_REF_UNRESOLVED` at `/spec/listeners/{i}/client_auth/ca_ref` from `gatewayd check` |
 | NACK codes and proto fields | none |
 
 ## Decisions that differ from the design text
