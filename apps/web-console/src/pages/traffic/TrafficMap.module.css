@@ -253,6 +253,20 @@
   stroke-dasharray: 2 5;
   stroke-linecap: round;
 }
+
+/* The labelled box around the listeners of one group (HTTPS, HTTP, gRPC / HTTP/2). */
+.listenerGroup {
+  fill: var(--color-canvas);
+  stroke: var(--color-control-border);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+  stroke-linecap: round;
+}
+.listenerGroupLabel {
+  fill: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
 .groupTitle {
   fill: var(--color-ink);
   font-size: 14px;

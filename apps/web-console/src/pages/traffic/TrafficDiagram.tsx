@@ -220,6 +220,14 @@ export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { widt
             className={styles.upstreamBox}
           />
         )}
+        {layout.groups.map((group) => (
+          <g key={group.key} transform={`translate(${group.x} ${group.y})`} data-group={group.key}>
+            <rect width={group.w} height={group.h} rx={22} className={styles.listenerGroup} />
+            <text x={16} y={19} className={styles.listenerGroupLabel}>
+              {t.listenerGroup[group.key]}
+            </text>
+          </g>
+        ))}
 
         {layout.edges.map((edge) => (
           <path

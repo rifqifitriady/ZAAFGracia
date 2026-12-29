@@ -71,6 +71,14 @@ describe('Traffic map', () => {
     expect(within(diagram).getByText('Not in the draft')).toBeInTheDocument();
   });
 
+  it('labels the listener group boxes on the map', () => {
+    renderWithDraft(<TrafficMapPage />, trafficFixture());
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getByText('HTTPS')).toBeInTheDocument();
+    expect(within(diagram).getByText('gRPC / HTTP/2')).toBeInTheDocument();
+    expect(within(diagram).queryByText('HTTP')).toBeNull();
+  });
+
   it('gives the same topology as nested lists', () => {
     renderWithDraft(<TrafficMapPage />, trafficFixture());
     const list = screen.getByRole('region', { name: 'Topology as a list' });

@@ -860,6 +860,7 @@ export const strings = {
     },
     columns: { clients: 'Clients', listeners: 'Listeners', gateway: 'Gateway', routes: 'Routes', upstreams: 'Upstreams' },
     loadBalancing: 'Load balancing',
+    listenerGroup: { https: 'HTTPS', http: 'HTTP', grpc: 'gRPC / HTTP/2' },
     clients: 'Clients',
     gatewayName: 'ZAAF Gracia',
     streams: { grpc: 'gRPC', websocket: 'WebSocket', sse: 'SSE' },
