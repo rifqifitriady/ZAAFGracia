@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from gateway_control.audit import AuditEntry, audited, write
+from gateway_control.credential_refs import check_key_sets
 from gateway_control.logs import log
 from gateway_control.problems import BIGINT_MAX, Problem, if_match_of, parse_if_match, read_json
 from gateway_control.rbac import SetAccess, forbidden, meets, set_access
@@ -257,6 +258,7 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
             policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
             pins = await resolve_pins(conn, set_id, draft.document)
+            await check_key_sets(conn, set_id, draft.document)
             latest_pins = await secrets_store.pins_of(conn, set_id, latest.generation) if latest is not None else []
             if unchanged(latest, bytes.fromhex(sha), policy, secrets_store.pin_digest(pins), secrets_store.pin_digest(latest_pins)):
                 raise Problem(409, "no_changes", "The draft equals the current revision.")
@@ -372,6 +374,7 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
                     422, "secret_unavailable", "A secret version this revision pins has been revoked.",
                     errors=[{"code": "SECRET_REVOKED", "pointer": f"/secrets/{p.secret_id}", "message": "the pinned version has been revoked"} for p in revoked],
                 )
+            await check_key_sets(conn, set_id, source.document)
             latest_pins = await secrets_store.pins_of(conn, set_id, latest.generation) if latest is not None else []
             if unchanged(latest, sha, policy, secrets_store.pin_digest(pins), secrets_store.pin_digest(latest_pins)):
                 raise Problem(409, "no_changes", "The revision's content equals the current revision.")

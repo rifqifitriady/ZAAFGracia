@@ -57,6 +57,14 @@ DETAIL_KEYS = frozenset(
         "secret_id",
         "secret_version",
         "secret_kind",
+        # E2b2: ids and generations of credentials, never a key
+        "key_set",
+        "consumer_id",
+        "credential_id",
+        "credential_generation",
+        "expires_at",
+        "overlap_seconds",
+        "revoked_credentials",
     }
 )
 MAX_ERROR_CODES = 20
