@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use gateway_config::ClientAuthMode;
 use gateway_policy::{ClientCertEvidence, ClientCertReason};
 use gateway_runtime::{CertCell, ClientAuthAccept, LeafMaterial, TrustBundle, TrustCell, harden};
@@ -14,13 +15,21 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::{MessageDigest, hash};
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{Ssl, SslAcceptor, SslContext, SslMethod, SslSession, SslSessionCacheMode};
+use openssl::rsa::Rsa;
+use openssl::ssl::{
+    Ssl, SslAcceptor, SslAcceptorBuilder, SslContext, SslMethod, SslSession, SslSessionCacheMode,
+    SslVerifyMode, SslVersion,
+};
+use openssl::symm::Cipher;
 use openssl::x509::extension::{
     BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
 };
+use openssl::x509::store::{X509Store, X509StoreBuilder};
 use openssl::x509::{X509, X509NameBuilder};
-use pingora::protocols::tls::SslStream;
+use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::server::handshake_with_callback;
+use pingora::protocols::tls::{SslStream, TlsRef};
+use pingora::tls::ext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Cert {
@@ -120,8 +129,14 @@ fn acceptor(mode: ClientAuthMode, depth: u8) -> SslAcceptor {
 }
 
 fn client_context(chain: Option<(&Cert, &[&Cert])>) -> SslContext {
+    client_context_up_to(chain, None)
+}
+
+/// The same, speaking no version above `max` (TLS 1.2 when `Some(TLS1_2)`).
+fn client_context_up_to(chain: Option<(&Cert, &[&Cert])>, max: Option<SslVersion>) -> SslContext {
     let mut b = SslContext::builder(SslMethod::tls()).unwrap();
     b.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+    b.set_max_proto_version(max).unwrap();
     if let Some((cert, extra)) = chain {
         b.set_certificate(&cert.x509).unwrap();
         b.set_private_key(&cert.key).unwrap();
@@ -141,7 +156,7 @@ struct Outcome {
 
 async fn handshake(
     acceptor: &SslAcceptor,
-    accept: &ClientAuthAccept,
+    accept: &(dyn TlsAccept + Send + Sync),
     context: &SslContext,
     session: Option<&SslSession>,
 ) -> Outcome {
@@ -375,22 +390,157 @@ async fn adding_a_ca_keeps_connections_and_removing_one_ends_them() {
     assert_eq!(info.trust.current.load(Ordering::Acquire), 2);
 }
 
+/// An acceptor that holds its own server certificate (the shape of a listener
+/// with `tls.*_file`), as `mozilla_intermediate_v5` builds it, and `adjust`
+/// applied before it is built.
+fn acceptor_with_certificate(adjust: impl FnOnce(&mut SslAcceptorBuilder)) -> SslAcceptor {
+    let ca = issue("server-ca", None, true, &[], &[]);
+    let server = issue("server.test", Some(&ca), false, &[], &["server.test"]);
+    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    builder.set_certificate(&server.x509).unwrap();
+    builder.set_private_key(&server.key).unwrap();
+    adjust(&mut builder);
+    builder.build()
+}
+
+const BOTH_VERSIONS: [(&str, Option<SslVersion>); 2] =
+    [("TLS 1.2", Some(SslVersion::TLS1_2)), ("TLS 1.3", None)];
+
 #[tokio::test]
-async fn a_session_is_never_resumed() {
+async fn a_session_is_never_resumed_under_either_version() {
     let ca = issue("client-ca", None, true, &[], &[]);
     let client = issue("orders", Some(&ca), false, &[], &[]);
-    let cell = Arc::new(TrustCell::new(trust(&[&ca])));
-    let acceptor = acceptor(ClientAuthMode::Optional, 3);
-    let accept = listener(cell);
-    let context = client_context(Some((&client, &[])));
-    let first = handshake(&acceptor, &accept, &context, None).await;
-    assert!(first.accepted && !first.resumed);
-    // TLS 1.3 hands out no ticket at all; if a client held one anyway, it is
-    // refused: the second handshake is a full one.
-    if let Some(session) = &first.session {
-        let second = handshake(&acceptor, &accept, &context, Some(session)).await;
-        assert!(second.accepted && !second.resumed);
+    for (label, max) in BOTH_VERSIONS {
+        let cell = Arc::new(TrustCell::new(trust(&[&ca])));
+        let acceptor = acceptor(ClientAuthMode::Optional, 3);
+        let accept = listener(cell);
+        let context = client_context_up_to(Some((&client, &[])), max);
+        let first = handshake(&acceptor, &accept, &context, None).await;
+        assert!(first.accepted && !first.resumed, "{label}");
+        // The client holds a session to offer, so the second handshake really
+        // is an attempt to resume it.
+        let session = first
+            .session
+            .unwrap_or_else(|| panic!("{label}: the client holds no session"));
+        let second = handshake(&acceptor, &accept, &context, Some(&session)).await;
+        assert!(second.accepted, "{label}");
+        assert!(!second.resumed, "{label}: the session was resumed");
+        // A full handshake, verified against the bundle of now.
+        assert!(
+            matches!(second.evidence, Some(ClientCertEvidence::Verified(_))),
+            "{label}: {:?}",
+            second.evidence
+        );
     }
+}
+
+/// The control of the test above, and the backstop of the hardening: with
+/// client verification but none of the three resumption settings, the same
+/// client session is resumed under both versions, OpenSSL then skips the
+/// certificate callback, no stamp is set and the evidence is refused.
+#[tokio::test]
+async fn a_resumed_session_carries_no_stamp_and_is_refused() {
+    let ca = issue("client-ca", None, true, &[], &[]);
+    let client = issue("orders", Some(&ca), false, &[], &[]);
+    for (label, max) in BOTH_VERSIONS {
+        let acceptor = acceptor_with_certificate(|b| {
+            b.set_verify(SslVerifyMode::PEER);
+            b.set_session_id_context(b"unhardened").unwrap();
+        });
+        let accept = ClientAuthAccept::new(Arc::new(TrustCell::new(trust(&[&ca]))), None);
+        let context = client_context_up_to(Some((&client, &[])), max);
+        let first = handshake(&acceptor, &accept, &context, None).await;
+        assert!(
+            matches!(first.evidence, Some(ClientCertEvidence::Verified(_))),
+            "{label}"
+        );
+        let session = first
+            .session
+            .unwrap_or_else(|| panic!("{label}: the client holds no session"));
+        let second = handshake(&acceptor, &accept, &context, Some(&session)).await;
+        assert!(second.accepted && second.resumed, "{label}");
+        assert_eq!(
+            second.evidence,
+            Some(ClientCertEvidence::Refused(ClientCertReason::Untrusted)),
+            "{label}"
+        );
+    }
+}
+
+/// A hook that sets the verify store like the real certificate callback but
+/// never stamps the connection, and leaves the completion to the real hook.
+struct NoStamp {
+    inner: ClientAuthAccept,
+    store: X509Store,
+}
+
+#[async_trait]
+impl TlsAccept for NoStamp {
+    async fn certificate_callback(&self, ssl: &mut TlsRef) {
+        ext::ssl_set_verify_cert_store(ssl, &self.store).unwrap();
+    }
+
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &TlsRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner.handshake_complete_callback(ssl).await
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_verifies_but_carries_no_stamp_is_refused() {
+    let ca = issue("client-ca", None, true, &[], &[]);
+    let client = issue("orders", Some(&ca), false, &[], &[]);
+    let mut store = X509StoreBuilder::new().unwrap();
+    store.add_cert(ca.x509.clone()).unwrap();
+    let hook = NoStamp {
+        inner: ClientAuthAccept::new(Arc::new(TrustCell::new(trust(&[&ca]))), None),
+        store: store.build(),
+    };
+    let acceptor = acceptor_with_certificate(|b| harden(b, ClientAuthMode::Optional, 3).unwrap());
+    let outcome = handshake(
+        &acceptor,
+        &hook,
+        &client_context(Some((&client, &[]))),
+        None,
+    )
+    .await;
+    // The chain verified and the handshake completed: only the missing stamp
+    // keeps the certificate from the request path.
+    assert!(outcome.accepted);
+    assert_eq!(
+        outcome.evidence,
+        Some(ClientCertEvidence::Refused(ClientCertReason::Untrusted))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_verification_that_a_callback_overrode_is_refused() {
+    let (ca, other) = (
+        issue("client-ca", None, true, &[], &[]),
+        issue("other-ca", None, true, &[], &[]),
+    );
+    let stranger = issue("stranger", Some(&other), false, &[], &[]);
+    // A verify callback that waves every failure through: the handshake
+    // completes with a certificate that did not verify.
+    let acceptor = acceptor_with_certificate(|b| {
+        harden(b, ClientAuthMode::Optional, 3).unwrap();
+        b.set_verify_callback(SslVerifyMode::PEER, |_, _| true);
+    });
+    let accept = ClientAuthAccept::new(Arc::new(TrustCell::new(trust(&[&ca]))), None);
+    let outcome = handshake(
+        &acceptor,
+        &accept,
+        &client_context(Some((&stranger, &[]))),
+        None,
+    )
+    .await;
+    assert!(outcome.accepted);
+    assert_eq!(
+        outcome.evidence,
+        Some(ClientCertEvidence::Refused(ClientCertReason::Untrusted))
+    );
 }
 
 /// The rules of a `client_cert` policy with one DNS row, written in lower case.
@@ -455,22 +605,35 @@ mod registry {
         CompileContext, CompiledConfig, SecretBundle, compile_config, parse_config,
     };
     use gateway_runtime::{ListenerCerts, TLS_UNAVAILABLE, listener_tls_with};
+    use openssl::ssl::SslOptions;
+    use pingora::listeners::tls::TlsSettings;
     use serde_json::{Value, json};
 
-    fn config(dir: &std::path::Path, ca_file: &str) -> CompiledConfig {
+    /// The minimal document with its one listener on HTTPS, `tls` as given
+    /// and `client_auth` when there is one.
+    fn compiled(tls: Value, client_auth: Option<Value>) -> CompiledConfig {
         let path = format!(
             "{}/../../examples/standalone/gateway-minimal.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
-        doc["spec"]["listeners"][0]["tls"] = json!({
-            "certificate_file": dir.join("server.pem").to_str().unwrap(),
-            "private_key_file": dir.join("server.key").to_str().unwrap()
-        });
-        doc["spec"]["listeners"][0]["client_auth"] = json!({ "ca_file": ca_file });
+        doc["spec"]["listeners"][0]["tls"] = tls;
+        if let Some(client_auth) = client_auth {
+            doc["spec"]["listeners"][0]["client_auth"] = client_auth;
+        }
         let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
         compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    fn config(dir: &std::path::Path, ca_file: &str) -> CompiledConfig {
+        compiled(
+            json!({
+                "certificate_file": dir.join("server.pem").to_str().unwrap(),
+                "private_key_file": dir.join("server.key").to_str().unwrap()
+            }),
+            Some(json!({ "ca_file": ca_file })),
+        )
     }
 
     fn setup(test: &str) -> (std::path::PathBuf, String) {
@@ -537,6 +700,85 @@ mod registry {
         let problems = certs.stage(&config, &SecretBundle::empty()).unwrap_err();
         assert_eq!(problems[0].code, TLS_UNAVAILABLE);
         assert_eq!((cell.current().len(), cell.generation()), (1, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn secret(id: &str, pem: Vec<u8>) -> gateway_config::SecretEntry {
+        gateway_config::SecretEntry {
+            id: id.into(),
+            version: "1".into(),
+            media_type: "application/x-pem-file".into(),
+            sha256: openssl::sha::sha256(&pem),
+            value: gateway_config::Secret::new(pem),
+        }
+    }
+
+    /// Whether the acceptor settings carry what `harden` sets that can be
+    /// read back: no tickets, and the session cache off (the setter returns
+    /// the mode that was set before).
+    fn never_resumes(settings: &mut TlsSettings) -> bool {
+        let no_ticket = settings.options().contains(SslOptions::NO_TICKET);
+        let cache_was_off =
+            settings.set_session_cache_mode(SslSessionCacheMode::OFF) == SslSessionCacheMode::OFF;
+        no_ticket && cache_was_off
+    }
+
+    /// The settings of the one listener of `config`.
+    fn built(config: &CompiledConfig, bundle: &SecretBundle, certs: &ListenerCerts) -> TlsSettings {
+        listener_tls_with(&config.listeners, bundle, certs)
+            .unwrap()
+            .remove(0)
+            .expect("an HTTPS listener has settings")
+    }
+
+    #[test]
+    fn a_file_listener_with_client_auth_gets_the_hardened_acceptor() {
+        let (dir, ca_file) = setup("wiring-file");
+        write_cas(&ca_file, &[&issue("ca-one", None, true, &[], &[])]);
+        let certs = ListenerCerts::default();
+        let mut settings = built(&config(&dir, &ca_file), &SecretBundle::empty(), &certs);
+        assert!(never_resumes(&mut settings));
+        assert!(certs.trust_cell("http").is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reference_listener_with_client_auth_gets_the_hardened_acceptor() {
+        let ca = issue("server-ca", None, true, &[], &[]);
+        let server = issue("api.localhost", Some(&ca), false, &[], &[]);
+        let bundle = SecretBundle::from_entries(vec![
+            secret("edge-cert", server.x509.to_pem().unwrap()),
+            secret("edge-key", server.key.private_key_to_pem_pkcs8().unwrap()),
+            secret(
+                "client-ca",
+                issue("ca-one", None, true, &[], &[]).x509.to_pem().unwrap(),
+            ),
+        ])
+        .unwrap();
+        let config = compiled(
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" }),
+            Some(json!({ "ca_ref": "client-ca" })),
+        );
+        let certs = ListenerCerts::default();
+        let mut settings = built(&config, &bundle, &certs);
+        assert!(never_resumes(&mut settings));
+        assert!(certs.trust_cell("http").is_some());
+    }
+
+    #[test]
+    fn a_listener_without_client_auth_keeps_the_default_acceptor() {
+        let (dir, _) = setup("wiring-plain");
+        let certs = ListenerCerts::default();
+        let config = compiled(
+            json!({
+                "certificate_file": dir.join("server.pem").to_str().unwrap(),
+                "private_key_file": dir.join("server.key").to_str().unwrap()
+            }),
+            None,
+        );
+        let mut settings = built(&config, &SecretBundle::empty(), &certs);
+        assert!(!never_resumes(&mut settings));
+        assert!(certs.trust_cell("http").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
