@@ -455,10 +455,13 @@ fn unix_seconds(wall: SystemTime) -> i64 {
 }
 
 /// True for an `Authorization` value that is empty or names a scheme other
-/// than `Bearer`. The scheme ends at the first space or tab, so a Bearer
-/// credential with a tab after the scheme still counts as presented (and is
-/// then refused as malformed).
+/// than `Bearer`. Leading spaces and tabs are skipped, because an upstream
+/// reads the value without them (HTTP/2 keeps them on the wire). The scheme
+/// then ends at the first space or tab, so a Bearer credential with a tab
+/// after the scheme still counts as presented (and is then refused as
+/// malformed).
 fn not_bearer(value: &str) -> bool {
+    let value = value.trim_start_matches([' ', '\t']);
     let scheme = value
         .split_once([' ', '\t'])
         .map_or(value, |(scheme, _)| scheme);
@@ -483,11 +486,16 @@ pub fn authorization_text(raw: &[u8]) -> &str {
     {
         return text;
     }
-    let scheme_end = raw
+    let start = raw
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(raw.len());
+    let rest = &raw[start..];
+    let scheme_end = rest
         .iter()
         .position(|b| matches!(b, b' ' | b'\t'))
-        .unwrap_or(raw.len());
-    if raw[..scheme_end].eq_ignore_ascii_case(b"bearer") {
+        .unwrap_or(rest.len());
+    if rest[..scheme_end].eq_ignore_ascii_case(b"bearer") {
         UNREADABLE_BEARER
     } else {
         ""

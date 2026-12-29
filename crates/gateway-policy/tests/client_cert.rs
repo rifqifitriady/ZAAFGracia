@@ -225,6 +225,20 @@ fn a_bearer_credential_that_cannot_be_read_is_presented_and_refused_beside_a_val
     let oversize = format!("Bearer {}", "a".repeat(MAX_TOKEN_BYTES + 1));
     let unreadable = authorization_text(b"Bearer caf\xc3\xa9");
     assert_eq!(unreadable, UNREADABLE_BEARER);
+    for raw in [
+        &b" Bearer caf\xc3\xa9"[..],
+        b"\tBearer caf\xc3\xa9",
+        b" \t Bearer caf\xc3\xa9",
+    ] {
+        assert_eq!(authorization_text(raw), UNREADABLE_BEARER, "{raw:?}");
+    }
+    // Another scheme with leading whitespace, or only whitespace, is still not Bearer.
+    assert_eq!(authorization_text(b" Basic caf\xc3\xa9"), "");
+    let leading_space = format!(" {good}");
+    let leading_tab = format!("\t{good}");
+    let leading_both = format!(" \t {good}");
+    let leading_forged = format!(" {}", bearer(&common::rsa_key(2048), NOW + 300));
+    let leading_unreadable = authorization_text(b" Bearer caf\xc3\xa9");
     let cases: Vec<(&str, Vec<&str>)> = vec![
         ("two headers", vec![good.as_str(), good.as_str()]),
         (
@@ -238,6 +252,11 @@ fn a_bearer_credential_that_cannot_be_read_is_presented_and_refused_beside_a_val
         ("no token at all", vec!["Bearer"]),
         ("over the size limit", vec![oversize.as_str()]),
         ("not visible ASCII", vec![unreadable]),
+        ("leading space", vec![leading_space.as_str()]),
+        ("leading tab", vec![leading_tab.as_str()]),
+        ("leading space and tab", vec![leading_both.as_str()]),
+        ("leading space, forged token", vec![leading_forged.as_str()]),
+        ("leading space, not visible ASCII", vec![leading_unreadable]),
     ];
     for order in ORDERS {
         for (name, auth) in &cases {
@@ -259,7 +278,12 @@ fn another_scheme_is_not_a_bearer_credential_and_a_valid_certificate_admits_it()
     let set = keyed(&key);
     let evidence = cert(NOW + 60);
     for order in ORDERS {
-        for auth in [&["Basic dXNlcjpwYXNz"][..], &[""][..]] {
+        for auth in [
+            &["Basic dXNlcjpwYXNz"][..],
+            &[" Basic dXNlcjpwYXNz"][..],
+            &[""][..],
+            &[" \t"][..],
+        ] {
             let found = run(&set, &order, Some(&evidence), auth);
             assert_eq!(found.rejection, None, "{order:?}");
             assert_eq!(
