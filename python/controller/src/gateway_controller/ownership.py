@@ -53,8 +53,9 @@ async def claim_class(api: KubeApi, installation: str, name: str) -> str:
 
     The claim is a merge patch that carries the `resourceVersion` it read, so two installations that
     start together cannot both write it: the loser gets a 409, reads again and finds the other's claim.
-    The result is decided by a read, never by the answer to the patch."""
-    for _ in range(MAX_CLAIM_ATTEMPTS):
+    The result is decided by a read, never by the answer to the patch: after the last attempt the class
+    is read once more, so a patch that succeeded on it still ends as `ours`."""
+    for attempt in range(MAX_CLAIM_ATTEMPTS + 1):
         try:
             current = await api.get(GATEWAY_CLASSES, name)
         except NotFound:
@@ -64,6 +65,8 @@ async def claim_class(api: KubeApi, installation: str, name: str) -> str:
             return OURS
         if holder is not None:
             return FOREIGN
+        if attempt == MAX_CLAIM_ATTEMPTS:
+            break
         version = current["metadata"]["resourceVersion"]
         try:
             await api.merge_patch(GATEWAY_CLASSES, name, {"metadata": {"resourceVersion": version, "annotations": {INSTALLATION_ANNOTATION: installation}}})
@@ -120,7 +123,10 @@ class PodAuthorization:
 
     A pod with a `deletionTimestamp` is still authorized: it drains for up to 75 s and may receive a last
     snapshot; only the `DELETED` event, which removes it from the store, revokes it (design 11.2).
-    Implements the core's `NodeRegistry`."""
+    This is not the core's `NodeRegistry`: `lookup` is synchronous and raises `Overflow`, which is not a
+    `SourceError`. A later adapter wraps it. For a new stream's Hello it maps `Overflow` to a refusal with
+    `source_unhealthy`; for the recheck of an open stream it catches `Overflow` and keeps the stream
+    (design 9.3: streams already open stay). The adapter catches `Overflow` explicitly."""
 
     def __init__(self, settings: Settings, pods: PodStore, active: Callable[[UUID], bool]) -> None:
         self.settings = settings

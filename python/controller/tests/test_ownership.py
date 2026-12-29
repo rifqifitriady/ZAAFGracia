@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from fake_kube import FakeKube
 
-from gateway_controller.kube import GATEWAY_CLASSES, KubeClient, NotFound, TokenSource
+from gateway_controller.kube import GATEWAY_CLASSES, Conflict, KubeClient, NotFound, TokenSource
 from gateway_controller.ownership import (
     CONTENDED,
     FOREIGN,
@@ -126,33 +126,104 @@ def test_a_class_claimed_by_another_installation_is_not_taken() -> None:
 
 def test_two_installations_starting_together_cannot_both_win() -> None:
     """Both read the class unclaimed; the first patch moves the resourceVersion, so the second gets a
-    409, reads again and finds the other claim. Run many times with the two reads forced to happen first."""
+    409, reads again and finds the other claim. The two reads are forced to happen first, and the race is
+    run 200 times with the roles swapped every other round."""
 
     async def main(tmp_path: Path) -> None:
         fake = FakeKube()
         await fake.start()
-        fake.apply(GC, gclass("rust-gateway"))
         try:
             api = await with_client(tmp_path, fake)
-            gate = asyncio.Event()
             original = api.get
-            reads = 0
+            state: dict[str, Any] = {}
 
             async def staged_get(resource: Any, name: str) -> dict[str, Any]:
-                nonlocal reads
                 found = await original(resource, name)
-                reads += 1
-                if reads <= 2:  # both installations see the unclaimed class before either writes
-                    if reads == 2:
-                        gate.set()
-                    await gate.wait()
+                state["reads"] += 1
+                if state["reads"] <= 2:  # both installations see the unclaimed class before either writes
+                    if state["reads"] == 2:
+                        state["gate"].set()
+                    await state["gate"].wait()
                 return found
 
             api.get = staged_get  # type: ignore[method-assign]
-            first, second = await asyncio.gather(claim_class(api, MINE, "rust-gateway"), claim_class(api, THEIRS, "rust-gateway"))
-            assert sorted([first, second]) == [FOREIGN, OURS]
-            holder = fake.get_object(GC, "", "rust-gateway")["metadata"]["annotations"][INSTALLATION_ANNOTATION]
-            assert holder == (MINE if first == OURS else THEIRS)
+            for round_number in range(200):
+                fake.apply(GC, gclass("rust-gateway"))
+                state["reads"] = 0
+                state["gate"] = asyncio.Event()
+                one, other = (MINE, THEIRS) if round_number % 2 == 0 else (THEIRS, MINE)
+                first, second = await asyncio.gather(claim_class(api, one, "rust-gateway"), claim_class(api, other, "rust-gateway"))
+                assert sorted([first, second]) == [FOREIGN, OURS]
+                holder = fake.get_object(GC, "", "rust-gateway")["metadata"]["annotations"][INSTALLATION_ANNOTATION]
+                assert holder == (one if first == OURS else other)
+            await api.aclose()
+        finally:
+            await fake.stop()
+
+    run(main)
+
+
+def test_a_patch_that_wins_on_the_last_attempt_is_ours() -> None:
+    async def main(tmp_path: Path) -> None:
+        fake = FakeKube()
+        await fake.start()
+        fake.apply(GC, gclass("rust-gateway"))
+        fake.fail("PATCH", GC, 409, "Conflict", count=3)
+        try:
+            api = await with_client(tmp_path, fake)
+            assert await claim_class(api, MINE, "rust-gateway") == OURS
+            assert fake.get_object(GC, "", "rust-gateway")["metadata"]["annotations"][INSTALLATION_ANNOTATION] == MINE
+            await api.aclose()
+        finally:
+            await fake.stop()
+
+    run(main)
+
+
+def test_a_class_deleted_between_the_read_and_the_patch_is_missing() -> None:
+    async def main(tmp_path: Path) -> None:
+        fake = FakeKube()
+        await fake.start()
+        fake.apply(GC, gclass("rust-gateway"))
+        fake.fail("PATCH", GC, 404, "NotFound")
+        try:
+            api = await with_client(tmp_path, fake)
+            assert await claim_class(api, MINE, "rust-gateway") == MISSING
+            await api.aclose()
+        finally:
+            await fake.stop()
+
+    run(main)
+
+
+def test_an_empty_claim_is_a_claim_and_is_not_overwritten() -> None:
+    async def main(tmp_path: Path) -> None:
+        fake = FakeKube()
+        await fake.start()
+        fake.apply(GC, gclass("rust-gateway", claim=""))
+        try:
+            api = await with_client(tmp_path, fake)
+            assert await claim_class(api, MINE, "rust-gateway") == FOREIGN
+            assert fake.seen("PATCH") == []
+            assert fake.get_object(GC, "", "rust-gateway")["metadata"]["annotations"][INSTALLATION_ANNOTATION] == ""
+            await api.aclose()
+        finally:
+            await fake.stop()
+
+    run(main)
+
+
+def test_a_takeover_that_keeps_losing_the_race_raises_conflict() -> None:
+    async def main(tmp_path: Path) -> None:
+        fake = FakeKube()
+        await fake.start()
+        fake.apply(GC, gclass("rust-gateway", claim=THEIRS))
+        fake.fail("PATCH", GC, 409, "Conflict", count=10)
+        try:
+            api = await with_client(tmp_path, fake)
+            with pytest.raises(Conflict):
+                await takeover_class(api, MINE, "rust-gateway")
+            assert fake.get_object(GC, "", "rust-gateway")["metadata"]["annotations"][INSTALLATION_ANNOTATION] == THEIRS
             await api.aclose()
         finally:
             await fake.stop()
@@ -237,6 +308,49 @@ def test_a_live_pod_with_the_set_labels_is_authorized() -> None:
 
 def test_a_pod_without_the_labels_is_refused() -> None:
     assert authorization(pods("public-dp-0", labels={"app": "else"})).lookup("public-dp-0") is None
+
+
+def two_label_authorization(store: dict[tuple[str, str], dict[str, Any]], *, overflow: bool = False, informer: bool = True) -> PodAuthorization:
+    settings = settings_with(entry("a", "public-dp", labels={"app": "public-dp", "tier": "edge"}))
+    lookup = PodLookup(lambda ns, name: store.get((ns, name)), lambda: True, lambda: overflow)
+    found = lookup if informer else None
+    return PodAuthorization(settings, lambda ns, selector: found if (ns, selector) == ("gateway-system", "app=public-dp,tier=edge") else None, lambda _: True)
+
+
+def pod_in(namespace: str, name: str, labels: dict[str, str]) -> dict[tuple[str, str], dict[str, Any]]:
+    return {(namespace, name): {"metadata": {"namespace": namespace, "name": name, "labels": labels}}}
+
+
+BOTH = {"app": "public-dp", "tier": "edge"}
+
+
+@pytest.mark.parametrize(
+    ("store", "informer", "node_id"),
+    [
+        pytest.param(pod_in("team-a", "public-dp-0", BOTH), True, "public-dp-0", id="pod of the same name in another namespace"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", {"app": "public-dp"}), True, "public-dp-0", id="a label key is missing"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", {"tier": "edge"}), True, "public-dp-0", id="the other label key is missing"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", {"app": "public-dp", "tier": "core"}), True, "public-dp-0", id="a label has another value"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", {}), True, "public-dp-0", id="no labels at all"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", BOTH), False, "public-dp-0", id="no informer for the selector"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", BOTH), True, "public-dp-00", id="an ordinal written another way"),
+        pytest.param(pod_in("gateway-system", "public-dp-0", BOTH), True, "Public-dp-0", id="another case"),
+    ],
+)
+def test_a_pod_that_does_not_match_the_set_exactly_is_denied(store: dict[tuple[str, str], dict[str, Any]], informer: bool, node_id: str) -> None:
+    assert two_label_authorization(store, informer=informer).lookup(node_id) is None
+
+
+def test_a_pod_with_every_label_and_extra_ones_is_authorized() -> None:
+    store = pod_in("gateway-system", "public-dp-0", {**BOTH, "pod-template-hash": "abc"})
+    assert two_label_authorization(store).lookup("public-dp-0") == set_id_for("test-eu1", "gateway-system", "a")
+
+
+def test_an_overflowing_informer_refuses_an_id_it_does_not_hold_but_not_an_id_of_no_set() -> None:
+    auth = two_label_authorization(pod_in("gateway-system", "public-dp-0", BOTH), overflow=True)
+    with pytest.raises(Overflow):
+        auth.lookup("public-dp-7")
+    assert auth.lookup("other-0") is None, "an id of no set is refused without asking the informer"
 
 
 def test_a_terminating_pod_keeps_its_authorization_until_it_is_deleted() -> None:
