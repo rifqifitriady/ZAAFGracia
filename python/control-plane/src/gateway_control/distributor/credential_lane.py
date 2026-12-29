@@ -3,8 +3,8 @@
 Per key set a stream has one lane. A lane holds what the node acknowledged (`held`), at most one unacknowledged
 message (`in_flight`) and decides, from the newest generation the distributor knows (`Head`), what to send next:
 
-* nothing while a message is unacknowledged, while a rejected generation is current, during a retry back-off, or
-  within 500 ms of the last write;
+* nothing while a message is unacknowledged, while a rejected generation is current, during the retry back-off of
+  the current generation (a newer generation cancels it), or within 500 ms of the last write;
 * a full set when the node holds nothing, another epoch, a generation newer than the database (a restore), more
   than `WINDOW_GENERATIONS` behind, or after a `CREDENTIAL_BASE_MISMATCH`;
 * otherwise one coalesced delta from the held generation to the newest;
@@ -66,6 +66,7 @@ class Lane:
     last_beacon: float = NEVER
     retry_at: float = NEVER
     retry_delay: float | None = None
+    retry_for: tuple[int, int] | None = None  # the generation a temporary NACK answered: the back-off holds only it
     blocked: tuple[int, int] | None = None  # the head a final NACK answered: nothing is sent for it
     resync: tuple[int, int] | None = None  # the head a full set is owed for
     last_error: str | None = None
@@ -75,7 +76,7 @@ class Lane:
         if head is None or self.in_flight is not None:
             return None
         key = (head.epoch, head.generation)
-        if self.blocked == key or now < self.retry_at or now - self.last_write < SPACING_SECONDS:
+        if self.blocked == key or now < self._retry_at(key) or now - self.last_write < SPACING_SECONDS:
             return None
         if self.held is None or self.held[0] != head.epoch or self.held[1] > head.generation or self.resync == key:
             return "full"
@@ -91,10 +92,14 @@ class Lane:
         key = (head.epoch, head.generation)
         if self.blocked == key:
             return None
-        at = max(self.retry_at, self.last_write + SPACING_SECONDS)
+        at = max(self._retry_at(key), self.last_write + SPACING_SECONDS)
         if self.held == key and self.resync != key:
             return max(at, self.last_beacon + BEACON_SECONDS)
         return at
+
+    def _retry_at(self, key: tuple[int, int]) -> float:
+        """The end of the back-off for the head `key`: a newer generation is not held by the back-off of an older one."""
+        return self.retry_at if self.retry_for == key else NEVER
 
     def sent(self, kind: str, epoch: int, generation: int, now: float) -> None:
         self.last_write = now
@@ -117,7 +122,7 @@ class Lane:
         key = (epoch, generation)
         if ack:
             self.held, self.blocked, self.resync, self.last_error = key, None, None, None
-            self.retry_at, self.retry_delay = NEVER, None
+            self.retry_at, self.retry_delay, self.retry_for = NEVER, None, None
             return Outcome("acked")
         code = codes[0] if codes else "UNKNOWN"
         self.last_error = code
@@ -131,8 +136,9 @@ class Lane:
             self.blocked = key
             return Outcome("close", code)  # the node refuses a full set: this stream is no use, the node reconnects with its backoff
         if code in TEMPORARY_CODES:
-            delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS
-            self.retry_at, self.retry_delay = now + delay, min(delay * 2, RETRY_MAX_SECONDS)
+            # The back-off doubles while the same generation is answered so; a newer one starts again at the first delay.
+            delay = self.retry_delay if self.retry_delay is not None and self.retry_for == key else RETRY_FIRST_SECONDS
+            self.retry_at, self.retry_delay, self.retry_for = now + delay, min(delay * 2, RETRY_MAX_SECONDS), key
             return Outcome("retry", code)
         self.blocked = key  # GENERATION_CONFLICT, EPOCH_STALE, CREDENTIAL_SET_TOO_LARGE and anything unknown
         return Outcome("blocked", code)

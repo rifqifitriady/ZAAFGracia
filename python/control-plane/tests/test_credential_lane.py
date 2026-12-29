@@ -65,6 +65,24 @@ def test_the_nack_table() -> None:
     assert lane.retry_at == pytest.approx(103.3)  # 1 s, then 2 s
 
 
+def test_a_newer_generation_cancels_the_back_off_of_a_temporary_nack() -> None:
+    lane = Lane("p", held=(1, 10))
+    t = 0.0
+    for _ in range(8):  # NOT_READY again and again: 1, 2, 4 ... 60 s
+        lane.sent("delta", 1, 11, t)
+        lane.on_result(1, 11, False, ["NOT_READY"], t)
+        t = lane.retry_at
+    lane.sent("delta", 1, 11, t)
+    lane.on_result(1, 11, False, ["NOT_READY"], t)
+    assert lane.retry_at - t == 60.0
+    assert lane.plan(t + 1.0, Head(1, 11, t + 1.0)) is None and lane.due(t + 1.0, Head(1, 11, t + 1.0)) == t + 60.0
+    revoked = Head(1, 12, t + 1.0)  # a revocation commits: it does not wait out the back-off of generation 11
+    assert lane.plan(t + 1.0, revoked) == "delta" and lane.due(t + 1.0, revoked) == t + 0.5
+    lane.sent("delta", 1, 12, t + 1.0)
+    lane.on_result(1, 12, False, ["NOT_READY"], t + 1.0)
+    assert lane.retry_at == t + 2.0  # the back-off of the newer generation starts again at 1 s
+
+
 def test_a_result_that_matches_nothing_is_ignored() -> None:
     lane = Lane("partners")
     assert lane.on_result(1, 10, True, [], 1.0).kind == "unexpected"
