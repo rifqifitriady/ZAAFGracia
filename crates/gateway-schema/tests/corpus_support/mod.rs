@@ -89,3 +89,84 @@ pub fn load_groups(dir: &str) -> Vec<Group> {
     }
     groups
 }
+
+/// One test case of the public JSON Schema Test Suite: a schema and instances with a plain
+/// `valid` flag (the suite says nothing about keywords or pointers).
+#[derive(Debug)]
+pub struct SuiteGroup {
+    pub file: String,
+    pub description: String,
+    pub schema: Value,
+    pub tests: Vec<SuiteCase>,
+}
+
+#[derive(Debug)]
+pub struct SuiteCase {
+    pub description: String,
+    pub data: Value,
+    pub valid: bool,
+}
+
+/// The suite release the dialect of this crate is 2020-12.
+const DIALECT: u32 = 2020;
+
+/// True when a suite `compatibility` string includes draft 2020-12. A bare number means "this
+/// release and later", `<=N` "up to this release", `=N` "only this release"; terms are joined
+/// with commas and all must hold.
+pub fn compatible_with_2020(compatibility: Option<&str>) -> bool {
+    let Some(text) = compatibility else {
+        return true;
+    };
+    text.split(',').all(|term| {
+        if let Some(n) = term.strip_prefix("<=") {
+            DIALECT <= n.parse::<u32>().unwrap()
+        } else if let Some(n) = term.strip_prefix('=') {
+            DIALECT == n.parse::<u32>().unwrap()
+        } else {
+            DIALECT >= term.parse::<u32>().unwrap()
+        }
+    })
+}
+
+/// Every group of `tests/corpus/suite/*.json` that applies to draft 2020-12, and how many were
+/// left out because they are for other drafts.
+pub fn load_suite() -> (Vec<SuiteGroup>, usize) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/suite");
+    let mut files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("{}: {e}", root.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no suite files in {}", root.display());
+    let mut groups = Vec::new();
+    let mut other_dialects = 0;
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for group in parsed["tests"].as_array().unwrap() {
+            if !compatible_with_2020(group["compatibility"].as_str()) {
+                other_dialects += 1;
+                continue;
+            }
+            let tests = group["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|case| SuiteCase {
+                    description: text(case, "description"),
+                    data: case["data"].clone(),
+                    valid: case["valid"].as_bool().unwrap(),
+                })
+                .collect();
+            groups.push(SuiteGroup {
+                file: name.clone(),
+                description: text(group, "description"),
+                schema: group["schema"].clone(),
+                tests,
+            });
+        }
+    }
+    (groups, other_dialects)
+}
