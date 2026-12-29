@@ -171,6 +171,9 @@ class Lanes:
         for key_set in dropped:
             del self.lanes[key_set]
             self.needed.pop(key_set, None)
+            # The node lets go of a set its revisions no longer declare: what its Hello reported is not what it holds
+            # any more, so a lane declared again later starts from nothing held and sends the full set.
+            self.reported.pop(key_set, None)
         return dropped
 
     def ready(self, key_sets: set[str]) -> bool:

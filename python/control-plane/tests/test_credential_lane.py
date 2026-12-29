@@ -131,6 +131,17 @@ def test_a_key_set_is_ready_only_in_the_epoch_it_is_needed_in_and_never_when_the
     assert not unknown.ready({"gone"})
 
 
+def test_a_key_set_declared_again_after_its_lane_was_dropped_starts_from_nothing_held() -> None:
+    lanes = Lanes(True, reported={"partners": (1, 10)})  # the Hello: the node holds the newest generation
+    lanes.declare({"partners"}, {"partners": HEAD})
+    assert lanes.lanes["partners"].held == (1, 10) and lanes.ready({"partners"})
+    assert lanes.declare(set(), {}) == ["partners"]  # a revision without it: the node lets the set go
+    lanes.declare({"partners"}, {"partners": HEAD})  # declared again (a rollback), the set unchanged
+    lane = lanes.lanes["partners"]
+    assert lane.held is None and not lanes.ready({"partners"})  # the Hello is no longer what the node holds
+    assert lane.plan(100.0, HEAD) == "full"
+
+
 def test_declaring_returns_the_lanes_it_drops() -> None:
     lanes = Lanes(True)
     lanes.declare({"a", "b"}, {})
