@@ -1,54 +1,395 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gateway.example.org/schemas/controller-v1alpha1.schema.json",
-  "title": "ZAAF Gracia Kubernetes controller configuration (K1b keys)",
-  "description": "The file read by `gateway-controller run --config FILE`. A key is published here in the slice that first uses it; K1c adds `classes`, `pods` (or the `sets` that imply them), `defaults`, `distributor`, `source_lease_seconds`, `ledger` and the Secret keys, and until then they are unknown keys.",
+  "title": "ZAAF Gracia Kubernetes controller configuration",
+  "description": "The file read by `gateway-controller run --config FILE`. `sets` implies the data-plane pod watches; `distributor` is required when `sets` is not empty. The controller also refuses a config in which two `sets` entries map one Gateway or use one StatefulSet name (node ids are global to the distributor), or in which `tls_secrets` name more than 64 Secrets in all.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["cluster_id", "namespace", "watch_namespaces"],
+  "required": [
+    "cluster_id",
+    "namespace",
+    "watch_namespaces"
+  ],
   "properties": {
-    "cluster_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
-    "controller_name": {"type": "string", "default": "gateway.example.org/controller", "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[A-Za-z0-9._/-]{1,253}$"},
-    "namespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+    "cluster_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "controller_name": {
+      "type": "string",
+      "default": "gateway.example.org/controller",
+      "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[A-Za-z0-9._/-]{1,253}$"
+    },
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+    },
     "watch_namespaces": {
-      "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"},
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+      },
       "description": "At most limits.max_gateways entries: every namespace needs one slot of the shared Gateway cap."
     },
     "leader": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
+      "additionalProperties": false,
       "description": "The controller also refuses a config unless retry_period_seconds x 1.2 < renew_deadline_seconds and renew_deadline_seconds + retry_period_seconds x 1.2 < lease_duration_seconds, so leader work stops before the Lease can be taken.",
       "properties": {
-        "lease_name": {"type": "string", "default": "zaaf-gracia-controller"},
-        "lease_duration_seconds": {"type": "integer", "minimum": 5, "maximum": 300, "default": 15},
-        "renew_deadline_seconds": {"type": "integer", "minimum": 3, "maximum": 299, "default": 10},
-        "retry_period_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 2}
+        "lease_name": {
+          "type": "string",
+          "default": "zaaf-gracia-controller"
+        },
+        "lease_duration_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 300,
+          "default": 15
+        },
+        "renew_deadline_seconds": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 299,
+          "default": 10
+        },
+        "retry_period_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 2
+        }
       }
     },
     "health": {
-      "type": "object", "additionalProperties": false,
-      "properties": {"address": {"type": "string", "default": "127.0.0.1:8472"}}
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "type": "string",
+          "default": "127.0.0.1:8472"
+        }
+      }
     },
     "kube": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "api_server": {"type": "string", "description": "Default: https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT. Plain http is accepted for a loopback address only."},
-        "token_file": {"type": "string", "default": "/var/run/secrets/kubernetes.io/serviceaccount/token"},
-        "ca_file": {"type": ["string", "null"], "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}
+        "api_server": {
+          "type": "string",
+          "description": "Default: https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT. Plain http is accepted for a loopback address only."
+        },
+        "token_file": {
+          "type": "string",
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        },
+        "ca_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+        }
       }
     },
     "limits": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "max_gateways": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 500},
-        "max_classes": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}
+        "max_gateways": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000,
+          "default": 500
+        },
+        "max_classes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 100
+        },
+        "max_sets": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 200
+        },
+        "max_pods": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "default": 2000,
+          "description": "Per data-plane namespace."
+        }
       }
     },
     "queue": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "workers": {"type": "integer", "minimum": 1, "maximum": 8, "default": 2},
-        "resync_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 600}
+        "workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 2
+        },
+        "resync_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 600
+        }
+      }
+    },
+    "classes": {
+      "type": "array",
+      "maxItems": 1000,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"
+      },
+      "default": [],
+      "description": "GatewayClass names this installation serves. Empty: every class that names controller_name."
+    },
+    "sets": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "gateway",
+          "data_plane",
+          "listeners"
+        ],
+        "properties": {
+          "gateway": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "name"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"
+              }
+            }
+          },
+          "data_plane": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "statefulset",
+              "pod_labels"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+              },
+              "statefulset": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,58}[a-z0-9])?$",
+                "description": "At most 60 characters, so that <name>-<ordinal> is a node id. Distinct across all sets."
+              },
+              "pod_labels": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 8,
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "An equality selector for the pods of this data plane."
+              }
+            }
+          },
+          "listeners": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "gateway_listener",
+                "address"
+              ],
+              "properties": {
+                "gateway_listener": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+                },
+                "address": {
+                  "type": "string",
+                  "description": "HOST:PORT the data plane binds for that Gateway listener."
+                },
+                "http2": {
+                  "type": "boolean",
+                  "default": false
+                }
+              }
+            }
+          },
+          "tls_secrets": {
+            "type": "array",
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$"
+            },
+            "default": [],
+            "description": "Secrets of the Gateway's namespace that a Gateway of this set may reference."
+          }
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_in_flight": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "default": 1024
+            },
+            "max_header_bytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 1048576,
+              "default": 32768
+            },
+            "max_body_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1073741824,
+              "default": 16777216
+            }
+          }
+        },
+        "timeouts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connect_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60000,
+              "default": 1000
+            },
+            "upstream_header_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300000,
+              "default": 5000
+            },
+            "idle_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400000,
+              "default": 60000
+            },
+            "total_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000,
+              "default": 0
+            }
+          }
+        },
+        "admin_socket_path": {
+          "type": "string",
+          "default": "/run/gateway/admin.sock",
+          "description": "Ignored by a managed node (the bootstrap owns it); the native schema requires it."
+        },
+        "metrics_address": {
+          "type": "string",
+          "default": "127.0.0.1:9090",
+          "description": "Ignored by a managed node, like admin_socket_path."
+        }
+      }
+    },
+    "distributor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "certificate_file",
+        "private_key_file",
+        "client_ca_file"
+      ],
+      "properties": {
+        "listen": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "address": {
+              "type": "string",
+              "default": "0.0.0.0:8471"
+            }
+          }
+        },
+        "certificate_file": {
+          "type": "string"
+        },
+        "private_key_file": {
+          "type": "string"
+        },
+        "client_ca_file": {
+          "type": "string",
+          "description": "The one CA bundle that issued the node certificates."
+        }
+      }
+    },
+    "source_lease_seconds": {
+      "type": "integer",
+      "minimum": 30,
+      "maximum": 3600,
+      "default": 60,
+      "description": "max_stale_seconds of every snapshot: a node answers 503 config_stale this long after the last message of the controller."
+    },
+    "ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "config_map": {
+          "type": "string",
+          "default": "zaaf-gracia-ledger",
+          "description": "Pre-created in the controller namespace."
+        },
+        "retention_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000,
+          "default": 86400
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600,
+          "default": 30
+        }
       }
     }
   }

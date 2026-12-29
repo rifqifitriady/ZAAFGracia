@@ -66,10 +66,7 @@ def test_the_full_shape_is_read() -> None:
         ({"watch_namespaces": ["ok", "Bad"]}, "watch_namespaces[]: must be one of the namespace names"),
         ({"controller_name": "no-slash"}, "controller_name: must be a domain-prefixed path"),
         ({"surprise": 1}, "config: unknown key 'surprise'"),
-        ({"sets": []}, "config: unknown key 'sets'"),
-        ({"classes": ["rust-gateway"]}, "config: unknown key 'classes'"),  # K1c adds it with the claim
-        ({"pods": []}, "config: unknown key 'pods'"),  # K1c adds it with the sets
-        ({"limits": {"max_pods": 10}}, "limits: unknown key 'max_pods'"),
+        ({"pods": []}, "config: unknown key 'pods'"),  # the pod watches follow from `sets`; there is no key of their own
         ({"leader": {"lease_duration_seconds": 10, "renew_deadline_seconds": 10}}, "leader: retry_period_seconds x 1.2"),
         ({"leader": {"retry_period_seconds": 9}}, "leader: retry_period_seconds x 1.2"),
         ({"leader": {"lease_duration_seconds": True}}, "leader.lease_duration_seconds: must be an integer from 5 to 300"),
@@ -139,13 +136,26 @@ def test_check_files_looks_only_at_what_the_config_names(tmp_path: Path) -> None
 
 def test_the_schema_file_lists_exactly_the_keys_the_parser_accepts() -> None:
     schema = json.loads(SCHEMA.read_text())
+    properties = schema["properties"]
+    sets = properties["sets"]["items"]
     nodes: dict[str, dict[str, Any]] = {
         "": schema,
-        "leader": schema["properties"]["leader"],
-        "health": schema["properties"]["health"],
-        "kube": schema["properties"]["kube"],
-        "limits": schema["properties"]["limits"],
-        "queue": schema["properties"]["queue"],
+        "leader": properties["leader"],
+        "health": properties["health"],
+        "kube": properties["kube"],
+        "limits": properties["limits"],
+        "queue": properties["queue"],
+        "sets[]": sets,
+        "sets[].gateway": sets["properties"]["gateway"],
+        "sets[].data_plane": sets["properties"]["data_plane"],
+        "sets[].listeners[]": sets["properties"]["listeners"]["items"],
+        "defaults": properties["defaults"],
+        "defaults.limits": properties["defaults"]["properties"]["limits"],
+        "defaults.timeouts": properties["defaults"]["properties"]["timeouts"],
+        "distributor": properties["distributor"],
+        "distributor.listen": properties["distributor"]["properties"]["listen"],
+        "ledger": properties["ledger"],
+        "secrets": properties["secrets"],
     }
     assert set(nodes) == set(KEYS)
     for path, node in nodes.items():

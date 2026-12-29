@@ -76,7 +76,7 @@ async def _serve(settings: Settings) -> None:
 
 def run(settings: Settings) -> int:
     try:
-        check_files(settings, in_cluster=settings.kube.api_server is None)
+        check_files(settings, in_cluster=settings.kube.api_server is None, serving=True)
         if settings.kube.api_server is None:
             in_cluster_url(os.environ)
     except (ConfigError, ValueError) as error:
