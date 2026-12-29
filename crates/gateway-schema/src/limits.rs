@@ -86,13 +86,19 @@ impl Default for ValidateLimits {
     }
 }
 
-/// An upper estimate, in bytes, of the memory the compiled patterns of one configuration can
-/// hold when every pattern is at the size limit: per pattern, a forward and a reverse program of
-/// at most `REGEX_SIZE_LIMIT` each, and per thread that matches, a forward and a reverse lazy
-/// DFA cache of at most `REGEX_DFA_SIZE_LIMIT` each. It comes from the engine's documented
-/// limits, not from a measurement. Real patterns are far smaller (the usual e-mail pattern
-/// needs under 1 KiB), and two snapshots overlap while a reload is applied, so a caller that
-/// wants a bound for the process doubles the program part.
+/// An estimate, in bytes, of the regex memory of one configuration that the two configured
+/// limits bound, when every pattern is at the size limit: per pattern, a forward and a reverse
+/// program of at most `REGEX_SIZE_LIMIT` each, and per thread that matches, a forward and a
+/// reverse lazy DFA cache of at most `REGEX_DFA_SIZE_LIMIT` each. It comes from the engine's
+/// documented limits, not from a measurement.
+///
+/// It is not a bound of everything the engine can hold. It leaves out the parts these limits do
+/// not cover: the one-pass DFA built for anchored patterns (its own limit, 1 MiB by default,
+/// cannot be set through `regex::RegexBuilder`), the bounded backtracker's visited set (256 KiB
+/// by default per cache, so per thread), the PikeVM cache (which grows with the program), and
+/// the literal prefilters. Real patterns are far smaller (the usual e-mail pattern needs under
+/// 1 KiB), and two snapshots overlap while a reload is applied, so a caller that wants a figure
+/// for the process doubles the program part.
 pub const fn regex_memory_bound(patterns: usize, threads: usize) -> usize {
     let per_thread = REGEX_DFA_SIZE_LIMIT
         .saturating_mul(2)

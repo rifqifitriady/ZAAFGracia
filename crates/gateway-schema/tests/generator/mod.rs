@@ -38,7 +38,7 @@ impl Rng {
 
 const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 const STRINGS: [&str; 8] = ["", "a", "b", "ab", "abc", "abcd", "é€", "\u{1F600}x"];
-/// Patterns whose meaning is the same in the `regex` crate and in ECMA 262.
+/// Patterns in the accepted subset of ECMA 262 (`.` is any character but a line terminator).
 const PATTERNS: [&str; 9] = [
     "^a", "b$", "^[ab]*$", "a.c", "^$", "\u{e9}", "^.$", "c|d", "^(ab)+$",
 ];
