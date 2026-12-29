@@ -230,6 +230,15 @@
             }
           },
           "additionalProperties": false
+        },
+        "credential_sets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/credentialSet"
+          },
+          "minItems": 0,
+          "maxItems": 16,
+          "default": []
         }
       },
       "required": [
@@ -1356,8 +1365,92 @@
             "kind"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "api_key"
+            },
+            "credential_set": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "header": {
+              "type": "string",
+              "pattern": "^[a-z0-9!#$%&'*+.^`|~-]{1,128}$",
+              "default": "x-api-key"
+            },
+            "forward_credential": {
+              "type": "boolean",
+              "default": false
+            },
+            "allow_any_authenticated": {
+              "type": "boolean",
+              "default": false
+            },
+            "identity": {
+              "type": "object",
+              "properties": {
+                "forward": {
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "credential_set"
+          ],
+          "additionalProperties": false
         }
       ]
+    },
+    "credentialSet": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "kind": {
+          "enum": [
+            "api_key",
+            "client_cert"
+          ]
+        },
+        "max_stale_seconds": {
+          "type": "integer",
+          "minimum": 120,
+          "maximum": 86400,
+          "default": 900
+        },
+        "when_stale": {
+          "enum": [
+            "reject",
+            "accept_last_known"
+          ],
+          "default": "reject"
+        },
+        "stale_grace_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800,
+          "default": 86400
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "additionalProperties": false
     },
     "plugin": {
       "oneOf": [

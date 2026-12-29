@@ -240,7 +240,26 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
             Policy::Cors(cors) => check_cors(&mut c, &p, cors),
             Policy::Authorization(a) => check_authorization(&mut c, &p, a),
             Policy::ResponseCache(cache) => check_response_cache(&mut c, &p, cache),
+            Policy::ApiKey(k) => c.identifier(&format!("{p}/credential_set"), &k.credential_set),
         }
+    }
+
+    c.max_items("/spec/credential_sets", spec.credential_sets.len(), 16);
+    for (i, set) in spec.credential_sets.iter().enumerate() {
+        let p = format!("/spec/credential_sets/{i}");
+        c.identifier(&format!("{p}/id"), &set.id);
+        c.opt_range(
+            &format!("{p}/max_stale_seconds"),
+            set.max_stale_seconds,
+            120,
+            86_400,
+        );
+        c.opt_range(
+            &format!("{p}/stale_grace_seconds"),
+            set.stale_grace_seconds,
+            0,
+            604_800,
+        );
     }
 
     for (i, plugin) in spec.plugins.iter().enumerate() {

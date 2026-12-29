@@ -173,6 +173,9 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
         },
         Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
+        // The key state is built where the key sets are available; until then
+        // a key policy carries no state of its own.
+        Policy::ApiKey(_) => PolicyState::Native,
     })
 }
 
@@ -235,7 +238,8 @@ impl PolicySet {
                     Policy::IpAccess(_)
                     | Policy::Cors(_)
                     | Policy::Authorization(_)
-                    | Policy::ResponseCache(_) => None,
+                    | Policy::ResponseCache(_)
+                    | Policy::ApiKey(_) => None,
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {

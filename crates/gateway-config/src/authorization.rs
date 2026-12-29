@@ -178,31 +178,73 @@ pub(crate) fn check_bindings(
             Policy::Jwt(jwt) => Some(jwt),
             _ => None,
         });
+        let api_key = bound.iter().any(|(_, p)| matches!(p, Policy::ApiKey(_)));
+        let has_authorization = bound
+            .iter()
+            .any(|(_, p)| matches!(p, Policy::Authorization(_)));
+        // A new authenticator is never silently "any holder of a key": the
+        // route binds an authorization policy, or the policy says so.
+        if !has_authorization {
+            for (_, policy) in &bound {
+                if let Policy::ApiKey(key) = policy
+                    && key.allow_any_authenticated != Some(true)
+                {
+                    problems.push(Problem::new(
+                        codes::MISSING_DEPENDENCY,
+                        format!("/spec/routes/{i}/policy_ids"),
+                        format!(
+                            "the api_key policy `{}` needs an authorization policy on the route, or allow_any_authenticated: true",
+                            key.id
+                        ),
+                    ));
+                }
+            }
+        }
         for (j, policy) in &bound {
             let Policy::Authorization(authorization) = policy else {
                 continue;
             };
             let at = format!("/spec/routes/{i}/policy_ids/{j}");
-            let Some(jwt) = jwt else {
+            if jwt.is_none() && !api_key {
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     at,
-                    "an authorization policy needs a JWT policy on the same route",
+                    "an authorization policy needs a JWT or api_key policy on the same route",
                 ));
                 continue;
+            }
+            let wanted = needs(authorization);
+            let reasons = match jwt {
+                Some(jwt) if !api_key => missing(jwt, &wanted),
+                // Scopes, roles and tenants come from the consumer of a key
+                // as well, so only the claims still depend on the JWT policy.
+                Some(jwt) => missing(
+                    jwt,
+                    &Needs {
+                        claims: wanted.claims.clone(),
+                        ..Needs::default()
+                    },
+                ),
+                None if !wanted.claims.is_empty() => {
+                    vec!["claims (an API key identity carries none)".to_string()]
+                }
+                None => Vec::new(),
             };
-            let reasons = missing(jwt, &needs(authorization));
             if !reasons.is_empty() {
+                let who = match jwt {
+                    Some(jwt) => format!("the route's JWT policy `{}`", jwt.id),
+                    None => "the route's api_key policy".to_string(),
+                };
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     at.clone(),
                     format!(
-                        "the rule can never match: it reads {}, which the route's JWT policy `{}` does not provide",
+                        "the rule can never match: it reads {}, which {who} does not provide",
                         reasons.join(", "),
-                        jwt.id
                     ),
                 ));
             }
+            let Some(jwt) = jwt else { continue };
             let index = known[authorization.id.as_str()];
             match issuer_of.get(&index) {
                 None => {

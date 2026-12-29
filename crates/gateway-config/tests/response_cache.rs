@@ -94,6 +94,41 @@ fn a_route_that_binds_cors_says_so() {
 }
 
 #[test]
+fn a_route_names_the_headers_that_carry_its_api_keys() {
+    let mut doc = cached();
+    doc["spec"]["credential_sets"] = json!([{ "id": "partners", "kind": "api_key" }]);
+    doc["spec"]["policies"].as_array_mut().unwrap().extend([
+        json!({
+            "id": "partner-key", "kind": "api_key", "credential_set": "partners",
+            "allow_any_authenticated": true
+        }),
+        json!({
+            "id": "other-key", "kind": "api_key", "credential_set": "partners",
+            "header": "x-partner-token", "allow_any_authenticated": true
+        }),
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["catalog-cache", "partner-key"]);
+    let config = compile(&doc).unwrap();
+    let cache = config.routes[0].cache.as_ref().unwrap();
+    assert_eq!(cache.credential_headers, ["x-api-key"]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["catalog-cache", "other-key"]);
+    let config = compile(&doc).unwrap();
+    let cache = config.routes[0].cache.as_ref().unwrap();
+    assert_eq!(cache.credential_headers, ["x-partner-token"]);
+    // A route without a key policy has none.
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["catalog-cache"]);
+    let config = compile(&doc).unwrap();
+    assert!(
+        config.routes[0]
+            .cache
+            .as_ref()
+            .unwrap()
+            .credential_headers
+            .is_empty()
+    );
+}
+
+#[test]
 fn the_policy_round_trips_through_the_model() {
     let mut doc = cached();
     doc["spec"]["policies"][0] = json!({

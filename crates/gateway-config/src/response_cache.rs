@@ -51,6 +51,11 @@ pub struct CompiledCache {
     /// Whether the route binds a `cors` policy: it changes what is stored and
     /// what is sent upstream, so it is part of the route fingerprint.
     pub route_binds_cors: bool,
+    /// The request headers that carry an API key on this route (lower case),
+    /// from the `api_key` policies it binds (E2b2). A request that has one is
+    /// a request with a credential, so the cache neither answers it nor
+    /// stores its answer, whatever the route's header modifier does to it.
+    pub credential_headers: Vec<String>,
 }
 
 pub(crate) fn compile_store(store: &ResponseCacheStore) -> CompiledCacheStore {
@@ -68,6 +73,7 @@ pub(crate) fn compile_store(store: &ResponseCacheStore) -> CompiledCacheStore {
 pub(crate) fn compile_policy(
     policy: &ResponseCachePolicy,
     route_binds_cors: bool,
+    credential_headers: Vec<String>,
 ) -> CompiledCache {
     let ttl = policy.ttl.as_ref();
     CompiledCache {
@@ -87,6 +93,7 @@ pub(crate) fn compile_policy(
         revision: policy.revision.unwrap_or(0),
         partition: policy.partition.unwrap_or(CachePartition::None),
         route_binds_cors,
+        credential_headers,
     }
 }
 
@@ -207,7 +214,7 @@ fn check_policy(
     problems: &mut Vec<Problem>,
 ) {
     let p = format!("/spec/policies/{index}");
-    let compiled = compile_policy(policy, false);
+    let compiled = compile_policy(policy, false, Vec::new());
     if let Some(default) = compiled.default_ttl_seconds
         && default > compiled.max_ttl_seconds
     {
