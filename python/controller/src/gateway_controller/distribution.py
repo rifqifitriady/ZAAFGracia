@@ -270,6 +270,19 @@ class Distribution:
             session.reset_retry()
         self.sessions.close_all(grpc.StatusCode.UNAVAILABLE, code)
 
+    def close_set(self, set_id: UUID) -> int:
+        """The set's Gateway is gone or no longer served: what is queued for its streams is dropped and the nodes
+        are told they are not registered, in one synchronous step. Returns how many streams were closed."""
+        closed = 0
+        for session in list(self.sessions.by_node.values()):
+            if session.set_id == set_id:
+                session.offered = None
+                session.waiting = None
+                session.reset_retry()
+                session.close(grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+                closed += 1
+        return closed
+
     def forget_view(self) -> None:
         """A replica that stops leading drops its views and ends the term: a later leader term rebuilds
         them from the informers and the ledger, and a pass of this term that is still running is refused

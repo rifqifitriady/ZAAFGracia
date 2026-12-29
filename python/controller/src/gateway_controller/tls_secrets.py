@@ -196,6 +196,11 @@ class TlsSecrets:
         if failures:
             raise failures[0]  # every Secret was still read; a failure of the callback ends the loop as before
 
+    async def refresh(self, namespace: str, names: Iterable[str]) -> None:
+        """Reads these Secrets now (a reconcile that finds one never read). Only names the configuration lists are read."""
+        await asyncio.gather(*(self._read(namespace, name) for name in names if (namespace, name) in self.names))
+        self._metrics.tls_secrets_loaded.set(self.loaded())
+
     async def run(self, stop: asyncio.Event, *, interval: float | None = None) -> None:
         """Polls until `stop` is set; the first pass runs at once."""
         while not stop.is_set():
