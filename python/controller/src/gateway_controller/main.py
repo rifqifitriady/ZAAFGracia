@@ -31,7 +31,7 @@ from gateway_distributor.server import ListenUnavailable as CoreListenUnavailabl
 from gateway_controller import __version__
 from gateway_controller.controller import Controller, ListenUnavailable, PodWatch, TaskDied
 from gateway_controller.kube import ApiError, ApiUnavailable, KubeClient, NotFound, TokenSource, in_cluster_url
-from gateway_controller.ledger import Ledger, LedgerUnavailable
+from gateway_controller.ledger import MAX_EPOCH, Ledger, LedgerUnavailable
 from gateway_controller.logs import log
 from gateway_controller.ownership import set_id_for, takeover_class
 from gateway_controller.service import build
@@ -195,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
         if args.command == "fence":
             entry = _find_set(settings, args.target)
-            if args.epoch < 1:
-                raise ConfigError("--epoch: must be at least 1")
+            if not 1 <= args.epoch <= MAX_EPOCH:
+                raise ConfigError(f"--epoch: must be between 1 and {MAX_EPOCH}")
             _operator_ready(settings)
             return asyncio.run(_fence(settings, entry, args.epoch))
         if args.command == "takeover":

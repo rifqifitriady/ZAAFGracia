@@ -9,8 +9,10 @@ leader's term:
 * `started` reads the ledger again whatever the replica remembers (under the writers' lock), then the
   controller queues every key. `stopped` halts the distribution in one synchronous step (the open streams
   are closed and nothing queued for them is written), and only then ends the tasks and drops what the term held.
-* a monitor ticks once a second while leading and asks the check program for its version every 30 seconds.
-  When the source turns unhealthy it halts the distribution at once and does not wait for the core's next
+* on every replica, leader or standby, a self-check asks the check program for its version every 30 seconds
+  (every second while it looks broken), so a program that failed once is found runnable again and readiness
+  recovers without a Lease. It only reads and publishes; nothing it does acts on a node.
+* a monitor ticks once a second while leading. When the source turns unhealthy it halts the distribution at once and does not wait for the core's next
   heartbeat tick; when it turns healthy again it queues every key, so the snapshots the unhealthy period
   held back are offered.
 
@@ -113,6 +115,7 @@ class Service:
         self.core: DistributorCore = make_core(settings, self.dist)
         self._set_keys = {set_id: ("Gateway", entry.gateway_namespace, entry.gateway_name) for set_id, entry in set_ids(settings).items()}
         self._tasks: list[asyncio.Task[None]] = []
+        self._self_check_task: asyncio.Task[None] | None = None
         self._stop_secrets = asyncio.Event()
         self._was_healthy = False
         controller.reconciler = self.reconciler
@@ -190,6 +193,7 @@ class Service:
             await self.core.stop()  # a partial start is closed here; `main` exits 3
             raise
         self._publish_health(self.reasons())
+        self._self_check_task = self.controller._supervised(asyncio.create_task(self._self_check_loop()), "service-self-check")
 
     async def started(self) -> None:
         self.dist.start_leading()
@@ -223,6 +227,11 @@ class Service:
         self._publish_health(self.reasons())
 
     async def close(self) -> None:
+        task, self._self_check_task = self._self_check_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await self.core.stop()
 
     # -- loops ----------------------------------------------------------------------------------------------------------
@@ -232,15 +241,27 @@ class Service:
             await self.tick()
             await asyncio.sleep(self._monitor_seconds)
 
+    async def _self_check_loop(self) -> None:
+        while True:
+            await self.self_check()
+            await asyncio.sleep(self._monitor_seconds)
+
+    async def self_check(self) -> None:
+        """Asks the check program for its version when it looks broken or when the last look is old. It runs on
+        every replica: a standby that found the program broken at start is ready again once the program answers,
+        and a program that vanished is found here, not only by the next reconcile."""
+        if self.validator.runnable and time.monotonic() - self._self_checked < self._self_check_seconds:
+            return
+        self._self_checked = time.monotonic()
+        with contextlib.suppress(CheckFailure):
+            await self.validator.version()
+        self._publish_health(self.reasons())
+
     async def tick(self) -> None:
         """One look at the source (the monitor calls it every second; tests call it directly)."""
         if self.controller.elector.is_leader and not self.ledger.loaded:
             with contextlib.suppress(LedgerUnavailable):
                 await self.ledger.ensure_loaded()
-        if not self.validator.runnable or time.monotonic() - self._self_checked >= self._self_check_seconds:
-            self._self_checked = time.monotonic()  # a program that vanished is found here, not only by the next reconcile
-            with contextlib.suppress(CheckFailure):
-                await self.validator.version()
         reasons = self.reasons()
         self._publish_health(reasons)
         healthy = not reasons

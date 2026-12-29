@@ -64,6 +64,22 @@ def test_fence_writes_the_epoch_and_refuses_a_lower_one(tmp_path: Path, capsys: 
     asyncio.run(scenario())
 
 
+def test_fence_refuses_an_epoch_above_what_a_node_takes_and_accepts_the_highest_one(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    async def scenario() -> None:
+        fake = await fixture()
+        try:
+            config = str(write_config(tmp_path / "c.json", fake, tmp_path / "token"))
+            assert await asyncio.to_thread(main, ["fence", "--config", config, "--set", "public", "--epoch", str(2**63)]) == EXIT_USAGE
+            assert "--epoch: must be between 1 and 9223372036854775807" in capsys.readouterr().err
+            assert not fake.get_object(CONFIG_MAPS, NS, LEDGER_NAME).get("data"), "nothing was written"
+            assert await asyncio.to_thread(main, ["fence", "--config", config, "--set", "public", "--epoch", str(2**63 - 1)]) == EXIT_OK
+            assert entry_of(fake)["epoch"] == 2**63 - 1
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
 def test_fence_names_a_set_that_does_not_exist_or_is_ambiguous(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     async def scenario() -> None:
         fake = await fixture()
@@ -72,7 +88,7 @@ def test_fence_names_a_set_that_does_not_exist_or_is_ambiguous(tmp_path: Path, c
             assert await asyncio.to_thread(main, ["fence", "--config", config, "--set", "missing", "--epoch", "5"]) == EXIT_USAGE
             assert "no set maps the Gateway 'missing'" in capsys.readouterr().err
             assert await asyncio.to_thread(main, ["fence", "--config", config, "--set", "public", "--epoch", "0"]) == EXIT_USAGE
-            assert "--epoch: must be at least 1" in capsys.readouterr().err
+            assert "--epoch: must be between 1 and 9223372036854775807" in capsys.readouterr().err
             second = {
                 "gateway": {"namespace": "team-a", "name": "public"}, "data_plane": {"namespace": "team-a", "statefulset": "public-dp-b", "pod_labels": {"app": "b"}},
                 "listeners": [{"gateway_listener": "http", "address": "0.0.0.0:8081"}],

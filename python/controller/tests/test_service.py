@@ -139,6 +139,17 @@ async def connect(run: Any) -> tuple[Node, Any]:
     raise AssertionError("unreachable")
 
 
+async def until_ready(run: Replica) -> None:
+    async def ok() -> bool:
+        return (await run.ready())[0] == 200
+
+    for _ in range(100):
+        if await ok():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"not ready: {await run.ready()}")
+
+
 def programmed(fake: FakeKube) -> tuple[str, str] | None:
     status = fake.get_object(GATEWAYS, NS, "public").get("status", {})
     for condition in status.get("conditions", []):
@@ -249,6 +260,36 @@ def test_a_second_replica_refuses_nodes_and_takes_over_when_the_first_stops(tmp_
                     moved, received = await connect(second)  # the node reconnects to the new leader and is offered what the ledger says
                     assert received.revision.generation == 1
                     await moved.close()
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_standby_whose_first_check_failed_is_ready_when_the_program_is_back_without_leading(tmp_path: Path, gatewayd_bin: Path) -> None:
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        try:
+            async with replica(fake, tmp_path, pki, str(gatewayd_bin), "first") as first:
+                await until(lambda: first.controller.elector.is_leader)
+                async with replica(fake, tmp_path, pki, str(tmp_path / "missing-gatewayd"), "second") as second:
+                    await until(lambda: second.controller.informers_synced())
+                    service = second.service
+                    assert not service.validator.runnable
+                    status, body = await second.ready()
+                    assert status == 503 and "validator_unavailable" in body["reasons"]
+                    halts: list[str] = []
+                    queued: list[Any] = []
+                    real_halt = service.dist.halt
+                    service.dist.halt = lambda reason: (halts.append(reason), real_halt(reason))[1]  # type: ignore[method-assign,assignment]
+                    second.controller.queue.add = queued.append  # type: ignore[method-assign]
+                    service.validator._binary = str(gatewayd_bin)  # the program is back
+                    await until(lambda: service.validator.runnable)
+                    await until(lambda: "validator_unavailable" not in service.reasons())
+                    await until_ready(second)
+                    assert not second.controller.elector.is_leader and first.controller.elector.is_leader
+                    assert halts == [] and queued == [] and service._tasks == [] and not service._was_healthy, "what only a leader does did not run"
+                    assert 'gateway_controller_source_unhealthy_reason{reason="validator_unavailable"} 0' in (await http_get(second.controller.health_port, "/metrics"))[1].decode()
         finally:
             await fake.stop()
 
@@ -382,6 +423,7 @@ def test_the_ledger_is_collected_only_when_the_classes_and_the_gateways_are_sync
                 await service._collect_once()
                 assert puts() == []
                 controller.gateways[0].synced = True
+                controller.pods[0].synced = False  # the pods are not read by what decides which sets are live, so this does not hold the pass back
                 await service._collect_once()  # both synced and the stores hold no Gateway of this set: now it is retired
                 assert len(puts()) == 1 and service.ledger.entry(SET).retired_at is not None  # type: ignore[union-attr]
         finally:

@@ -148,7 +148,7 @@ class Entry:
                 raw.get("v") == ENTRY_VERSION
                 and raw.get("owner") == OWNER
                 and all(type(n) is int and n >= 0 for n in ints)
-                and entry.epoch >= 1 and entry.generation >= 1
+                and 1 <= entry.epoch <= MAX_EPOCH and entry.generation >= 1
                 and all(isinstance(t, str) and len(t) <= 512 for t in texts)
                 and all(isinstance(h, str) and HEX64_RE.fullmatch(h) for h in (entry.content_sha256, entry.secrets_sha256))
                 and (entry.retired_at is None or (isinstance(entry.retired_at, str) and len(entry.retired_at) <= 64))
@@ -442,9 +442,12 @@ class Ledger:
 
     async def fence(self, set_id: UUID, epoch: int, gateway: tuple[str, str]) -> Entry:
         """Writes `epoch` with generation 1 and no content hashes, so the next allocation is generation 2 of
-        that epoch and every node takes it. Refuses an epoch that is not above the entry's. The operator tool
+        that epoch and every node takes it. Refuses an epoch outside 1..MAX_EPOCH (no node takes more) and one that is
+        not above the entry's. The operator tool
         builds a `Ledger` with `may_write=lambda: True` (it has no Lease) and calls `load` first; a running
         leader writes the next allocation on top of it after its next conflict."""
+        if not 1 <= epoch <= MAX_EPOCH:
+            raise ValueError(f"the epoch must be between 1 and {MAX_EPOCH}")
         async with self._lock:
             for _ in range(MAX_ATTEMPTS):
                 await self._ready()

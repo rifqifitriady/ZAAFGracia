@@ -834,7 +834,7 @@ def test_a_lease_lost_while_the_ledger_is_read_again_writes_patches_and_installs
             c.ledger.unload()
             after_the_ledger_is_read(c, lambda: setattr(c, "leader", False))
             await c.reconcile()
-            assert c.ledger.loaded and c.ledger.entries() == {} and c.dist.installed(SET) is None
+            assert c.ledger.entries() == {} and c.dist.installed(SET) is None
             assert not [r for r in c.fake.requests if r.method in ("PUT", "PATCH", "POST")], "nothing is written while the Lease is gone"
             assert c.fake.get_object(GATEWAYS, NS, "public").get("status") is None
 

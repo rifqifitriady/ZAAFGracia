@@ -14,6 +14,7 @@ from fake_kube import FakeKube
 
 from gateway_controller.kube import KubeClient, TokenSource
 from gateway_controller.ledger import (
+    MAX_EPOCH,
     ONE_DAY,
     Entry,
     EpochBound,
@@ -338,6 +339,34 @@ def test_an_absurd_epoch_is_counted_and_not_remembered_so_a_node_that_left_does_
     run(scenario())
 
 
+def test_fence_refuses_an_epoch_outside_what_a_node_takes_and_writes_nothing(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            operator = await rig.ledger(may_write=lambda: True)
+            for epoch in (0, -1, MAX_EPOCH + 1):
+                with pytest.raises(ValueError, match="between 1 and"):
+                    await operator.fence(PUBLIC, epoch, (NS, "public"))
+            assert str(PUBLIC) not in rig.data() and rig.puts() == 0
+            assert (await operator.fence(PUBLIC, MAX_EPOCH, (NS, "public"))).epoch == MAX_EPOCH
+
+    run(scenario())
+
+
+def test_an_entry_above_the_epoch_cap_is_corrupt_and_fence_replaces_it(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            rig.put_entry(PUBLIC, epoch=MAX_EPOCH + 1)
+            ledger = await rig.ledger()
+            assert ledger.corrupt(PUBLIC)
+            with pytest.raises(LedgerCorrupt):
+                await ledger.allocate(PUBLIC, want())
+            operator = await rig.ledger(may_write=lambda: True)
+            await operator.fence(PUBLIC, 9, (NS, "public"))
+            assert rig.data()[str(PUBLIC)]["epoch"] == 9
+
+    run(scenario())
+
+
 def test_a_corrupt_entry_blocks_that_set_only_and_fence_replaces_it(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with Rig(tmp_path) as rig:
@@ -358,7 +387,7 @@ def test_a_corrupt_entry_blocks_that_set_only_and_fence_replaces_it(tmp_path: Pa
 
 @pytest.mark.parametrize(
     "change",
-    [{"v": 2}, {"owner": "control-plane"}, {"epoch": 0}, {"generation": "1"}, {"content_sha256": "xyz"}, {"gateway": {}}, {"lease_seconds": -1}, {"updated_at": 5}],
+    [{"v": 2}, {"owner": "control-plane"}, {"epoch": 0}, {"epoch": 2**63}, {"generation": "1"}, {"content_sha256": "xyz"}, {"gateway": {}}, {"lease_seconds": -1}, {"updated_at": 5}],
 )
 def test_an_entry_that_is_not_version_one_is_corrupt(change: dict[str, Any]) -> None:
     good = {
