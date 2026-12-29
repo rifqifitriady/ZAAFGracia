@@ -41,6 +41,7 @@ from gateway_control.store.pool import Connection, Database
 POLL_SECONDS = 5.0
 CLAIM_LIMIT = 100
 REGISTRY_CHANNEL = "gateway_control_registry"
+CREDENTIALS_CHANNEL = "gateway_control_credentials"  # a credential change (store/credentials.py)
 LISTEN_RETRY_SECONDS = 1.0
 LISTEN_CONNECT_TIMEOUT_SECONDS = 10
 
@@ -60,6 +61,7 @@ class OutboxConsumer:
         *,
         retract: Callable[[UUID, SetPlan | None], None] = lambda _set_id, _current: None,
         on_registry: Callable[[str], None] = lambda _node_id: None,
+        on_credentials: Callable[[], None] = lambda: None,
         listen: bool = True,
         secrets: SecretProvider | None = None,
     ) -> None:
@@ -68,6 +70,7 @@ class OutboxConsumer:
         self.publish = publish
         self.retract = retract
         self.on_registry = on_registry
+        self.on_credentials = on_credentials
         self.listen = listen
         self.secrets = secrets
         self.cache: dict[UUID, SetPlan] = {}
@@ -234,6 +237,12 @@ class OutboxConsumer:
         except Exception as error:  # noqa: BLE001 - the 60 s re-check still covers this node
             log("registry_callback_failed", level="error", node_id=node_id, reason=type(error).__name__)
 
+    def _credentials_changed(self) -> None:
+        try:
+            self.on_credentials()
+        except Exception as error:  # noqa: BLE001 - the 5 s read of the heads still covers it
+            log("credentials_callback_failed", level="error", reason=type(error).__name__)
+
     async def _listen(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
@@ -242,11 +251,15 @@ class OutboxConsumer:
                 ) as conn:
                     await conn.execute(f"LISTEN {outbox_store.CHANNEL}")
                     await conn.execute(f"LISTEN {REGISTRY_CHANNEL}")
+                    await conn.execute(f"LISTEN {CREDENTIALS_CHANNEL}")
                     self.listening = True
                     self.wake()  # notifications sent while not listening are covered by a poll
+                    self._credentials_changed()
                     async for notify in conn.notifies():
                         if notify.channel == REGISTRY_CHANNEL:
                             self._registry_changed(notify.payload)
+                        elif notify.channel == CREDENTIALS_CHANNEL:
+                            self._credentials_changed()
                         else:
                             self.wake()
             except Exception as error:  # noqa: BLE001 - reconnect; never log the DSN or the message

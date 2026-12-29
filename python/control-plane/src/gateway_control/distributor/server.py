@@ -22,6 +22,7 @@ from uuid import UUID
 
 from gateway_control import plan
 from gateway_control.distributor import status as status_writes
+from gateway_control.distributor.credential_consumer import CredentialConsumer
 from gateway_control.distributor.outbox_consumer import OutboxConsumer
 from gateway_control.distributor.plan_cache import SetPlan
 from gateway_control.distributor.rollout_monitor import RolloutMonitor, utc_now
@@ -65,12 +66,17 @@ class Distributor:
         self.secrets: SecretProvider | None = (
             ManagedSecrets(FileKeyWrap(load_keks(settings.secrets), settings.secrets.active), self.db) if settings.secrets is not None else None
         )
+        # The credential lanes of every stream; the key-encryption key opens the verifier keys.
+        self.credentials = CredentialConsumer(
+            self.db, self.secrets.key_wrap if isinstance(self.secrets, ManagedSecrets) else None, self.sessions
+        )
         self.consumer = OutboxConsumer(
             self.db,
             settings.dsn,
             self.sessions.offer,
             retract=self._retract,
             on_registry=self._registry_changed,
+            on_credentials=self.credentials.wake,
             listen=listen,
             secrets=self.secrets,
         )
@@ -90,6 +96,7 @@ class Distributor:
             status=self.status,
             secrets=self.secrets,
             sessions=self.sessions,
+            lanes=self.credentials,
             ready_reasons=self._database_reasons,
         )
         self._stop = asyncio.Event()
@@ -125,6 +132,7 @@ class Distributor:
             self._tasks = [
                 asyncio.create_task(self.consumer.run(self._stop)),
                 asyncio.create_task(self.monitor.run(self._stop)),
+                asyncio.create_task(self.credentials.run(self._stop)),
                 asyncio.create_task(self._maintenance()),
             ]
             if self.consumer.listen:

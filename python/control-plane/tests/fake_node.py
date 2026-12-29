@@ -25,6 +25,7 @@ GATEWAYD_CAPABILITIES = (
     "response_cache",
     "secret_bundle",
     "jwt_identity", "authorization",
+    "credential_sets", "api_key",
 )
 
 
