@@ -81,10 +81,36 @@ fn unix_seconds(time: &Asn1TimeRef) -> Option<i64> {
     Some(i64::from(diff.days) * 86_400 + i64::from(diff.secs))
 }
 
+/// Whether the text holds a PEM block of a private key (`PRIVATE KEY`,
+/// `RSA PRIVATE KEY`, `EC PRIVATE KEY`, `ENCRYPTED PRIVATE KEY`, ...). Only the
+/// label of the block is looked at.
+fn holds_private_key(pem: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    let mut rest = pem;
+    while let Some(at) = rest.windows(BEGIN.len()).position(|w| w == BEGIN) {
+        rest = &rest[at + BEGIN.len()..];
+        let label_end = rest
+            .windows(5)
+            .position(|w| w == b"-----")
+            .unwrap_or(rest.len());
+        if rest[..label_end]
+            .to_ascii_uppercase()
+            .windows(b"PRIVATE KEY".len())
+            .any(|w| w == b"PRIVATE KEY")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl TrustBundle {
-    /// One to [`MAX_CA_CERTS`] PEM certificates. `noun` names the source in
-    /// the message ("the CA file", "the CA secret").
+    /// One to [`MAX_CA_CERTS`] PEM certificates and no key material. `noun`
+    /// names the source in the message ("the CA file", "the CA secret").
     pub fn from_pem(pem: &[u8], pointer: &str, noun: &str) -> Result<Self, Problem> {
+        if holds_private_key(pem) {
+            return Err(invalid(pointer, &format!("{noun} holds key material")));
+        }
         let certs = match X509::stack_from_pem(pem) {
             Ok(certs) if !certs.is_empty() => certs,
             _ => {

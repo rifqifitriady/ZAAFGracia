@@ -543,6 +543,71 @@ async fn a_failed_verification_that_a_callback_overrode_is_refused() {
     );
 }
 
+/// Every kind of private-key block PEM has, generated here and never kept.
+fn private_key_blocks() -> Vec<(&'static str, Vec<u8>)> {
+    let ec = EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap();
+    let rsa = Rsa::generate(2048).unwrap();
+    let pkcs8 = PKey::from_ec_key(ec.clone()).unwrap();
+    vec![
+        ("PRIVATE KEY", pkcs8.private_key_to_pem_pkcs8().unwrap()),
+        ("RSA PRIVATE KEY", rsa.private_key_to_pem().unwrap()),
+        ("EC PRIVATE KEY", ec.private_key_to_pem().unwrap()),
+        (
+            "ENCRYPTED PRIVATE KEY",
+            pkcs8
+                .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"not-a-secret")
+                .unwrap(),
+        ),
+    ]
+}
+
+#[test]
+fn a_bundle_that_also_holds_a_private_key_is_refused_without_echoing_it() {
+    let ca = issue("client-ca", None, true, &[], &[]);
+    let ca_pem = ca.x509.to_pem().unwrap();
+    for (label, key) in private_key_blocks() {
+        let text = String::from_utf8(key.clone()).unwrap();
+        assert!(
+            text.contains(&format!("-----BEGIN {label}-----")),
+            "{label}"
+        );
+        let body: &str = text.lines().nth(1).unwrap();
+        // The key after the certificate, before it, and alone.
+        let after = [ca_pem.clone(), key.clone()].concat();
+        let before = [key.clone(), ca_pem.clone()].concat();
+        let between = [ca_pem.clone(), key.clone(), ca_pem.clone()].concat();
+        for (place, pem) in [
+            ("after", after),
+            ("before", before),
+            ("between", between),
+            ("alone", key.clone()),
+        ] {
+            let problem = TrustBundle::from_pem(&pem, "/spec/x/ca_ref", "the CA secret")
+                .expect_err(&format!("{label} {place}"));
+            assert_eq!(
+                problem.code,
+                gateway_runtime::TLS_INVALID,
+                "{label} {place}"
+            );
+            assert_eq!(problem.pointer, "/spec/x/ca_ref", "{label} {place}");
+            assert_eq!(
+                problem.message, "the CA secret holds key material",
+                "{label} {place}"
+            );
+            assert!(!problem.message.contains(body), "{label} {place}");
+        }
+    }
+}
+
+#[test]
+fn a_bundle_of_certificates_alone_is_still_accepted() {
+    let (one, two) = (
+        issue("ca-one", None, true, &[], &[]),
+        issue("ca-two", None, true, &[], &[]),
+    );
+    assert_eq!(trust(&[&one, &two]).len(), 2);
+}
+
 /// The rules of a `client_cert` policy with one DNS row, written in lower case.
 fn dns_rule() -> gateway_policy::ClientCertRules {
     let policy: gateway_config::ClientCertPolicy = serde_json::from_value(serde_json::json!({
