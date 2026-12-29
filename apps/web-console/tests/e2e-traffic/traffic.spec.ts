@@ -107,9 +107,14 @@ test('the traffic map draws the measured numbers on its edges', async ({ page })
   try {
     await page.goto('/traffic');
     await expect(page.getByText('Live · last 5 min')).toBeVisible({ timeout: 30_000 });
-    const list = page.getByRole('region', { name: 'Topology as a list' });
-    await expect(list.getByText(/^Live: [\d.]+ req\/s · [\d.]+% errors · [\d.]+% 4xx · p95 /).first()).toBeVisible();
-    await expect(list.getByText(/% upstream failures/).first()).toBeVisible();
+    const list = page.getByRole('region', { name: 'Topology' });
+    // The route's Live cell writes its measured rate and 5xx share, e.g. "12.5 req/s" and "< 0.1% 5xx".
+    const echoRow = list.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'echo-route' }) });
+    await expect(echoRow.getByText(/^(< )?[\d.]+ req\/s$/)).toBeVisible();
+    await expect(echoRow.getByText(/^(< )?[\d.]+% 5xx$/)).toBeVisible();
+    // The upstream card for `echo` writes its live line, e.g. "Live: 12.5 req/s · < 0.1% errors · p95 3.2 ms".
+    const echoCard = list.getByRole('listitem', { name: 'Service echo' });
+    await expect(echoCard.getByText(/^Live: (< )?[\d.]+ req\/s/)).toBeVisible();
     // WCAG 2.2.2: the dashes on live edges move for at most 5 s (4 x 1.2 s), never forever.
     const motion = await page.evaluate(() => {
       const edge = document.querySelector('svg path[class*="live"]');

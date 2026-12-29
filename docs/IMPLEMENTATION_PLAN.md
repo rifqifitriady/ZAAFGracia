@@ -340,9 +340,9 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 **Depends:** U3 (Traffic Map, live traffic V7); U5c memerlukan gate capability C2/C3; U5d memerlukan V7. **Produces:** peta yang tetap terbaca dengan banyak koneksi, tabel topologi, grafik beban mingguan dan grup client.
 
-Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026, belum diimplementasikan).
+Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026; U5a sudah diimplementasikan, U5b sampai U5d belum).
 
-- [ ] U5a: jarak kolom 120 px (melebar sampai 240 px), grup listener HTTPS / HTTP / gRPC, tabel topologi berkelompok per listener dengan pencarian dan seleksi yang tersambung ke peta.
+- [x] U5a: jarak kolom 120 px (melebar sampai 240 px), grup listener HTTPS / HTTP / gRPC, tabel topologi berkelompok per listener dengan pencarian dan seleksi yang tersambung ke peta. **Bukti:** tabel topologi, grup listener dan jarak kolom diuji di `apps/web-console/src/pages/traffic/TopologyTable.test.tsx`, `UpstreamCards.test.tsx`, `TrafficMapPage.test.tsx`, `apps/web-console/src/traffic/layout.test.ts` dan `topology.test.ts`; vitest, tsc dan eslint hijau pada run lokal (29 Desember 2026). Playwright belum dijalankan.
 - [ ] U5b: riwayat beban per jam di console lokal (35 hari, hanya id route dan jumlah) dan grafik hari × jam (rata-rata 35 hari, request atau error rate, filter route).
 - [ ] U5c: field `clients` pada route (web, mobile, application, partner), capability `route_clients`, multi-select di editor route dan grup client pada peta.
 - [ ] U5d: kelas client teramati dari User-Agent (perkiraan, bukan kontrol keamanan), metrik `client_requests_total{route,client_class}` dan angka live per grup client.

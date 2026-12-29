@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { trafficFixture } from './fixture';
-import { GEOMETRY, layoutTopology, type Layout } from './layout';
+import { columnGap, GEOMETRY, layoutTopology, type Layout } from './layout';
 import { buildTopology, type TrafficFeed } from './topology';
 
 const laid = (feed?: TrafficFeed) => layoutTopology(buildTopology(trafficFixture()), feed);
@@ -17,7 +17,7 @@ function allBoxes(layout: Layout): Box[] {
 describe('layoutTopology', () => {
   it('places one node per listener, route and upstream, with an instance per endpoint', () => {
     const layout = laid();
-    expect(layout.listeners.map((n) => n.item.id)).toEqual(['edge', 'secure']);
+    expect(layout.listeners.map((n) => n.item.id)).toEqual(['secure', 'edge']);
     expect(layout.routes.map((n) => n.item.id)).toEqual(['orders', 'site', 'legacy']);
     expect(layout.services.map((n) => n.item.id)).toEqual(['grpc-orders', 'web', 'ghost', 'spare']);
     expect(layout.services.map((s) => s.instances.map((i) => i.address))).toEqual([
@@ -49,8 +49,8 @@ describe('layoutTopology', () => {
   it('connects clients to listeners, listeners to the gateway, the gateway to routes, routes to upstreams', () => {
     const { edges } = laid();
     const ids = (kind: string) => edges.filter((e) => e.kind === kind).map((e) => e.id);
-    expect(ids('ingress')).toEqual(['ingress:edge', 'ingress:secure']);
-    expect(ids('feed')).toEqual(['feed:edge', 'feed:secure']);
+    expect(ids('ingress')).toEqual(['ingress:secure', 'ingress:edge']);
+    expect(ids('feed')).toEqual(['feed:secure', 'feed:edge']);
     expect(ids('route')).toEqual(['route:orders', 'route:site', 'route:legacy']);
     expect(ids('balance')).toEqual([
       'balance:orders:grpc-orders:0',
@@ -106,5 +106,133 @@ describe('traffic metrics props', () => {
     expect(edge('balance:orders:grpc-orders:0').metrics).toBeUndefined();
     // Client and listener edges never carry numbers.
     expect(edges.filter((e) => e.kind === 'ingress' || e.kind === 'feed').every((e) => !e.metrics)).toBe(true);
+  });
+});
+
+function withRoutes(count: number) {
+  const config = trafficFixture();
+  const template = config.spec.routes[0]!;
+  config.spec.routes = Array.from({ length: count }, (_, i) => ({
+    ...structuredClone(template),
+    id: `r${i + 1}`,
+    listener_id: 'edge',
+  }));
+  return config;
+}
+
+function withListeners(count: number) {
+  const config = trafficFixture();
+  config.spec.listeners = Array.from({ length: count }, (_, i) => ({
+    id: `l${i + 1}`,
+    address: `0.0.0.0:${9000 + i}`,
+    protocol: 'HTTP' as const,
+    http2: false,
+  }));
+  return config;
+}
+
+const gapsOf = (layout: Layout) => ({
+  clients: layout.listeners[0]!.x - (layout.clients.x + layout.clients.w),
+  listeners: layout.gateway.x - (layout.listeners[0]!.x + layout.listeners[0]!.w),
+  gateway: layout.routes[0]!.x - (layout.gateway.x + layout.gateway.w),
+  upstreams: layout.services[0]!.x - (layout.routes[0]!.x + layout.routes[0]!.w),
+});
+
+describe('column gaps', () => {
+  it('pins the base gap, the growth per extra edge and the cap', () => {
+    expect(GEOMETRY.gap).toEqual({ base: 120, perExtraEdge: 8, freeEdges: 4, max: 240, upstream: 120 });
+  });
+
+  it('grows by 8 px for every edge over 4 and stops at 240 px', () => {
+    expect(columnGap(0)).toBe(120);
+    expect(columnGap(4)).toBe(120);
+    expect(columnGap(5)).toBe(128);
+    expect(columnGap(10)).toBe(168);
+    expect(columnGap(19)).toBe(240);
+    expect(columnGap(20)).toBe(240);
+    expect(columnGap(500)).toBe(240);
+  });
+
+  it('keeps every gap at 120 px for a small map', () => {
+    expect(gapsOf(laid())).toEqual({ clients: 120, listeners: 120, gateway: 120, upstreams: 120 });
+    expect(laid().gaps).toEqual({ clients: 120, listeners: 120, gateway: 120 });
+  });
+
+  it('computes each gap from its own edge count', () => {
+    // Eight routes: the gateway to routes gap carries 8 edges, the two listener gaps carry 2.
+    expect(gapsOf(layoutTopology(buildTopology(withRoutes(8))))).toEqual({
+      clients: 120,
+      listeners: 120,
+      gateway: 152,
+      upstreams: 120,
+    });
+    // Seven listeners: both gaps next to the listeners carry 7 edges, the routes gap carries 3.
+    expect(gapsOf(layoutTopology(buildTopology(withListeners(7))))).toEqual({
+      clients: 144,
+      listeners: 144,
+      gateway: 120,
+      upstreams: 120,
+    });
+  });
+
+  it('never widens past 240 px', () => {
+    expect(gapsOf(layoutTopology(buildTopology(withRoutes(40)))).gateway).toBe(240);
+  });
+
+  it('reports the routes to upstreams gap for the "Load balancing" caption', () => {
+    const layout = laid();
+    expect(layout.upstreamGap).toEqual({ from: layout.routes[0]!.x + GEOMETRY.route.w, to: layout.services[0]!.x });
+  });
+});
+
+describe('listener groups', () => {
+  it('draws the groups in the order HTTPS, HTTP, gRPC / HTTP/2 and lists listeners in that order', () => {
+    const layout = laid();
+    expect(layout.groups.map((g) => g.key)).toEqual(['https', 'grpc']);
+    expect(layout.listeners.map((n) => n.item.id)).toEqual(['secure', 'edge']);
+  });
+
+  it('wraps each group around its listeners with a 12 px pad and keeps 20 px between boxes', () => {
+    const layout = laid();
+    expect(GEOMETRY.group).toEqual({ pad: 12, gap: 20, header: 28 });
+    for (const group of layout.groups) {
+      const inside = layout.listeners.filter((n) => within(n, group));
+      expect(inside.length).toBeGreaterThan(0);
+      const first = inside[0]!;
+      const last = inside.at(-1)!;
+      expect(first.x - group.x).toBe(GEOMETRY.group.pad);
+      expect(group.x + group.w - (first.x + first.w)).toBe(GEOMETRY.group.pad);
+      expect(first.y - group.y).toBe(GEOMETRY.group.header);
+      expect(group.y + group.h - (last.y + last.h)).toBe(GEOMETRY.group.pad);
+    }
+    const [one, two] = layout.groups;
+    expect(two!.y - (one!.y + one!.h)).toBe(GEOMETRY.group.gap);
+    expect(overlaps(one!, two!)).toBe(false);
+  });
+
+  it('sorts listeners inside a group by address and draws no empty group', () => {
+    const config = trafficFixture();
+    config.spec.listeners = [
+      { id: 'c', address: '10.0.0.1:80', protocol: 'HTTP', http2: false },
+      { id: 'a', address: '0.0.0.0:80', protocol: 'HTTP', http2: false },
+      { id: 'b', address: '0.0.0.0:8081', protocol: 'HTTP', http2: false },
+    ];
+    const layout = layoutTopology(buildTopology(config));
+    expect(layout.groups.map((g) => g.key)).toEqual(['http']);
+    expect(layout.listeners.map((n) => n.item.id)).toEqual(['a', 'b', 'c']);
+    const ys = layout.listeners.map((n) => n.y);
+    expect(ys).toEqual([...ys].sort((x, y) => x - y));
+  });
+
+  it('draws no group box for a draft without listeners', () => {
+    const config = trafficFixture();
+    config.spec.listeners = [];
+    expect(layoutTopology(buildTopology(config)).groups).toEqual([]);
+  });
+
+  it('tells each client and feed edge which listener it belongs to', () => {
+    const { edges } = laid();
+    expect(edges.filter((e) => e.kind === 'ingress').map((e) => e.listenerId)).toEqual(['secure', 'edge']);
+    expect(edges.filter((e) => e.kind === 'feed').map((e) => e.listenerId)).toEqual(['secure', 'edge']);
   });
 });
