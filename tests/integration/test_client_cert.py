@@ -217,12 +217,13 @@ def test_the_chain_depth_counts_intermediate_certificates(start_gateway, echo, p
 
 def test_expiry_and_revocation_are_checked_on_every_request_of_a_live_connection(start_gateway, echo, port, pki):
     server_ca, server, clients = pki
-    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    short = clients.issue_client("short", ["spiffe://acme/short"], not_after=now + dt.timedelta(seconds=4))
     revoked = clients.issue_client("revoked", ["spiffe://acme/revoked"])
     rows = [mapping(san_uri="spiffe://acme/short", consumer="short"), mapping(san_uri="spiffe://acme/revoked", consumer="doomed")]
     config = mtls_config(port, echo().address, server, clients.ca_file, mappings=rows)
     gw = start_gateway(config)
+    # Issued once the gateway is up, so its few seconds of life do not include the start.
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    short = clients.issue_client("short", ["spiffe://acme/short"], not_after=now + dt.timedelta(seconds=4))
     with client(server_ca, short) as c_short, client(server_ca, revoked) as c_revoked:
         assert get(c_short, gw).status_code == 200
         assert get(c_revoked, gw).status_code == 200
@@ -231,9 +232,6 @@ def test_expiry_and_revocation_are_checked_on_every_request_of_a_live_connection
         gw.write_config(config)
         assert gw.admin("POST", "/v1/reload")[0] == 200
         assert get(c_revoked, gw).status_code == 401
-        # The key stays refused when the certificate is renewed: a revocation by key.
-        renewed = clients.issue_client("renewed", ["spiffe://acme/revoked"])
-        assert renewed.spki_sha256 != revoked.spki_sha256
         # Expiry passes on the open connection.
         time.sleep(max(0.0, (now + dt.timedelta(seconds=5) - dt.datetime.now(dt.timezone.utc)).total_seconds()))
         assert get(c_short, gw).status_code == 401
@@ -244,16 +242,25 @@ def test_expiry_and_revocation_are_checked_on_every_request_of_a_live_connection
         get(c, gw)
 
 
-def test_a_key_revocation_refuses_a_renewed_certificate_of_the_same_key(start_gateway, echo, port, pki):
+def test_a_key_revocation_refuses_a_renewed_certificate_of_the_same_key_and_no_other(start_gateway, echo, port, pki):
     server_ca, server, clients = pki
     partner = clients.issue_client("partner", ["spiffe://acme/orders"])
+    renewed = clients.issue_client("partner-renewed", ["spiffe://acme/orders"], same_key_as=partner)
+    rekeyed = clients.issue_client("partner-rekeyed", ["spiffe://acme/orders"])
+    assert renewed.spki_sha256 == partner.spki_sha256 and renewed.cert_sha256 != partner.cert_sha256
+    assert rekeyed.spki_sha256 != partner.spki_sha256
     config = mtls_config(port, echo().address, server, clients.ca_file,
                          mappings=[mapping(san_uri="spiffe://acme/orders")],
                          revoked=[{"spki_sha256": partner.spki_sha256}])
     gw = start_gateway(config)
     with client(server_ca, partner) as c:
         assert get(c, gw).status_code == 401
-    assert gw.access_log()[-1]["auth_reason"] == "revoked"
+    with client(server_ca, renewed) as c:
+        assert get(c, gw).status_code == 401
+    with client(server_ca, rekeyed) as c:
+        assert get(c, gw).status_code == 200
+    lines = gw.access_log(until=lambda l: len(l) >= 3)
+    assert [x.get("auth_reason") for x in lines if x["status"] == 401] == ["revoked", "revoked"]
 
 
 def test_the_trust_bundle_changes_without_a_restart_and_a_removed_ca_ends_live_connections(start_gateway, echo, port, pki, tmp_path):

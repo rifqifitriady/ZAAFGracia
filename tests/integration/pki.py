@@ -154,14 +154,16 @@ class TestCa:
         eku: str | None = "client",
         not_before: dt.datetime | None = None,
         not_after: dt.datetime | None = None,
+        same_key_as: Issued | None = None,
     ) -> Issued:
         """A client certificate whose SANs are `uris` (node identities use
         `zaaf://node/<id>`) and `dns`, valid from `not_before` (default: 5 minutes
         ago) to `not_after` (default: in one day). `eku` is the extended key usage:
         `"client"`, `"server"` (a certificate that is no client certificate) or
-        `None` (no extension). A leaf of an intermediate CA is followed by the
-        chain. The key file has mode 0600."""
-        key = _key()
+        `None` (no extension). `same_key_as` renews a certificate: the new one
+        carries the key of that one. A leaf of an intermediate CA is followed by
+        the chain. The key file has mode 0600."""
+        key = _key() if same_key_as is None else serialization.load_pem_private_key(same_key_as.key_file.read_bytes(), None)
         now = dt.datetime.now(dt.timezone.utc)
         sans: list[x509.GeneralName] = [x509.UniformResourceIdentifier(uri) for uri in uris]
         sans += [x509.DNSName(name) for name in dns or []]
