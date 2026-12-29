@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -15,6 +16,7 @@ from conftest import insert_set, register_node, rows
 from test_credential_sets import KEK, KEY_SET, WRAP, Node, connect, create_key_set
 
 from gateway_control import api_keys
+from gateway_control.distributor import credential_consumer as consumer_module
 from gateway_control.distributor import credential_lane as lane_module
 from gateway_control.distributor.credential_consumer import CredentialConsumer
 from gateway_control.secret_keys import FileKeyWrap
@@ -399,6 +401,39 @@ def test_a_state_read_after_the_heads_moves_the_head_so_the_lane_does_not_look_a
         await w.answer(session, full)
         w.now[0] += 1.0
         assert await w.pump(session, after_snapshot=True) == []  # not "a set from the future": no second full set
+
+    run(database, scenario)
+
+
+def test_a_head_moved_by_a_state_load_claims_the_time_the_read_began(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_id = UUID(insert_set(database, "stamp"))
+
+    async def scenario(w: World) -> None:
+        lookup = await seed(database, set_id)
+        session = w.session("edge-1", set_id)
+        await w.declare(session)
+        await change(database, set_id, lookup)  # a generation commits after the heads were read
+        real = consumer_module.load_state
+
+        async def slow(*args: Any, **kwargs: Any) -> Any:
+            w.now[0] += 30.0  # the load takes long: what it read is as old as its start
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(consumer_module, "load_state", slow)
+        began = w.now[0]
+        [full] = await w.pump(session, after_snapshot=True)
+        head = w.consumer.head(set_id, KEY_SET)
+        assert head is not None and head.generation == full.credential_set.generation
+        assert head.checked_at == began  # a beacon never claims more freshness than the read had
+        # A read of the heads that began before a load moved the head never steps back from it; a later read does.
+        key = (set_id, KEY_SET)
+        w.consumer.heads[key] = dataclasses.replace(head, generation=head.generation + 5)
+        w.consumer._moved[key] = w.now[0]
+        await w.consumer.refresh()
+        assert w.consumer.head(set_id, KEY_SET).generation == head.generation + 5  # type: ignore[union-attr]
+        w.now[0] += 1.0
+        await w.consumer.refresh()
+        assert w.consumer.head(set_id, KEY_SET) == dataclasses.replace(head, checked_at=w.now[0])
 
     run(database, scenario)
 

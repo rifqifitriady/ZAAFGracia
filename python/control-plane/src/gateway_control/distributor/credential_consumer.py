@@ -67,6 +67,7 @@ class CredentialConsumer:
         self.heads: dict[tuple[UUID, str], Head] = {}
         self._states: dict[tuple[UUID, str], tuple[KeySetState, float]] = {}
         self._locks: dict[tuple[UUID, str], asyncio.Lock] = {}
+        self._moved: dict[tuple[UUID, str], float] = {}  # when a state load last moved a head forward (after the load)
         self._wake = asyncio.Event()
         self._refreshing = asyncio.Lock()
         self._streams = itertools.count(1)
@@ -167,6 +168,7 @@ class CredentialConsumer:
                 self.heads.clear()
                 self._states.clear()
                 self._locks.clear()
+                self._moved.clear()
                 return
             started = self.clock()
             async with self.db.connection() as conn, conn.transaction():
@@ -182,13 +184,15 @@ class CredentialConsumer:
                 seen.add(key)
                 old = self.heads.get(key)
                 new = Head(int(row["epoch"]), int(row["generation"]), started)
-                if old is not None and old.checked_at >= started and (old.epoch, old.generation) > (new.epoch, new.generation):
+                moved = self._moved.get(key)
+                if old is not None and moved is not None and moved >= started and (old.epoch, old.generation) > (new.epoch, new.generation):
                     continue  # a state loaded while this read ran already saw a newer generation: never step back from it
                 self.heads[key] = new
                 if old is None or (old.epoch, old.generation) != (new.epoch, new.generation):
                     self._poke_set(row["set_id"], row["id"])
             for key in [k for k in self.heads if k not in seen]:
                 del self.heads[key]
+                self._moved.pop(key, None)
             for key in [k for k in self._states if k not in self.heads]:
                 del self._states[key]
                 self._locks.pop(key, None)
@@ -223,7 +227,7 @@ class CredentialConsumer:
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
             cached = self._states.get(key)
-            now = self.clock()
+            now = self.clock()  # before the read: what the load sees is at least this old
             if cached is not None and (cached[0].epoch, cached[0].generation) == (head.epoch, head.generation) and now - cached[1] < STATE_MAX_AGE_SECONDS:
                 return cached[0]
             assert self.key_wrap is not None
@@ -232,8 +236,10 @@ class CredentialConsumer:
             if state is not None:
                 self._states[key] = (state, now)
                 if (state.epoch, state.generation) > (head.epoch, head.generation) and key in self.heads:
-                    # A change committed after the heads were read: the database was just consulted, so this is its head.
-                    self.heads[key] = Head(state.epoch, state.generation, self.clock())
+                    # A change committed after the heads were read: the database was just consulted, so this is its head,
+                    # stamped with the time the read began (a beacon never claims more freshness than the read had).
+                    self.heads[key] = Head(state.epoch, state.generation, now)
+                    self._moved[key] = self.clock()  # a read of the heads that began before this may not have seen it
                     self._poke_set(set_id, key_set)
             return state
 
