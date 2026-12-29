@@ -57,7 +57,7 @@ async function loadAccess(env: ManagedEnv, options?: ReadOptions) {
 export function ManagedRoot({ env, setName }: { env: ManagedEnv; setName: string | null }) {
   const [mode, setMode] = useState<Mode>({ kind: 'checking' });
   const [ended, setEnded] = useState(false);
-  // The draft boundary (Task 9) fills this with a function that keeps unsaved edits; it is called before the page is replaced.
+  // The draft boundary fills this with a function that keeps unsaved edits; it is called before the page is replaced.
   // A plain object in state rather than a `useRef`: the session callbacks below read it, and they are handed to the guard during render.
   const [endedOnce] = useState(createCell);
   const [holder] = useState<MutableRefObject<(() => HoldResult) | null>>(() => ({ current: null }));

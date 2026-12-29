@@ -186,7 +186,7 @@ pub struct Fencing {
     serving: bool,
 }
 
-/// `attempted_snapshot_id` is cut to this many characters (review N-7).
+/// `attempted_snapshot_id` is cut to this many characters.
 pub const MAX_ATTEMPTED_CHARS: usize = 128;
 /// Room for the `NodeMessage` field header around an `ApplyResult`.
 const FRAME_SLACK: usize = 16;
@@ -209,7 +209,7 @@ fn result(
         active_revision: active.map(RevisionKey::to_proto),
         errors: errors_to_proto(errors),
     };
-    // Review N-7: trailing errors go until the message fits the encode cap,
+    // Trailing errors go until the message fits the encode cap,
     // so a NACK is never refused by the client's own transport.
     while !reply.errors.is_empty() && prost::Message::encoded_len(&reply) + FRAME_SLACK > ENCODE_CAP
     {
@@ -1129,7 +1129,7 @@ impl Client {
     /// A NACK of an arrived control-plane snapshot from the cache's source:
     /// temporary codes keep waiting until the deadline, any other code
     /// serves the cache now (C3 spec §10.4 step 3b). A NACK without any
-    /// code (an empty list, or every error trimmed by N-7) is not temporary.
+    /// code (an empty list, or every error trimmed to fit the encode cap) is not temporary.
     fn refused(&mut self, codes: &[&str]) {
         if !codes.is_empty() && codes.iter().all(|c| TEMPORARY.contains(c)) {
             if let Fallback::Waiting { held, .. } = &mut self.fallback {

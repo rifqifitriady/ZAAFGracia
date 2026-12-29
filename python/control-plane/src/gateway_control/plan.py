@@ -145,8 +145,8 @@ def evaluate(
 
     1. A cohort node that is incompatible with the target, or whose result for it is a permanent
        NACK, halts the rollout. `Member.missing` is honoured as given: the caller passes an empty
-       `missing` for a node that is not connected (spec §2.3(4), plan decision 5; the consumer is
-       the Task 10 monitor), because only a node with a live stream has a Hello to be incompatible by.
+       `missing` for a node that is not connected (spec §2.3(4); the consumer is
+       the rollout monitor), because only a node with a live stream has a Hello to be incompatible by.
     2. Otherwise a `blocking` NACK puts it in `blocked`; without one, `blocked` returns to `canary`.
     3. A `blocked` rollout whose blockers are gone returns to `canary` with the gate as it stands now;
        it is never promoted in the same step. In `canary` the gate holds when every member is connected and runs the target; `gate_since`

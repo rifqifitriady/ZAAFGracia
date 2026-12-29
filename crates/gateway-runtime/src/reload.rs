@@ -307,7 +307,7 @@ impl Reloader {
     /// Runs one reload. With `wait` false (admin) a running reload makes this
     /// one `Busy`; with `wait` true (SIGHUP) it runs after the running one.
     /// `Internal` on a managed reloader, which has no file to read (C3
-    /// §10.9, review A20): its configuration comes only through
+    /// §10.9): its configuration comes only through
     /// `apply_bytes`.
     pub fn reload(&self, trigger: Trigger, wait: bool) -> ReloadOutcome {
         if self.bytes_loader.is_some() {

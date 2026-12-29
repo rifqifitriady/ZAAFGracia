@@ -18,7 +18,7 @@ describe('outcomeUnknown (contract §6)', () => {
     ['history_corrupt', 500],
     ['file_write_failed', 500],
     ['live_dir_unavailable', 503],
-  ])('treats the pre-write refusal %s (%i) as a refusal, not an unknown outcome (Task 5 C1)', (code, status) => {
+  ])('treats the pre-write refusal %s (%i) as a refusal, not an unknown outcome', (code, status) => {
     expect(outcomeUnknown(problem(status, code))).toBe(false);
   });
 
@@ -30,7 +30,7 @@ describe('outcomeUnknown (contract §6)', () => {
 });
 
 describe('refusalMessage', () => {
-  it('maps the server codes CONFIG_INVALID and RESTART_REQUIRED, not the old draft_invalid / restart_required (Task 5 C3)', () => {
+  it('maps the server codes CONFIG_INVALID and RESTART_REQUIRED, not the old draft_invalid / restart_required', () => {
     expect(refusalMessage(problem(422, 'CONFIG_INVALID'), 'apply')).toBe('The draft is not valid. Fix the errors and validate again.');
     expect(refusalMessage(problem(409, 'RESTART_REQUIRED'), 'apply')).toBe('These changes need a gateway restart.');
     expect(Object.hasOwn(strings.apply.errors, 'draft_invalid')).toBe(false);
@@ -47,7 +47,7 @@ describe('refusalMessage', () => {
     [409, 'live_file_bind_mounted'],
     [504, 'gatewayd_timeout'],
     [500, 'history_corrupt'],
-  ])('has copy for %i %s instead of the raw code (Task 5 C1, C2)', (status, code) => {
+  ])('has copy for %i %s instead of the raw code', (status, code) => {
     const text = refusalMessage(problem(status, code), 'rollback');
     expect(text).not.toContain(code);
     expect(text).not.toContain('server detail');
@@ -68,7 +68,7 @@ describe('refusalMessage', () => {
     expect(restartRefusalPointers(problem(409, 'restart_required', body))).toEqual([]);
   });
 
-  it('reads invalid_request items that have no code (Task 5 C4)', () => {
+  it('reads invalid_request items that have no code', () => {
     expect(refusalErrors(problem(400, 'invalid_request', { errors: [{ pointer: '/operation_id', message: 'bad' }] }))).toEqual([
       { code: '', pointer: '/operation_id', message: 'bad' },
     ]);
@@ -76,20 +76,20 @@ describe('refusalMessage', () => {
 });
 
 describe('result and problem text', () => {
-  it('has copy for interrupted and for write-time refusal codes replayed as results (Task 5 A5)', () => {
+  it('has copy for interrupted and for write-time refusal codes replayed as results', () => {
     for (const code of ['interrupted', 'file_write_failed', 'live_file_bind_mounted', 'live_config_drift', 'config_too_large']) {
       expect(resultCodeText(code)).not.toContain(code);
     }
     expect(resultCodeText('brand_new')).toBe('Result code: brand_new.');
   });
 
-  it('uses the message, else the code copy, else nothing (Task 5 A6)', () => {
+  it('uses the message, else the code copy, else nothing', () => {
     expect(problemText({ code: 'X', pointer: '/a', message: 'm' })).toBe('m');
     expect(problemText({ code: 'RESTART_REQUIRED', pointer: '/a', message: '' })).toBe(resultCodeText('RESTART_REQUIRED'));
     expect(problemText({ code: 'X', pointer: '/a', message: '' })).toBe('');
   });
 
-  it('gives the console warning codes their own copy (Task 5 A3)', () => {
+  it('gives the console warning codes their own copy', () => {
     expect(warningText({ code: 'live_write_not_durable', pointer: '', message: 'srv' })).toMatch(/power loss/);
     expect(warningText({ code: 'applied_state_not_saved', pointer: '', message: 'srv' })).toMatch(/Check Gateways/);
     expect(warningText({ code: 'W', pointer: '', message: 'gatewayd text' })).toBe('gatewayd text');

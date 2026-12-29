@@ -291,7 +291,7 @@ def test_parse_jwks_keeps_only_usable_signing_keys(rsa_key: SigningKey, ec_key: 
     assert set(keys) == {("rsa-1", "RS256"), ("ec-1", "ES256")}
 
 
-# --- JWKS entries V4 would refuse (I1) -----------------------------------------------------------
+# --- JWKS entries V4 would refuse -----------------------------------------------------------
 
 
 def _odd_modulus(bits: int) -> int:
@@ -377,7 +377,7 @@ def test_a_jwks_with_only_unsafe_keys_leaves_no_usable_key(issuer: FakeIssuer, c
     assert rejected.value.reason == "unknown_kid"
 
 
-# --- every IdP failure is `idp_unavailable`, never a crash (I2) ----------------------------------
+# --- every IdP failure is `idp_unavailable`, never a crash ----------------------------------
 
 BAD_URLS = [
     "https://[::1",
@@ -501,7 +501,7 @@ def test_an_idp_that_fails_at_start_is_not_ready_over_http(make_client: Any, iss
     assert (me.status_code, me.json()["code"]) == (503, "idp_unavailable")
 
 
-# --- the skew is accepted on both sides, and a token never reaches the log (M6) ------------------
+# --- the skew is accepted on both sides, and a token never reaches the log ------------------
 
 
 @pytest.mark.parametrize("claim", ["nbf", "iat"])

@@ -42,18 +42,18 @@ describe('ApplyResultCard', () => {
     expect(screen.getByText('The previous file was restored.')).toBeInTheDocument();
   });
 
-  it('names an unknown code without inventing a meaning or blaming the gateway (Task 5 A5)', () => {
+  it('names an unknown code without inventing a meaning or blaming the gateway', () => {
     show(applyResult({ state: 'unknown', code: 'brand_new' }));
     expect(screen.getByText(/Result code: brand_new\./)).toBeInTheDocument();
     expect(screen.queryByText(/gateway reported brand_new/)).not.toBeInTheDocument();
   });
 
-  it('says an interrupted operation was settled by the console, not the gateway (Task 5 A5)', () => {
+  it('says an interrupted operation was settled by the console, not the gateway', () => {
     show(applyResult({ state: 'active', code: 'interrupted' }));
     expect(screen.getByText(/The console stopped during this operation/)).toBeInTheDocument();
   });
 
-  it('shows warnings as text, with copy for the console codes, never as JSON (Task 5 A1, A3)', () => {
+  it('shows warnings as text, with copy for the console codes, never as JSON', () => {
     const card = show(
       applyResult({
         audit_id: null,
@@ -69,7 +69,7 @@ describe('ApplyResultCard', () => {
     expect(card).not.toHaveTextContent('server text');
   });
 
-  it('names the revision to restore on inconsistent, from the result or from applied.json (Task 5 A2)', () => {
+  it('names the revision to restore on inconsistent, from the result or from applied.json', () => {
     show(applyResult({ state: 'inconsistent', code: 'revert_failed', restore_history_id: '1700000000001-aaaaaaaaaaaa' }));
     expect(screen.getByText('Restore revision 1700000000001-aaaaaaaaaaaa to the live file, then adopt it.')).toBeInTheDocument();
     cleanup();
@@ -86,7 +86,7 @@ describe('ApplyResultCard', () => {
     expect(screen.getByText('Restore the last applied revision to the live file, then adopt it.')).toBeInTheDocument();
   });
 
-  it('a result rebuilt from the audit log shows code copy where the message is empty (Task 5 A6)', () => {
+  it('a result rebuilt from the audit log shows code copy where the message is empty', () => {
     const card = show(
       applyResult({
         state: 'rejected',
@@ -101,7 +101,7 @@ describe('ApplyResultCard', () => {
     expect(card).toHaveTextContent('/spec/listeners/0/tls (TLS_UNAVAILABLE)');
   });
 
-  it('does not break on another kind of outcome replayed for a reused id (Task 5 A4)', () => {
+  it('does not break on another kind of outcome replayed for a reused id', () => {
     const adopt = { operation_id: 'x', kind: 'adopt', sha256: 'c'.repeat(64), audit_id: 1, warnings: [] } as unknown as ApplyResult;
     render(<ApplyResultCard result={adopt} onCheckStatus={vi.fn()} />);
     const card = screen.getByRole('region', { name: 'Apply result' });
@@ -131,7 +131,7 @@ describe('ApplyUnresolvedCard', () => {
     render(<RouterProvider router={router} />);
     const card = screen.getByRole('region', { name: 'Apply result' });
     expect(card).toHaveTextContent('Outcome unknown — check Activity');
-    // The id to find the operation in Activity (Task 9 I1).
+    // The id to find the operation in Activity.
     expect(card).toHaveTextContent('Operation id: 00000000-0000-4000-8000-00000000000b');
     expect(card).not.toHaveTextContent(/failed/i);
     expect(screen.getByRole('link', { name: 'Open Activity' })).toHaveAttribute('href', '/activity');

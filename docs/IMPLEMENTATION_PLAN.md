@@ -218,7 +218,7 @@ fn path_prefix_obeys_segment_boundary() {
 
 ### C4 — Python external plugin opt-in
 
-**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. Rencana C4a: `docs/design/plans/2026-12-16-python-plugin-c4a.md`. C4b (klien runtime Rust, handshake, circuit breaker, validasi output, telemetri, reload, `check --probe-plugins`) selesai; rencana: `docs/design/plans/2026-12-17-python-plugin-c4b.md`. C4c (plugin server, SDK, loader, limits, watchdog, unit systemd, `install.sh --with-python-plugins`, runbook, E2E dengan server nyata) ditulis menurut `docs/design/plans/2026-12-21-python-plugin-c4c.md`; C4d (integrasi managed, `PATH_NOT_ALLOWED`, profil latensi dan bukti Linux) ditulis menurut `docs/design/plans/2026-12-24-python-plugin-c4d.md`; C4e (pool worker) belum.
+**Dekomposisi (spec `docs/design/specs/2026-12-16-python-plugin-c4-design.md` §18):** C4a kontrak, konfigurasi dan tooling statis (plugin.proto + `proto-gen`, schema `plugin_servers`, compile, `check`/`explain`, capability `python_plugins` di control plane); C4b klien runtime Rust; C4c plugin server, SDK dan packaging; C4d integrasi managed dan profil. C4b (klien runtime Rust, handshake, circuit breaker, validasi output, telemetri, reload, `check --probe-plugins`) selesai. C4c (plugin server, SDK, loader, limits, watchdog, unit systemd, `install.sh --with-python-plugins`, runbook, E2E dengan server nyata) ditulis; C4d (integrasi managed, `PATH_NOT_ALLOWED`, profil latensi dan bukti Linux) ditulis; C4e (pool worker) belum.
 
 **Files:** `python/plugin-server/pyproject.toml`, source plugin server sesuai PROJECT_STRUCTURE, `crates/gateway-runtime/src/python_plugin.rs`, `tests/integration/test_python_plugin.py`.
 
@@ -326,7 +326,7 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 - [ ] Pisahkan active/desired/draft; pending/partial/NACK/stale dan konflik revision tidak ditampilkan sebagai sukses.
 - [ ] Terapkan admin auth/RBAC/CSRF, audit dan cookie policy; larang token admin di localStorage dan raw secret di tabel/log.
-- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access; plan `plans/2026-12-16-console-u3m-a.md`), **U3m-b** editor + validate + diff + publish (selesai; plan `plans/2026-12-21-console-u3m-b.md`), **U3m-c** rollback, publish immediate ("Skip canary"), halt, promote, kebijakan rollout dan step-up (buat set sudah ada di U3m-b; plan `plans/2026-12-24-console-u3m-c.md`; kode dan uji otomatisnya ada, uji aksesibilitas manual NFR-11 belum dijalankan, jadi kotak ini belum dicentang). C3b bukan dependensi.
+- [ ] Managed dibagi menurut `docs/design/specs/2026-12-16-console-u3-managed-design.md`: **U3m-a** console server + OIDC + view read-only (sets, fleet state, revisions, rollouts, policy, nodes, activity, My access), **U3m-b** editor + validate + diff + publish (selesai), **U3m-c** rollback, publish immediate ("Skip canary"), halt, promote, kebijakan rollout dan step-up (buat set sudah ada di U3m-b; kode dan uji otomatisnya ada, uji aksesibilitas manual NFR-11 belum dijalankan, jadi kotak ini belum dicentang). C3b bukan dependensi.
 - [ ] E2E publish/rollback/authz serta restart/outage; screenshot nyata dan bukti browser disimpan terpisah dari konsep.
 
 ### U4 — managed dan Kubernetes operational views
@@ -337,6 +337,17 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 - [ ] View node lintas deployment set (fleet-wide `/nodes`); C3 hanya menyediakan `GET /deployment-sets/{id}/nodes` per set.
 - [ ] Resource Kubernetes read-only; jangan mengubah source of truth melalui form CP. Tampilkan namespace/name/UID/generation dan conditions yang benar.
 - [ ] Uji no permission, deleted resource, stale event, multi-node partial apply, telemetry outage dan responsive/a11y pada view tersebut.
+
+### U5 — Traffic Map: keterbacaan, grup client dan beban trafik
+
+**Depends:** U3 (Traffic Map, live traffic V7); U5c memerlukan gate capability C2/C3; U5d memerlukan V7. **Produces:** peta yang tetap terbaca dengan banyak koneksi, tabel topologi, grafik beban mingguan dan grup client.
+
+Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026; U5a sudah diimplementasikan, U5b sampai U5d belum).
+
+- [x] U5a: jarak kolom 120 px (melebar sampai 240 px), grup listener HTTPS / HTTP / gRPC, tabel topologi berkelompok per listener dengan pencarian dan seleksi yang tersambung ke peta. **Bukti:** tabel topologi, grup listener dan jarak kolom diuji di `apps/web-console/src/pages/traffic/TopologyTable.test.tsx`, `UpstreamCards.test.tsx`, `TrafficMapPage.test.tsx`, `apps/web-console/src/traffic/layout.test.ts` dan `topology.test.ts`; vitest, tsc dan eslint hijau pada run lokal (29 Desember 2026). Playwright belum dijalankan.
+- [ ] U5b: riwayat beban per jam di console lokal (35 hari, hanya id route dan jumlah) dan grafik hari × jam (rata-rata 35 hari, request atau error rate, filter route).
+- [ ] U5c: field `clients` pada route (web, mobile, application, partner), capability `route_clients`, multi-select di editor route dan grup client pada peta.
+- [ ] U5d: kelas client teramati dari User-Agent (perkiraan, bukan kontrol keamanan), metrik `client_requests_total{route,client_class}` dan angka live per grup client.
 
 ## 8. Tranche ekstensi dari analisis materi unggahan
 
@@ -370,7 +381,7 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 - [x] Uji flapping, slow probes, partial/all failure, slow client, half-open storm, resource eviction dan no-starvation pada route sehat.
 - [x] Retry tetap off; pengujian membuktikan tidak ada implicit replay POST/PATCH. Perubahan retry kelak memerlukan ADR dan gate idempotency/replay tersendiri.
 
-Bukti (E3, Desember 2026): spec `docs/design/specs/2026-12-14-upstream-health-e3-design.md`, plan `docs/design/plans/2026-12-14-upstream-health-e3.md`. Unit test `crates/gateway-runtime/src/health/{state,select,registry,probe}.rs` (state machine dengan clock dan jitter injeksi, cap, half-open, scheduler 64 probe) dan `crates/gateway-runtime/tests/health.rs` (failover backend, carry-over). E2E `tests/integration/test_upstream_health.py`. `tests/integration/test_upstream_retry.py` lulus tanpa perubahan.
+Bukti (E3, Desember 2026): spec `docs/design/specs/2026-12-14-upstream-health-e3-design.md`. Unit test `crates/gateway-runtime/src/health/{state,select,registry,probe}.rs` (state machine dengan clock dan jitter injeksi, cap, half-open, scheduler 64 probe) dan `crates/gateway-runtime/tests/health.rs` (failover backend, carry-over). E2E `tests/integration/test_upstream_health.py`. `tests/integration/test_upstream_retry.py` lulus tanpa perubahan.
 
 ### E4 — response cache lokal opt-in
 
@@ -381,7 +392,7 @@ Bukti (E3, Desember 2026): spec `docs/design/specs/2026-12-14-upstream-health-e3
 - [x] 3a. Uji untuk cache publik (E4a): kebocoran antarpemanggil (request ber-identitas dan header di luar daftar tertutup dilewati), stale/invalidasi, conditional/304, stampede, cancellation/oversize dan cache poisoning. Tidak ada Redis/shared store wajib.
 - [ ] 3b. Uji kebocoran principal/tenant dan partisinya (E4b, menunggu E2).
 
-Bukti (E4a, Desember 2026): spec `docs/design/specs/2026-12-24-response-cache-e4-design.md`, plan `docs/design/plans/2026-12-25-response-cache-e4a.md`. Kotak 1 dan 2 terpenuhi untuk cache publik, dan kotak 3a terpenuhi; kotak 3b (partisi principal/tenant dan ujinya) menunggu E2 (E4b). Kotak 1, 2 dan 3a dicentang setelah run CI Linux lulus; kotak 3b tetap terbuka sampai E4b. Keputusan pemilik 28 Desember 2026: jawaban dengan `Content-Encoding` yang tidak diterima request tidak disimpan (`encoding_not_accepted`); 304 dinilai setelah response header modifier route; entri basi dihapus bila origin menjawab 200 yang tidak dapat disimpan karena sifat jawabannya. Unit test `crates/gateway-runtime/src/cache/{key,eligibility,admission,store,route,hooks,admin}.rs`, `crates/gateway-config/tests/response_cache.rs`, kontrak Pingora `crates/gateway-runtime/tests/cache_contract.rs`, E2E `tests/integration/test_response_cache.py` (62 kasus) dan `tests/integration/test_distribution.py` (managed), dijalankan di macOS dan di CI Linux amd64 dan arm64 (semua workflow lulus pada commit `e7d61f7`). Soak `tests/performance/cache_soak.py` 40 dan 70 detik tanpa kegagalan (build debug). Di CI Linux test overhead entri dan soak cache job Package (dengan pemeriksaan rss/fd) lulus. Belum dijalankan: benchmark `tests/performance/cache_hit_miss.py` (pengukuran performa ditunda, tidak ada angka performa) dan soak 24 jam.
+Bukti (E4a, Desember 2026): spec `docs/design/specs/2026-12-24-response-cache-e4-design.md`. Kotak 1 dan 2 terpenuhi untuk cache publik, dan kotak 3a terpenuhi; kotak 3b (partisi principal/tenant dan ujinya) menunggu E2 (E4b). Kotak 1, 2 dan 3a dicentang setelah run CI Linux lulus; kotak 3b tetap terbuka sampai E4b. Keputusan pemilik 28 Desember 2026: jawaban dengan `Content-Encoding` yang tidak diterima request tidak disimpan (`encoding_not_accepted`); 304 dinilai setelah response header modifier route; entri basi dihapus bila origin menjawab 200 yang tidak dapat disimpan karena sifat jawabannya. Unit test `crates/gateway-runtime/src/cache/{key,eligibility,admission,store,route,hooks,admin}.rs`, `crates/gateway-config/tests/response_cache.rs`, kontrak Pingora `crates/gateway-runtime/tests/cache_contract.rs`, E2E `tests/integration/test_response_cache.py` (62 kasus) dan `tests/integration/test_distribution.py` (managed), dijalankan di macOS dan di CI Linux amd64 dan arm64 (semua workflow lulus pada commit `e7d61f7`). Soak `tests/performance/cache_soak.py` 40 dan 70 detik tanpa kegagalan (build debug). Di CI Linux test overhead entri dan soak cache job Package (dengan pemeriksaan rss/fd) lulus. Belum dijalankan: benchmark `tests/performance/cache_hit_miss.py` (pengukuran performa ditunda, tidak ada angka performa) dan soak 24 jam.
 
 ### E5 — OpenAPI draft import dan request schema validation
 

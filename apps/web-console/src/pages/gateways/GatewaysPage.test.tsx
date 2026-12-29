@@ -18,7 +18,7 @@ describe('Gateways page', () => {
     expect(within(table).getByText('Saved draft v1')).toBeInTheDocument();
   });
 
-  it('lists the listeners and the problems of the last reload (Task 9 M6)', async () => {
+  it('lists the listeners and the problems of the last reload', async () => {
     const base = runtimeResponse().runtime!.status!;
     renderApp(
       '/gateways',
@@ -62,7 +62,7 @@ describe('Gateways page', () => {
     expect(screen.getByText('Not in sync')).toBeInTheDocument();
   });
 
-  it('shows Inconsistent, not In sync, when both flags are set (Task 5 D7)', async () => {
+  it('shows Inconsistent, not In sync, when both flags are set', async () => {
     const base = runtimeResponse().runtime!.flags;
     renderApp('/gateways', fakeApi({ getRuntime: vi.fn(async () => runtimeResponse({ flags: { ...base, inconsistent: true, in_sync: true } })) }));
     const states = await screen.findByRole('region', { name: 'Draft, desired and active' });
@@ -70,7 +70,7 @@ describe('Gateways page', () => {
     expect(within(states).queryByText('In sync')).toBeNull();
   });
 
-  it('reads a status whose fields are all null (gatewayd answered non-200) as no data (Task 5 D3)', async () => {
+  it('reads a status whose fields are all null (gatewayd answered non-200) as no data', async () => {
     const empty = {
       version: null, generation: null, config_sha256: null, activated_at_ms: null, ready: null, shutting_down: null,
       listeners: null, retained_generations: null, last_reload: null, capabilities: null,
@@ -81,7 +81,7 @@ describe('Gateways page', () => {
     expect(within(runtimeCard).getByText('Version').nextSibling).toHaveTextContent('—');
   });
 
-  it('in example mode says how to see the running gateway, not a blank page (Task 8 M8)', async () => {
+  it('in example mode says how to see the running gateway, not a blank page', async () => {
     renderApp('/gateways');
     expect(await screen.findByText('Start zaaf-console with --admin-socket to see the running gateway.')).toBeInTheDocument();
   });

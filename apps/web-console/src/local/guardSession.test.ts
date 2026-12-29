@@ -5,7 +5,7 @@ import { guardSession } from './guardSession';
 
 const ID = '00000000-0000-4000-8000-00000000000a';
 
-/** Every U3 call with its arguments: each must be guarded (Task 7 I4), live traffic (U3c) included. */
+/** Every U3 call with its arguments: each must be guarded, live traffic (U3c) included. */
 const CALLS: Array<[keyof ConsoleApi, (api: ConsoleApi) => Promise<unknown>]> = [
   ['getDiff', (api) => api.getDiff()],
   ['getRuntime', (api) => api.getRuntime()],

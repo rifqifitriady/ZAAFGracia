@@ -125,7 +125,7 @@ describe('Configuration page', () => {
     expect(rollBack).toHaveAccessibleDescription('The gateway admin socket is not answering.');
   });
 
-  it('without --admin-socket the History tab says so and does not ask (Task 9 I2)', async () => {
+  it('without --admin-socket the History tab says so and does not ask', async () => {
     const api = fakeApi({
       getHistory: vi.fn(async () => Promise.reject(new ApiError(409, 'apply_not_configured', 'x', {}))),
     });
@@ -146,7 +146,7 @@ describe('Configuration page', () => {
     expect(within(panel).queryByText('The history could not be loaded.')).toBeNull();
   });
 
-  it('Close while checking leaves "Outcome unknown" with the operation id, and Check again says what it found (Task 9 I1, M4)', async () => {
+  it('Close while checking leaves "Outcome unknown" with the operation id, and Check again says what it found', async () => {
     const api = applyApi({
       apply: vi.fn(async () => Promise.reject(new NoAnswer())),
       getApplyOperation: vi.fn(async () => Promise.reject(new ApiError(409, 'apply_in_progress', 'x', {}))),
@@ -174,7 +174,7 @@ describe('Configuration page', () => {
     expect(api.getApplyOperation).toHaveBeenLastCalledWith(id);
   });
 
-  it('says the changes could not be loaded as the Apply reason, and loads them again (Task 9 M3)', async () => {
+  it('says the changes could not be loaded as the Apply reason, and loads them again', async () => {
     const getDiff = vi.fn(async () => Promise.reject(new NoAnswer()));
     const api = applyApi({ getDiff });
     const { user } = renderApp('/configuration', api);
@@ -193,7 +193,7 @@ describe('Configuration page', () => {
     expect(await within(review).findByRole('table', { name: 'Routes' })).toBeInTheDocument();
   });
 
-  it('shows who applied each revision and how it ended, from the audit log (Task 9 M6)', async () => {
+  it('shows who applied each revision and how it ended, from the audit log', async () => {
     const api = applyApi({
       getHistory: vi.fn(async () => HISTORY),
       getActivity: vi.fn(async () => ({

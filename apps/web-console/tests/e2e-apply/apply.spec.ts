@@ -240,7 +240,7 @@ test('the first sign-in forces a password change before anything else', async ({
   await page.getByRole('button', { name: 'Change password' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Overview' })).toBeVisible();
   await expect(page.getByText('Gateway ready')).toBeVisible();
-  // Apply mode: the context line never says "gateway not running" next to "Gateway ready" (final review I4).
+  // Apply mode: the context line never says "gateway not running" next to "Gateway ready".
   await expect(page.getByText('Local console · source: file · apply through the admin socket')).toBeVisible();
   await expect(page.getByText(/gateway not running/i)).toHaveCount(0);
 });

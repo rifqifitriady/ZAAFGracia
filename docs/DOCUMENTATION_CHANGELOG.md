@@ -6,6 +6,16 @@
 - `deploy/Dockerfile.controller` membawa `gatewayd` (konteks build bernama `gatewayd`) dan inti distributor; `controller.yml` membangun `gatewayd`, memasang inti dari sibling dan menyaring jalur Rust dan inti. Lock `requirements.lock` dan `requirements-runtime.lock` diperbarui (`cryptography`, `grpcio`, `protobuf`, `cffi`, `pycparser`; 13 pin runtime, 20 pin pengembangan) dan `tests/test_pins.py` menjaga pin inti sama dengan pin controller. Runbook baru `docs/runbooks/kubernetes.md`; OPERATIONS, PROJECT_STRUCTURE, README controller, README contoh dan IMPLEMENTATION_PLAN diselaraskan; jumlah nama kapabilitas node managed di OPERATIONS dikoreksi dari 23 menjadi 24.
 - Status bukti: seluruh test controller dan seluruh test Rust lulus di macOS terhadap fake API server dan `gatewayd` nyata; lihat `docs/evidence/kubernetes-k1c/README.md`. Belum dijalankan: CI Linux, build dan pemindaian image, API server Kubernetes nyata dan `kind` (K1d). Tidak ada uji beban atau benchmark.
 
+## U5a — Traffic Map: jarak kolom, grup listener dan tabel topologi — 29 Desember 2026
+
+- Jarak antara kolom Clients, Listeners, Gateway dan Routes pada peta kini 120 px dan melebar 8 px per edge di atas empat, sampai 240 px, dihitung per celah dari jumlah edge-nya; jarak ke Upstreams tetap 120 px. Listener digambar di dalam kotak grup berlabel HTTPS, HTTP dan gRPC / HTTP/2, diurutkan menurut alamat.
+- "Topology as a list" diganti tabel "Topology": route di bawah baris judul listener, kolom pencarian dengan hitungan "N of M routes", chip pipeline, bar bobot upstream dan angka live (tanda "—" bila tidak diukur, tidak pernah 0), lalu kartu per upstream. Menyorot atau memfokuskan baris route menyorot jalurnya pada peta (urutan: pointer, lalu fokus keyboard, lalu seleksi); klik memilih route (klik kedua atau Esc melepas); di bawah 900 px tiap route menjadi blok bertumpuk, dan pada mode warna paksa (forced colors) baris terpilih dan baris yang menyala ditandai dengan warna sistem.
+- Diselaraskan: `docs/ui/REDESIGN_2026-12.md` (bagian 9) dan `docs/IMPLEMENTATION_PLAN.md` (kotak U5a).
+
+## Rancangan U5 — Traffic Map — 29 Desember 2026
+
+- Rancangan baru `docs/design/specs/2026-12-29-traffic-map-design.md`: jarak kolom dan grup listener pada peta, tabel topologi menggantikan daftar bertingkat, grafik beban trafik hari × jam (rata-rata 35 hari) dari riwayat per jam di console lokal, field `clients` pada route dan kelas client teramati dari User-Agent. `docs/IMPLEMENTATION_PLAN.md` mendapat bagian U5 dengan empat kotak.
+
 ## CI: pemindaian image gateway mingguan — 28 Desember 2026
 
 - Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.

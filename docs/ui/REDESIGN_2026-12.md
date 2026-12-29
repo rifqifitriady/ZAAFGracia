@@ -116,7 +116,7 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 - **Validate and Explain in example mode** share one visible reason, "Requires local console (U2)", which is each button's accessible description. Apply keeps its own, "Requires runtime apply (U3)".
 - **Find in draft** is new. It searches IDs, hostnames, paths, endpoint addresses and policy kinds in the draft and opens the route, upstream or policy. It reads only the draft that is already loaded.
 
-## 8. Verification (13 December 2026, after the review fixes and the follow-up)
+## 8. Verification (13 December 2026, after the late fixes and the follow-up)
 
 Checked here, on the final commit:
 
@@ -129,7 +129,7 @@ Checked here, on the final commit:
 - Contrast: computed from the token values, listed in §2. White text on the inverted method chip: 4.70:1. Traffic map nodes: white on `sidebar-bottom` 14.27:1, `sidebar-muted` on it 8.95:1; edges and edge labels in `muted` on white 6.32:1.
 - DT Flow is the computed UI font when installed (existing font test).
 
-Review fixes folded in (final review of `a6f7630`): the draft bar wraps by its own width; KPI cards lay out by their own width (container query, stacked below 200 px); the overflow clip is gone; control boundaries use `control-border`; the overview panels and list filters have tests. Backlog items done: Find in draft is lazy-loaded; the routes table region is "API Routes table"; dead styles and strings removed; masks use `black`; ExplainPage re-indented; filters render no empty list.
+Late fixes folded in (on top of `a6f7630`): the draft bar wraps by its own width; KPI cards lay out by their own width (container query, stacked below 200 px); the overflow clip is gone; control boundaries use `control-border`; the overview panels and list filters have tests. Backlog items done: Find in draft is lazy-loaded; the routes table region is "API Routes table"; dead styles and strings removed; masks use `black`; ExplainPage re-indented; filters render no empty list.
 
 Not verified here: Safari and Firefox (`mask`, `:has()`, container queries, SVG `paint-order`), a physical phone, real screen readers, Windows scrollbars (a classic scrollbar in a long sidebar can leave a small gap by the active tab), print.
 
@@ -142,7 +142,7 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 | Column | What it shows | Source |
 |---|---|---|
 | Clients | One pill | — |
-| Listeners | Transport (`HTTP/1.1`, `HTTP · h2c`, `HTTPS · HTTP/1.1`, `HTTPS · h2`), ID and address, and stream chips only where they apply | `listeners[]`; stream rules below |
+| Listeners | Transport (`HTTP/1.1`, `HTTP · h2c`, `HTTPS · HTTP/1.1`, `HTTPS · h2`), ID and address, and stream chips only where they apply, drawn inside labelled group boxes (HTTPS, HTTP, gRPC / HTTP/2; sorted by address inside a group) | `listeners[]`; stream rules below |
 | Gateway | The ZAAF Gracia logo mark | — |
 | Routes | Route ID, first host and match, and pipeline chips in the gateway's order: JWT, Rate limit, Lua (×n) | `routes[]`, `policy_ids`, `plugin_ids`; order from the V4/V5 spec ("route → JWT → local rate limit → Lua `before_upstream`") |
 | Load balancing | One edge per backend reference, labelled "weight N · share" | `action.backend_refs` |
@@ -156,7 +156,9 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 **Rendering.** SVG built by a small layout function (`src/traffic/layout.ts`); no graph library was added.
 - Columns are stacked and centred, and edges are horizontal S-curves.
 - On narrow workspaces (the 1200 px rail band, tablets) the drawing scrolls sideways inside its own labelled region; the page itself never overflows.
-- On phones (< 768 px) the list view is the whole map.
+- On phones (< 768 px) the table is the whole map.
+- Column gaps are 120 px between Clients, Listeners, Gateway and Routes, and widen by 8 px per edge over four, up to 240 px, each gap from its own edge count. The gap to the upstreams stays 120 px.
+- The text alternative is a table named "Topology": routes under listener header rows, with a search box, a "N of M routes" count, pipeline chips, weight bars and live numbers, then a card per upstream. Hovering or focusing a route row lights its path on the map; clicking the row selects it and keeps the highlight until a second click or Esc. Below 900 px each route becomes a stacked block.
 
 **Links and keyboard.**
 - Route nodes link to the routes inspector, and service headers to the upstream editor.
@@ -164,11 +166,15 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 - The descriptive text over a node is outside the link, hidden from assistive tech and from pointer events.
 - Focus draws a primary ring around the node. Listener, gateway and instance shapes are not interactive and are hidden from assistive tech.
 
-**Text alternative.** "Topology as a list" gives the same topology as nested lists:
-- each listener, with its transport, its stream kinds and its routes (host, methods, match, pipeline with policy IDs, and where it sends traffic, with weights);
-- then each upstream, with its TLS/SNI, the routes that use it and its instances.
+**Text alternative.** The "Topology" table gives the same topology as text:
+- each listener is a header row with its ID, group chip, address, transport, stream kinds and route count, in the order of the group boxes; under it, one row per route (host, every method, every match path, pipeline chips with policy IDs in the tooltip and as hidden text for screen readers, where it sends traffic with weight bars and shares, and its live numbers; "—" when nothing is measured, never 0);
+- then one card per upstream, with its TLS/SNI, the routes that use it and its instances.
 
-Routes on a listener that is not in the draft are listed under that listener's ID.
+Routes on a listener that is not in the draft sit under an "Unknown listener X" header row.
+
+**Highlight precedence.** When several things point at a route, pointer hover wins, then keyboard focus, then the selection. A focused node that the highlight would dim stays at full strength.
+
+**Forced colours.** The selected row gets a thick start border in the system `Highlight` colour and a lit or hovered row a dashed `CanvasText` outline, because shadows and backgrounds are dropped.
 
 **Live traffic.**
 - `TrafficMetrics` (optional `requestsPerSecond`, `errorRate`, `p95LatencyMs`) and `TrafficFeed` (per route and per upstream, with `observedAt` and `windowSeconds`) are the typed shape for the future feed.

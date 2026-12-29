@@ -5,12 +5,21 @@ import mark from '../../assets/zaaf-gracia-mark-128.png';
 import { strings } from '../../i18n/strings';
 import { routePath, upstreamEditPath } from '../../paths';
 import { GEOMETRY, type Layout, type LaidNode, type LaidService } from '../../traffic/layout';
-import { formatShare, listenerTransport, serviceTransport, type PipelineStep, type TopoListener, type TopoRoute } from '../../traffic/topology';
+import {
+  formatShare,
+  listenerTransport,
+  serviceTransport,
+  type Highlight,
+  type PipelineStep, type TopoListener, type TopoRoute,
+} from '../../traffic/topology';
 import styles from './TrafficMap.module.css';
 
 const t = strings.traffic;
 
-/** Cuts text to roughly `max` characters; the full text stays in the title and the list view. */
+/** `undefined` without a highlight; otherwise whether the thing is on the highlighted path. */
+const litAttr = (highlight: Highlight | null | undefined, on: boolean) => (highlight ? String(on) : undefined);
+
+/** Cuts text to roughly `max` characters; the full text stays in the title and the table. */
 function fit(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}…`;
 }
@@ -70,10 +79,10 @@ function hostLine(route: TopoRoute): string {
   return `${host}${more} · ${route.match}`;
 }
 
-function ListenerNode({ node }: { node: LaidNode<TopoListener> }) {
+function ListenerNode({ node, lit }: { node: LaidNode<TopoListener>; lit?: string }) {
   const { item: listener, w, h } = node;
   return (
-    <g transform={`translate(${node.x} ${node.y})`}>
+    <g transform={`translate(${node.x} ${node.y})`} data-node={`listener:${listener.id}`} data-lit={lit}>
       <title>{`${listener.id}: ${listenerTransport(listener)} on ${listener.address}`}</title>
       <rect width={w} height={h} rx={22} className={styles.node} />
       <text x={16} y={26} className={styles.nodeTitle}>
@@ -92,11 +101,11 @@ function ListenerNode({ node }: { node: LaidNode<TopoListener> }) {
  * rather than shortened, so the accessible name always contains the visible text); the host line
  * and pipeline chips sit beside it, outside the link.
  */
-function RouteNode({ node }: { node: LaidNode<TopoRoute> }) {
+function RouteNode({ node, lit }: { node: LaidNode<TopoRoute>; lit?: string }) {
   const { item: route, w, h } = node;
   const clip = useId();
   return (
-    <g transform={`translate(${node.x} ${node.y})`}>
+    <g transform={`translate(${node.x} ${node.y})`} data-node={`route:${route.id}`} data-lit={lit}>
       <clipPath id={clip}>
         <rect x={12} y={0} width={w - 24} height={h} />
       </clipPath>
@@ -119,7 +128,7 @@ function RouteNode({ node }: { node: LaidNode<TopoRoute> }) {
 }
 
 /** An upstream group. Its header link is named by the visible title ("Service echo"). */
-function ServiceGroup({ node }: { node: LaidService }) {
+function ServiceGroup({ node, lit }: { node: LaidService; lit?: string }) {
   const { item: service, w, h } = node;
   const clip = useId();
   const detail = service.missing
@@ -133,7 +142,7 @@ function ServiceGroup({ node }: { node: LaidService }) {
     </text>
   );
   return (
-    <g transform={`translate(${node.x} ${node.y})`}>
+    <g transform={`translate(${node.x} ${node.y})`} data-node={`service:${service.id}`} data-lit={lit}>
       <clipPath id={clip}>
         <rect x={12} y={0} width={w - 24} height={GEOMETRY.service.header} />
       </clipPath>
@@ -179,12 +188,20 @@ function ServiceGroup({ node }: { node: LaidService }) {
 
 /**
  * The map itself, drawn in SVG from the layout, at `size` when given (the zoom level of MapCanvas). Routes and upstreams are links to their inspector
- * or editor; every other shape is decoration here, because the list view carries the same facts.
+ * or editor; every other shape is decoration here, because the table carries the same facts.
  */
-export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { width: number; height: number } }) {
+export function TrafficDiagram({
+  layout,
+  size,
+  highlight,
+}: {
+  layout: Layout;
+  size?: { width: number; height: number };
+  highlight?: Highlight | null;
+}) {
   const arrow = useId();
   const { clients, gateway } = layout;
-  const gap = { from: GEOMETRY.route.x + GEOMETRY.route.w, to: GEOMETRY.service.x };
+  const gap = layout.upstreamGap;
   return (
     <svg
       viewBox={`0 0 ${layout.width} ${layout.height}`}
@@ -220,16 +237,33 @@ export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { widt
             className={styles.upstreamBox}
           />
         )}
-
-        {layout.edges.map((edge) => (
-          <path
-            key={edge.id}
-            d={edge.path}
-            className={`${styles.edge} ${edge.metrics ? styles.live : ''}`}
-            strokeWidth={edge.width}
-            markerEnd={`url(#${arrow})`}
-          />
+        {layout.groups.map((group) => (
+          <g key={group.key} transform={`translate(${group.x} ${group.y})`} data-group={group.key}>
+            <rect width={group.w} height={group.h} rx={22} className={styles.listenerGroup} />
+            <text x={16} y={19} className={styles.listenerGroupLabel}>
+              {t.listenerGroup[group.key]}
+            </text>
+          </g>
         ))}
+
+        {layout.edges.map((edge) => {
+          const on = highlight
+            ? edge.routeId !== undefined
+              ? highlight.routes.has(edge.routeId)
+              : edge.listenerId !== undefined && highlight.listeners.has(edge.listenerId)
+            : false;
+          return (
+            <path
+              key={edge.id}
+              d={edge.path}
+              data-edge={edge.id}
+              data-lit={litAttr(highlight, on)}
+              className={`${styles.edge} ${edge.metrics ? styles.live : ''}`}
+              strokeWidth={edge.width}
+              markerEnd={`url(#${arrow})`}
+            />
+          );
+        })}
         {layout.edges.map(
           (edge) =>
             edge.label && (
@@ -262,7 +296,11 @@ export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { widt
         </g>
 
         {layout.listeners.map((node, i) => (
-          <ListenerNode key={`${node.item.id}-${i}`} node={node} />
+          <ListenerNode
+            key={`${node.item.id}-${i}`}
+            node={node}
+            lit={litAttr(highlight, highlight?.listeners.has(node.item.id) ?? false)}
+          />
         ))}
 
         <g transform={`translate(${gateway.x} ${gateway.y})`}>
@@ -278,10 +316,14 @@ export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { widt
       </g>
 
       {layout.routes.map((node, i) => (
-        <RouteNode key={`${node.item.id}-${i}`} node={node} />
+        <RouteNode key={`${node.item.id}-${i}`} node={node} lit={litAttr(highlight, highlight?.routes.has(node.item.id) ?? false)} />
       ))}
       {layout.services.map((node, i) => (
-        <ServiceGroup key={`${node.item.id}-${i}`} node={node} />
+        <ServiceGroup
+          key={`${node.item.id}-${i}`}
+          node={node}
+          lit={litAttr(highlight, highlight?.backends.has(node.item.id) ?? false)}
+        />
       ))}
     </svg>
   );

@@ -154,7 +154,7 @@ fn weights_are_renormalised_over_backends_with_a_usable_endpoint() {
 }
 
 /// Picks per backend over `n` requests, every backend with passive health
-/// and those in `down` ejected (review I1: two or more skipped).
+/// and those in `down` ejected (two or more are skipped).
 fn shares(refs: &[(&str, u64)], down: &[&str], n: usize) -> Vec<usize> {
     let backends = refs
         .iter()

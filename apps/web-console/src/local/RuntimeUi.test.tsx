@@ -36,7 +36,7 @@ describe('runtime state in the console', () => {
     expect(screen.queryByText('Gateway not running')).toBeNull();
   });
 
-  it('never says "gateway not running" in apply mode, before or after the first runtime answer (final review I4)', async () => {
+  it('never says "gateway not running" in apply mode, before or after the first runtime answer', async () => {
     const api = applyApi();
     let answer: (response: RuntimeResponse) => void = () => {};
     api.getRuntime.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
@@ -99,7 +99,7 @@ describe('runtime state in the console', () => {
     ['brand_new_reason', 'Apply is not available right now.'],
     ['live_dir_unavailable', 'The live configuration directory is not available.'],
     ['live_file_bind_mounted', 'The live file is a bind mount and cannot be replaced.'],
-  ])('describes a disabled Apply for the reason %s neutrally, never as "Apply failed." (Task 8 I2)', async (reason, copy) => {
+  ])('describes a disabled Apply for the reason %s neutrally, never as "Apply failed."', async (reason, copy) => {
     const api = applyApi();
     api.getRuntime.mockResolvedValue(runtimeResponse({}, { enabled: false, reason }));
     renderApp('/', api);
@@ -171,7 +171,7 @@ describe('runtime state in the console', () => {
   });
 });
 
-describe('runtime state when answers are missing or old (Task 8 M3, M6, M7)', () => {
+describe('runtime state when answers are missing or old', () => {
   it('a 401 on the runtime request returns to sign-in through the session guard', async () => {
     const api = applyApi();
     api.getRuntime.mockRejectedValue(new ApiError(401, 'unauthenticated', 'Sign in to use the console.', {}));
@@ -249,8 +249,8 @@ describe('runtime state when answers are missing or old (Task 8 M3, M6, M7)', ()
   });
 });
 
-describe('runtime answers of the U3a server (Task 5 B, D)', () => {
-  it('says why an adopt was refused in Adopt terms: a 412 is the applied seq, not the draft (B2)', async () => {
+describe('runtime answers of the U3a server', () => {
+  it('says why an adopt was refused in Adopt terms: a 412 is the applied seq, not the draft', async () => {
     const api = applyApi({ drift: true, in_sync: false });
     api.adoptLive.mockRejectedValue(new ApiError(412, 'version_conflict', 'x', {}));
     const { user } = renderApp('/', api);
@@ -265,7 +265,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
     ['operation_conflict', 409, /already used for another kind of operation/],
     ['applied_state_invalid', 500, /adopting cannot fix that/],
     ['brand_new', 409, /refused to adopt the live file \(brand_new\)/],
-  ])('has Adopt copy for %s, never "Apply failed." (B2)', async (code, status, copy) => {
+  ])('has Adopt copy for %s, never "Apply failed."', async (code, status, copy) => {
     const api = applyApi({ drift: true, in_sync: false });
     api.adoptLive.mockRejectedValue(new ApiError(status, code, 'x', {}));
     const { user } = renderApp('/', api);
@@ -275,7 +275,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
     expect(alert).not.toHaveTextContent('Apply failed.');
   });
 
-  it('announces the warnings of a successful adopt (B1)', async () => {
+  it('announces the warnings of a successful adopt', async () => {
     const api = applyApi({ drift: true, in_sync: false });
     api.adoptLive.mockImplementation(async (_seq, id) => ({
       operation_id: id,
@@ -292,14 +292,14 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
     expect(notice.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
   });
 
-  it('does not offer Adopt when applied.json cannot be read (B3, D2)', async () => {
+  it('does not offer Adopt when applied.json cannot be read', async () => {
     renderApp('/', applyApi({ drift: true, in_sync: false }, { applied: null }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('The console cannot read what it last applied (applied.json)');
     expect(within(alert).queryByRole('button', { name: 'Adopt live file' })).toBeNull();
   });
 
-  it('shows no drift or file-ahead banner while an operation runs, and says why Apply waits (D5)', async () => {
+  it('shows no drift or file-ahead banner while an operation runs, and says why Apply waits', async () => {
     const api = applyApi({ drift: true, file_ahead_of_runtime: true, apply_in_progress: true });
     api.getRuntime.mockResolvedValue({
       ...runtimeResponse({ flags: { ...runtimeResponse().runtime!.flags, drift: true, file_ahead_of_runtime: true, apply_in_progress: true } }),
@@ -313,7 +313,7 @@ describe('runtime answers of the U3a server (Task 5 B, D)', () => {
     expect(screen.queryByText(FILE_AHEAD)).toBeNull();
   });
 
-  it('keeps "Gateway restarted" after the one snapshot that reported it (D4)', async () => {
+  it('keeps "Gateway restarted" after the one snapshot that reported it', async () => {
     const api = applyApi({}, { restarted: true });
     renderApp('/gateways', api);
     expect(await screen.findByText('Gateway restarted')).toBeInTheDocument();

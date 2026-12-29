@@ -146,7 +146,7 @@ def test_good_oidc_urls_are_accepted(files: dict[str, Path], url: str) -> None:
     assert parse_settings(config(files, oidc=oidc)).oidc.discovery_url == url
 
 
-# --- bad values are ConfigError (exit 2), never a TypeError or ValueError (M1) -------------------
+# --- bad values are ConfigError (exit 2), never a TypeError or ValueError -------------------
 
 JUNK = [5, 1.5, True, [], [[1]], [["RS256"]], {"a": 1}]
 LEAF_KEYS = [
