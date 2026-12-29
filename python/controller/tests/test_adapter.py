@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
-from uuid import UUID
 
 from gateway_controller.adapter import (
+    ADDRESSES_UNSUPPORTED,
+    FIELD_UNSUPPORTED,
     CERTIFICATE_INVALID,
     CERTIFICATE_REF_NOT_PERMITTED,
     CERTIFICATE_REF_UNSUPPORTED,
@@ -20,6 +24,7 @@ from gateway_controller.adapter import (
     REASON_UNSUPPORTED_ADDRESS,
     REASON_UNSUPPORTED_FIELD,
     SECRET_FORBIDDEN,
+    TOO_MANY_LISTENERS,
     SecretRefs,
     adapt,
     canonical,
@@ -242,10 +247,99 @@ def test_every_gateway_level_reason_is_one_the_gateway_api_defines() -> None:
     standard = {"Accepted", "ListenersNotValid", "UnsupportedAddress", "InvalidParameters", "Pending"}
     assert {REASON_LISTENERS_NOT_VALID, REASON_UNSUPPORTED_ADDRESS, REASON_UNSUPPORTED_FIELD} <= standard
     refused = run(gateway(http(), extra=("infrastructure",)))
-    assert refused.message() == "field_unsupported", "the detail is in the message, not in a reason of our own"
+    assert refused.message() == FIELD_UNSUPPORTED, "the detail is in the message, not in a reason of our own"
 
 
 def test_an_untouched_secret_that_no_listener_uses_is_not_listed() -> None:
     result = run(gateway(http()), secrets=READY, tls_secrets=["public-tls"])
     assert result.accepted and result.secret_names == ()
     assert "secret_bundle" not in result.required
+
+
+def test_a_secret_state_that_is_not_a_fixed_code_is_never_repeated() -> None:
+    value = "-----" + "BEGIN " + "PRIVATE KEY" + "-----" + "\nQUJDREVGRw=="
+    result = run(gateway(http(), https()), secrets={"public-tls": value})
+    assert not result.accepted and result.reason == REASON_LISTENERS_NOT_VALID
+    assert [(p.listener, p.code) for p in result.problems] == [("https", CERTIFICATE_INVALID)]
+    assert result.message() == "listener https: certificate_invalid"
+    assert "BEGIN" not in result.message() and "QUJD" not in result.message()
+    assert all("BEGIN" not in p.code and "QUJD" not in p.code for p in result.problems)
+
+
+def test_the_gateway_level_detail_codes_are_named() -> None:
+    assert run(gateway(http(), addresses=True)).message() == ADDRESSES_UNSUPPORTED
+    assert run(gateway(http(), extra=("infrastructure",))).message() == FIELD_UNSUPPORTED
+
+
+def test_more_listeners_than_the_limit_name_their_own_code() -> None:
+    result = run(gateway(*[http(f"l{i}") for i in range(3)], count=65))
+    assert [(p.listener, p.code) for p in result.problems] == [("", TOO_MANY_LISTENERS)]
+
+
+def test_a_hostile_listener_name_is_refused_and_never_printed() -> None:
+    result = run(gateway(http("Bad\nName; secret")), tls_secrets=[])
+    assert [p.code for p in result.problems] == [LISTENER_NAME_INVALID]
+    assert result.message() == "listener ?: listener_name_invalid"
+
+
+def test_an_empty_tls_mode_means_terminate() -> None:
+    assert run(gateway(https(mode=""))).accepted
+
+
+def test_an_https_listener_without_a_tls_block_is_refused() -> None:
+    result = run(gateway({"name": "https", "port": 443, "protocol": "HTTPS"}))
+    assert [(p.listener, p.code) for p in result.problems] == [("https", CERTIFICATE_REF_UNSUPPORTED)]
+
+
+def test_a_secret_shared_by_two_listeners_is_listed_once() -> None:
+    listeners = [{"gateway_listener": "https", "address": "0.0.0.0:8443"}, {"gateway_listener": "alt", "address": "0.0.0.0:9443"}]
+    result = run(gateway(https(), https("alt")), listeners=listeners)
+    assert result.accepted and result.secret_names == ("public-tls",)
+    assert result.required.count("secret_bundle") == 1
+
+
+def test_the_secret_names_come_back_sorted_whatever_the_listener_order() -> None:
+    listeners = [{"gateway_listener": "b", "address": "0.0.0.0:8443"}, {"gateway_listener": "a", "address": "0.0.0.0:9443"}]
+    secrets = {"public-tls": SecretRefs("s-1-crt", "s-1-key"), "alpha-tls": SecretRefs("s-2-crt", "s-2-key")}
+    result = run(
+        gateway(https("b", ref={"name": "public-tls"}), https("a", ref={"name": "alpha-tls"})),
+        secrets=secrets,
+        listeners=listeners,
+        tls_secrets=["public-tls", "alpha-tls"],
+    )
+    assert result.accepted and result.secret_names == ("alpha-tls", "public-tls")
+
+
+def test_the_mapping_decides_http2_on_an_https_listener() -> None:
+    result = run(gateway(https()), listeners=[{"gateway_listener": "https", "address": "0.0.0.0:8443"}])
+    assert result.document is not None
+    assert result.document["spec"]["listeners"][0]["http2"] is False
+
+
+_PROCESS_SCRIPT = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+import test_adapter as t
+r = t.run(t.gateway(t.http("beta"), t.http("alpha"), t.https()), listeners=[
+    {"gateway_listener": "beta", "address": "0.0.0.0:8081"},
+    {"gateway_listener": "alpha", "address": "0.0.0.0:8080"},
+    {"gateway_listener": "https", "address": "0.0.0.0:8443", "http2": True},
+])
+assert r.accepted
+sys.stdout.write(r.sha256 + " " + r.content.decode())
+"""
+
+
+def test_two_processes_with_different_hash_seeds_build_the_same_bytes() -> None:
+    here = Path(__file__).resolve().parent
+    outputs = []
+    for seed in ("0", "12345"):
+        done = subprocess.run(
+            [sys.executable, "-c", _PROCESS_SCRIPT, str(here.parent / "src"), str(here)],
+            env={"PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        outputs.append(done.stdout)
+    assert outputs[0] == outputs[1] and len(outputs[0].split(" ", 1)[0]) == 64

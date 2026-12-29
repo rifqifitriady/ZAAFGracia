@@ -17,7 +17,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from gateway_controller.settings import DNS_LABEL_RE, MAX_LISTENERS_PER_SET, SetConfig, Settings
@@ -45,6 +45,8 @@ LISTENER_UNMAPPED = "listener_unmapped"
 LISTENER_NAME_INVALID = "listener_name_invalid"
 LISTENER_PROTOCOL_UNSUPPORTED = "listener_protocol_unsupported"
 TOO_MANY_LISTENERS = "too_many_listeners"
+ADDRESSES_UNSUPPORTED = "addresses_unsupported"  # Gateway level: `spec.addresses` is set
+FIELD_UNSUPPORTED = "field_unsupported"  # Gateway level: a field the source does not carry
 LISTENER_CODES = (
     CERTIFICATE_REF_UNSUPPORTED,
     CERTIFICATE_REF_NOT_PERMITTED,
@@ -69,7 +71,9 @@ class SecretRefs:
 
 
 # What the TLS Secret reader knows about a name in `tls_secrets`: its ids, or the fixed code it failed with.
-SecretState = SecretRefs | str
+SecretState = SecretRefs | Literal["certificate_invalid", "secret_forbidden"]
+# The only codes a Secret may fail with; any other text from a reader is never repeated in a message.
+SECRET_CODES = (CERTIFICATE_INVALID, SECRET_FORBIDDEN)
 
 
 @dataclass(frozen=True)
@@ -154,9 +158,9 @@ def adapt(settings: Settings, entry: SetConfig, set_id: UUID, gateway: Mapping[s
     problems: list[Problem] = []
     reason = REASON_LISTENERS_NOT_VALID
     if spec.get("addresses"):
-        return _refused(REASON_UNSUPPORTED_ADDRESS, [Problem("", "addresses_unsupported")])
+        return _refused(REASON_UNSUPPORTED_ADDRESS, [Problem("", ADDRESSES_UNSUPPORTED)])
     if spec.get("extra_fields"):
-        return _refused(REASON_UNSUPPORTED_FIELD, [Problem("", "field_unsupported")])
+        return _refused(REASON_UNSUPPORTED_FIELD, [Problem("", FIELD_UNSUPPORTED)])
     gateway_listeners = spec.get("listeners", [])
     if spec.get("listener_count", len(gateway_listeners)) > MAX_LISTENERS_PER_SET or not gateway_listeners:
         return _refused(REASON_LISTENERS_NOT_VALID, [Problem("", TOO_MANY_LISTENERS if gateway_listeners else LISTENER_UNMAPPED)])
@@ -256,7 +260,7 @@ def _listener(
     if state is None:
         return CERTIFICATE_INVALID
     if isinstance(state, str):
-        return state
+        return state if state in SECRET_CODES else CERTIFICATE_INVALID
     return {
         "id": native_id,
         "address": mapped.address,
