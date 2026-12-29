@@ -900,7 +900,8 @@ export const strings = {
     liveP95: (value: string, capped: boolean) => `p95 ${capped ? '≥ ' : ''}${value} ms`,
     listenerRate: (value: string) => `${value} req/s total`,
     instances: 'Instances',
-    usedBy: (routes: string) => `Used by ${routes}`,
+    usedBy: 'Used by',
+    upstreamsTitle: 'Upstreams',
     plannedTitle: 'Planned capabilities',
     plannedIntro: 'Not available yet, so never drawn on the map. Each names the task that adds it.',
     planned: [

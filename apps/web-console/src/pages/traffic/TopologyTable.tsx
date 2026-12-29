@@ -19,6 +19,7 @@ import {
 } from '../../traffic/topology';
 import { Badge, type BadgeTone } from '../../ui/Badge';
 import styles from './TopologyTable.module.css';
+import { UpstreamCards } from './UpstreamCards';
 
 const t = strings.traffic;
 
@@ -238,6 +239,7 @@ export function TopologyTable({ topology, feed }: { topology: Topology; feed?: T
           </table>
         </div>
       )}
+      {topology.services.length > 0 && <UpstreamCards services={topology.services} feed={feed} />}
     </section>
   );
 }

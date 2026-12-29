@@ -55,6 +55,7 @@ describe('Traffic map', () => {
     expect(row).toHaveTextContent('20 req/s');
     expect(row).toHaveTextContent('4% 5xx');
     expect(row).toHaveTextContent('p95 19.4 ms');
+    expect(within(list).getByText('Live: 19.2 req/s · 2% errors · 5% 4xx · 10% upstream failures · p95 9.7 ms')).toBeInTheDocument();
   });
 
   it('keeps the notice in local mode and says why live traffic is missing', async () => {
@@ -88,7 +89,8 @@ describe('Traffic map', () => {
     expect(within(list).getByTitle('JWT: login')).toBeInTheDocument();
     expect(within(list).getByTitle('Lua: add-header')).toBeInTheDocument();
     expect(within(list).getByText('Unknown listener gone')).toBeInTheDocument();
-    expect(within(list).getByRole('link', { name: 'legacy' })).toHaveAttribute('href', '/routes/legacy');
+    expect(within(within(list).getByRole('table')).getByRole('link', { name: 'legacy' })).toHaveAttribute('href', '/routes/legacy');
+    expect(within(list).getByText('Not used by any route')).toBeInTheDocument();
   });
 
   it('names Lua and Python plugins in the pipeline chips', () => {
@@ -115,6 +117,7 @@ describe('Traffic map', () => {
     }
     const list = screen.getByRole('region', { name: 'Topology' });
     for (const listener of draft.spec.listeners) expect(within(list).getAllByText(listener.id).length).toBeGreaterThanOrEqual(1);
+    expect(within(list).getAllByText('Not used by any route')).toHaveLength(1);
     expect(diagram).toHaveAttribute('tabindex', '0');
   });
 

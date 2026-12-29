@@ -190,8 +190,9 @@ describe('TopologyTable', () => {
   it('lists every listener and route of the demonstration configuration', () => {
     const demo = loadDemoConfig();
     show(demo);
+    const table = within(screen.getByRole('table'));
     for (const route of demo.spec.routes) {
-      expect(screen.getByRole('link', { name: route.id })).toHaveAttribute('href', `/routes/${route.id}`);
+      expect(table.getByRole('link', { name: route.id })).toHaveAttribute('href', `/routes/${route.id}`);
     }
     expect(screen.getByRole('status')).toHaveTextContent(`${demo.spec.routes.length} of ${demo.spec.routes.length} routes`);
   });
