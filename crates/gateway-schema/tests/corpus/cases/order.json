@@ -1,0 +1,65 @@
+[
+  {
+    "description": "the type check comes before enum, enum before const",
+    "schema": { "type": "string", "enum": ["abc"], "const": "abc", "minLength": 5 },
+    "tests": [
+      { "description": "wrong type", "instance": 7, "expect": { "keyword": "type", "pointer": "" } },
+      { "description": "not in the enum", "instance": "xyz", "expect": { "keyword": "enum", "pointer": "" } },
+      { "description": "passes both, then the bound", "instance": "abc", "expect": { "keyword": "minLength", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "each bound family applies to its own kind of value",
+    "schema": { "minLength": 5, "minimum": 5, "minItems": 5, "minProperties": 5 },
+    "tests": [
+      { "description": "a string violates minLength", "instance": "abc", "expect": { "keyword": "minLength", "pointer": "" } },
+      { "description": "a number", "instance": 3, "expect": { "keyword": "minimum", "pointer": "" } },
+      { "description": "an array", "instance": [1], "expect": { "keyword": "minItems", "pointer": "" } },
+      { "description": "an object", "instance": { "a": 1 }, "expect": { "keyword": "minProperties", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "minimum before exclusiveMinimum, maximum before exclusiveMaximum",
+    "schema": { "minimum": 5, "exclusiveMinimum": 9, "maximum": 20, "exclusiveMaximum": 15 },
+    "tests": [
+      { "description": "below both lower bounds", "instance": 3, "expect": { "keyword": "minimum", "pointer": "" } },
+      { "description": "only the exclusive lower bound", "instance": 7, "expect": { "keyword": "exclusiveMinimum", "pointer": "" } },
+      { "description": "inside", "instance": 12, "expect": "valid" },
+      { "description": "only the exclusive upper bound", "instance": 17, "expect": { "keyword": "exclusiveMaximum", "pointer": "" } },
+      { "description": "above both upper bounds", "instance": 25, "expect": { "keyword": "maximum", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "bounds before required before properties before additionalProperties",
+    "schema": { "minProperties": 2, "required": ["a"], "properties": { "b": false }, "additionalProperties": false },
+    "tests": [
+      { "description": "too few members", "instance": { "b": 1 }, "expect": { "keyword": "minProperties", "pointer": "" } },
+      { "description": "a missing", "instance": { "b": 1, "c": 2 }, "expect": { "keyword": "required", "pointer": "" } },
+      { "description": "b is false", "instance": { "a": 1, "b": 1 }, "expect": { "keyword": "false", "pointer": "/b" } },
+      { "description": "c is additional", "instance": { "a": 1, "c": 1 }, "expect": { "keyword": "additionalProperties", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "properties before additionalProperties before items before the combinators",
+    "schema": { "properties": { "b": false }, "additionalProperties": false, "allOf": [false] },
+    "tests": [
+      { "description": "b", "instance": { "b": 1 }, "expect": { "keyword": "false", "pointer": "/b" } },
+      { "description": "c", "instance": { "c": 1 }, "expect": { "keyword": "additionalProperties", "pointer": "" } },
+      { "description": "valid members, so the combinator", "instance": {}, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "allOf before anyOf before oneOf",
+    "schema": { "allOf": [false], "anyOf": [false], "oneOf": [false] },
+    "tests": [
+      { "description": "anything", "instance": 1, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "anyOf before oneOf",
+    "schema": { "anyOf": [false], "oneOf": [false] },
+    "tests": [
+      { "description": "anything", "instance": 1, "expect": { "keyword": "anyOf", "pointer": "" } }
+    ]
+  }
+]
