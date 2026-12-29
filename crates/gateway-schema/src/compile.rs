@@ -1,0 +1,630 @@
+//! The subset checker: turns a schema document into an immutable `CompiledSchema`, or into the
+//! list of reasons it cannot (section 5.2 and 5.3 of the E5 design).
+
+use std::collections::BTreeSet;
+use std::io;
+
+use serde_json::{Map, Value};
+
+use crate::limits;
+use crate::pointer::{push_index, push_segment};
+use crate::problem::{Note, NoteCode, SchemaCode, SchemaProblem};
+use crate::text::sanitize_text;
+
+/// Index of a node in `CompiledSchema::nodes`.
+pub(crate) type NodeId = u32;
+
+pub(crate) const T_STRING: u8 = 1;
+pub(crate) const T_NUMBER: u8 = 2;
+pub(crate) const T_INTEGER: u8 = 4;
+pub(crate) const T_BOOLEAN: u8 = 8;
+pub(crate) const T_OBJECT: u8 = 16;
+pub(crate) const T_ARRAY: u8 = 32;
+pub(crate) const T_NULL: u8 = 64;
+
+const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// A value allowed in `enum` and `const`: scalars and `null` only. Numbers compare as 64-bit
+/// floats, so `1` and `1.0` are equal.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Scalar {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(Box<str>),
+}
+
+// The validator that reads the value of `Bool` arrives in the next task.
+#[expect(dead_code)]
+#[derive(Debug)]
+pub(crate) enum Node {
+    /// The boolean schemas `true` and `false`.
+    Bool(bool),
+    Schema(Box<SchemaNode>),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SchemaNode {
+    /// Bit set of `T_*`; 0 means no `type` keyword.
+    pub types: u8,
+    pub enum_values: Option<Vec<Scalar>>,
+    pub const_value: Option<Scalar>,
+    pub min_length: Option<u64>,
+    pub max_length: Option<u64>,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub exclusive_minimum: Option<f64>,
+    pub exclusive_maximum: Option<f64>,
+    pub min_items: Option<u64>,
+    pub max_items: Option<u64>,
+    pub min_properties: Option<u64>,
+    pub max_properties: Option<u64>,
+    /// Sorted by name.
+    pub required: Vec<Box<str>>,
+    /// Sorted by name: the order in which properties are visited.
+    pub properties: Vec<(Box<str>, NodeId)>,
+    pub additional: Option<NodeId>,
+    pub items: Option<NodeId>,
+    pub all_of: Vec<NodeId>,
+    pub any_of: Vec<NodeId>,
+    pub one_of: Vec<NodeId>,
+}
+
+/// What a compiled schema measures, for reports and for the configuration's own totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stats {
+    /// Compact serialized size of the schema document.
+    pub serialized_bytes: usize,
+    /// Schema nodes after every `$ref` is expanded.
+    pub expanded_nodes: usize,
+    /// Depth of the expanded tree (the root is level 1).
+    pub depth: usize,
+    /// Longest chain of `$ref` hops.
+    pub ref_chain: usize,
+    /// `$ref` occurrences.
+    pub refs: usize,
+    /// `pattern` keywords (each is compiled once).
+    pub patterns: usize,
+    /// Annotation keywords that were accepted and ignored.
+    pub ignored_annotations: usize,
+}
+
+/// A schema that passed the subset check. It is immutable and holds no state, so one value can
+/// be shared by every request.
+// The validator that reads `nodes` and `root` arrives in the next task.
+#[expect(dead_code)]
+#[derive(Debug)]
+pub struct CompiledSchema {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) root: NodeId,
+    stats: Stats,
+}
+
+impl CompiledSchema {
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+}
+
+/// A schema that passed, with what it says that is not enforced.
+#[derive(Debug)]
+pub struct Compiled {
+    pub schema: CompiledSchema,
+    pub notes: Vec<Note>,
+}
+
+/// A schema that did not pass. `problems` is never empty and holds at most
+/// `limits::MAX_PROBLEMS` entries in a fixed order (keys are visited in sorted order);
+/// `truncated` is true when more were found.
+#[derive(Debug)]
+pub struct Rejected {
+    pub problems: Vec<SchemaProblem>,
+    pub notes: Vec<Note>,
+    pub truncated: bool,
+}
+
+/// Checks `schema` against the subset and its caps.
+pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
+    let mut builder = Builder::new();
+    if !schema.is_object() {
+        builder.problem(SchemaCode::Invalid, None);
+        return Err(builder.reject());
+    }
+    if json_depth_exceeds(schema, limits::MAX_SOURCE_JSON_DEPTH) {
+        builder.problem(SchemaCode::LimitExceeded, Some("json_depth"));
+        return Err(builder.reject());
+    }
+    let Some(serialized_bytes) = serialized_len(schema, limits::MAX_SCHEMA_BYTES) else {
+        builder.problem(SchemaCode::LimitExceeded, Some("size"));
+        return Err(builder.reject());
+    };
+    let root = builder.subschema(schema, 1, true);
+    let metrics = if builder.problems.is_empty() {
+        let metrics = builder.metrics(root);
+        builder.check_expansion(&metrics);
+        Some(metrics)
+    } else {
+        None
+    };
+    match metrics {
+        Some(metrics) if builder.problems.is_empty() => {
+            let stats = Stats {
+                serialized_bytes,
+                expanded_nodes: metrics.nodes,
+                depth: metrics.depth,
+                ref_chain: metrics.chain,
+                refs: 0,
+                patterns: 0,
+                ignored_annotations: builder.ignored,
+            };
+            Ok(Compiled {
+                schema: CompiledSchema {
+                    nodes: builder.nodes,
+                    root,
+                    stats,
+                },
+                notes: builder.notes,
+            })
+        }
+        _ => Err(builder.reject()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Metrics {
+    nodes: usize,
+    depth: usize,
+    chain: usize,
+}
+
+struct Builder {
+    nodes: Vec<Node>,
+    problems: Vec<SchemaProblem>,
+    truncated: bool,
+    notes: Vec<Note>,
+    formats_seen: BTreeSet<String>,
+    annotations_seen: BTreeSet<&'static str>,
+    ignored: usize,
+    /// Pointer of the keyword being processed.
+    pointer: String,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            problems: Vec::new(),
+            truncated: false,
+            notes: Vec::new(),
+            formats_seen: BTreeSet::new(),
+            annotations_seen: BTreeSet::new(),
+            ignored: 0,
+            pointer: String::new(),
+        }
+    }
+
+    fn reject(self) -> Rejected {
+        Rejected {
+            problems: self.problems,
+            notes: self.notes,
+            truncated: self.truncated,
+        }
+    }
+
+    fn problem(&mut self, code: SchemaCode, keyword: Option<&str>) {
+        let pointer = self.pointer.clone();
+        self.problem_at(code, pointer, keyword);
+    }
+
+    fn problem_at(&mut self, code: SchemaCode, pointer: String, keyword: Option<&str>) {
+        if self.problems.len() >= limits::MAX_PROBLEMS {
+            self.truncated = true;
+            return;
+        }
+        self.problems.push(SchemaProblem {
+            code,
+            pointer,
+            keyword: keyword.map(|k| sanitize_text(k, limits::MAX_TEXT_BYTES)),
+        });
+    }
+
+    fn push(&mut self, node: Node) -> NodeId {
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(node);
+        id
+    }
+
+    /// A placeholder for a subschema that could not be built, so that the walk can go on and
+    /// report every problem.
+    fn placeholder(&mut self) -> NodeId {
+        self.push(Node::Bool(true))
+    }
+
+    fn subschema(&mut self, value: &Value, depth: usize, root: bool) -> NodeId {
+        if depth > limits::MAX_SCHEMA_DEPTH {
+            self.problem(SchemaCode::LimitExceeded, Some("depth"));
+            return self.placeholder();
+        }
+        match value {
+            Value::Bool(b) => self.push(Node::Bool(*b)),
+            Value::Object(map) => self.object(map, depth, root),
+            _ => {
+                self.problem(SchemaCode::Invalid, None);
+                self.placeholder()
+            }
+        }
+    }
+
+    /// Builds the child at `segment` (a property name or `additionalProperties`-style key).
+    fn child(&mut self, segment: &str, value: &Value, depth: usize) -> NodeId {
+        let mark = self.pointer.len();
+        push_segment(&mut self.pointer, segment);
+        let id = self.subschema(value, depth, false);
+        self.pointer.truncate(mark);
+        id
+    }
+
+    fn object(&mut self, map: &Map<String, Value>, depth: usize, root: bool) -> NodeId {
+        let mut node = SchemaNode::default();
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for key in keys {
+            let mark = self.pointer.len();
+            push_segment(&mut self.pointer, key);
+            self.keyword(&mut node, key, &map[key.as_str()], depth, root);
+            self.pointer.truncate(mark);
+        }
+        self.push(Node::Schema(Box::new(node)))
+    }
+
+    fn keyword(
+        &mut self,
+        node: &mut SchemaNode,
+        key: &str,
+        value: &Value,
+        depth: usize,
+        root: bool,
+    ) {
+        match key {
+            "type" => node.types = self.type_names(value),
+            "enum" => node.enum_values = self.enum_values(value),
+            "const" => node.const_value = self.scalar(value),
+            "minLength" => node.min_length = self.count(value),
+            "maxLength" => node.max_length = self.count(value),
+            "minItems" => node.min_items = self.count(value),
+            "maxItems" => node.max_items = self.count(value),
+            "minProperties" => node.min_properties = self.count(value),
+            "maxProperties" => node.max_properties = self.count(value),
+            "minimum" => node.minimum = self.number(value),
+            "maximum" => node.maximum = self.number(value),
+            "exclusiveMinimum" => node.exclusive_minimum = self.number(value),
+            "exclusiveMaximum" => node.exclusive_maximum = self.number(value),
+            "required" => node.required = self.required(value),
+            "properties" => self.properties(node, value, depth),
+            "additionalProperties" => {
+                let id = self.subschema(value, depth + 1, false);
+                node.additional = Some(id);
+            }
+            "items" => {
+                if value.is_array() {
+                    // The array form of `items` belongs to an older dialect (`prefixItems`).
+                    self.problem(SchemaCode::UnsupportedKeyword, Some("items"));
+                } else {
+                    let id = self.subschema(value, depth + 1, false);
+                    node.items = Some(id);
+                }
+            }
+            "allOf" => node.all_of = self.branches(value, depth, "allOf"),
+            "anyOf" => node.any_of = self.branches(value, depth, "anyOf"),
+            "oneOf" => node.one_of = self.branches(value, depth, "oneOf"),
+            "format" => self.format(value),
+            "discriminator" => self.annotation_note("discriminator"),
+            "readOnly" => self.annotation_note("readOnly"),
+            "writeOnly" => self.annotation_note("writeOnly"),
+            "uniqueItems" => match value {
+                // `false` asserts nothing; `true` is an assertion the subset does not have.
+                Value::Bool(false) => self.ignored += 1,
+                Value::Bool(true) => {
+                    self.problem(SchemaCode::UnsupportedKeyword, Some("uniqueItems"))
+                }
+                _ => self.problem(SchemaCode::Invalid, None),
+            },
+            "$schema" if root => {
+                if value.as_str() != Some(DIALECT) {
+                    self.problem(SchemaCode::Invalid, None);
+                }
+            }
+            "title" | "description" | "$comment" | "deprecated" | "contentMediaType"
+            | "contentEncoding" | "default" | "example" | "examples" => self.ignored += 1,
+            other if other.starts_with("x-") => self.ignored += 1,
+            // Any keyword that is not named in the subset is an assertion we do not know:
+            // assertions are never dropped silently.
+            other => self.problem(SchemaCode::UnsupportedKeyword, Some(other)),
+        }
+    }
+
+    fn type_names(&mut self, value: &Value) -> u8 {
+        let names: Vec<&Value> = match value {
+            Value::String(_) => vec![value],
+            Value::Array(items) if !items.is_empty() && items.len() <= 7 => items.iter().collect(),
+            _ => {
+                self.problem(SchemaCode::Invalid, None);
+                return 0;
+            }
+        };
+        let mut bits = 0u8;
+        for name in names {
+            let bit = match name.as_str() {
+                Some("string") => T_STRING,
+                Some("number") => T_NUMBER,
+                Some("integer") => T_INTEGER,
+                Some("boolean") => T_BOOLEAN,
+                Some("object") => T_OBJECT,
+                Some("array") => T_ARRAY,
+                Some("null") => T_NULL,
+                _ => {
+                    self.problem(SchemaCode::Invalid, None);
+                    return 0;
+                }
+            };
+            if bits & bit != 0 {
+                self.problem(SchemaCode::Invalid, None);
+                return 0;
+            }
+            bits |= bit;
+        }
+        bits
+    }
+
+    fn scalar(&mut self, value: &Value) -> Option<Scalar> {
+        match value {
+            Value::Null => Some(Scalar::Null),
+            Value::Bool(b) => Some(Scalar::Bool(*b)),
+            Value::Number(n) => n.as_f64().map(Scalar::Number),
+            Value::String(s) => Some(Scalar::String(s.as_str().into())),
+            _ => {
+                self.problem(SchemaCode::Invalid, None);
+                None
+            }
+        }
+    }
+
+    fn enum_values(&mut self, value: &Value) -> Option<Vec<Scalar>> {
+        let Value::Array(items) = value else {
+            self.problem(SchemaCode::Invalid, None);
+            return None;
+        };
+        if items.len() > limits::MAX_ENUM_VALUES {
+            self.problem(SchemaCode::LimitExceeded, Some("enum"));
+            return None;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let mark = self.pointer.len();
+            push_index(&mut self.pointer, index);
+            if let Some(scalar) = self.scalar(item) {
+                out.push(scalar);
+            }
+            self.pointer.truncate(mark);
+        }
+        Some(out)
+    }
+
+    /// A non-negative integer (`5` or `5.0`).
+    fn count(&mut self, value: &Value) -> Option<u64> {
+        let count = match value {
+            Value::Number(n) => n.as_u64().or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= 9_007_199_254_740_992.0)
+                    .map(|f| f as u64)
+            }),
+            _ => None,
+        };
+        if count.is_none() {
+            self.problem(SchemaCode::Invalid, None);
+        }
+        count
+    }
+
+    fn number(&mut self, value: &Value) -> Option<f64> {
+        let number = match value {
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        };
+        if number.is_none() {
+            self.problem(SchemaCode::Invalid, None);
+        }
+        number
+    }
+
+    fn required(&mut self, value: &Value) -> Vec<Box<str>> {
+        let Value::Array(items) = value else {
+            self.problem(SchemaCode::Invalid, None);
+            return Vec::new();
+        };
+        if items.len() > limits::MAX_REQUIRED {
+            self.problem(SchemaCode::LimitExceeded, Some("required"));
+            return Vec::new();
+        }
+        let mut names: Vec<Box<str>> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            match item.as_str() {
+                Some(name) => names.push(name.into()),
+                None => {
+                    let mark = self.pointer.len();
+                    push_index(&mut self.pointer, index);
+                    self.problem(SchemaCode::Invalid, None);
+                    self.pointer.truncate(mark);
+                }
+            }
+        }
+        names.sort();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            self.problem(SchemaCode::Invalid, None);
+        }
+        names
+    }
+
+    fn properties(&mut self, node: &mut SchemaNode, value: &Value, depth: usize) {
+        let Value::Object(map) = value else {
+            self.problem(SchemaCode::Invalid, None);
+            return;
+        };
+        if map.len() > limits::MAX_PROPERTIES {
+            self.problem(SchemaCode::LimitExceeded, Some("properties"));
+            return;
+        }
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        for name in names {
+            let id = self.child(name, &map[name.as_str()], depth + 1);
+            node.properties.push((name.as_str().into(), id));
+        }
+    }
+
+    fn branches(&mut self, value: &Value, depth: usize, label: &str) -> Vec<NodeId> {
+        let Value::Array(items) = value else {
+            self.problem(SchemaCode::Invalid, None);
+            return Vec::new();
+        };
+        if items.is_empty() {
+            self.problem(SchemaCode::Invalid, None);
+            return Vec::new();
+        }
+        if items.len() > limits::MAX_BRANCHES {
+            self.problem(SchemaCode::LimitExceeded, Some(label));
+            return Vec::new();
+        }
+        let mut ids = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let mark = self.pointer.len();
+            push_index(&mut self.pointer, index);
+            ids.push(self.subschema(item, depth + 1, false));
+            self.pointer.truncate(mark);
+        }
+        ids
+    }
+
+    fn format(&mut self, value: &Value) {
+        let Some(text) = value.as_str() else {
+            self.problem(SchemaCode::Invalid, None);
+            return;
+        };
+        let text = sanitize_text(text, limits::MAX_TEXT_BYTES);
+        if self.formats_seen.insert(text.clone()) {
+            self.notes.push(Note {
+                code: NoteCode::FormatNotEnforced,
+                pointer: self.pointer.clone(),
+                keyword: "format",
+                value: Some(text),
+            });
+        }
+    }
+
+    fn annotation_note(&mut self, keyword: &'static str) {
+        if self.annotations_seen.insert(keyword) {
+            self.notes.push(Note {
+                code: NoteCode::AnnotationNotEnforced,
+                pointer: self.pointer.clone(),
+                keyword,
+                value: None,
+            });
+        }
+    }
+
+    /// Size of the expanded tree under `id`: nodes, depth and `$ref` chain. All arithmetic
+    /// saturates, so a hostile schema cannot overflow it.
+    fn metrics(&self, id: NodeId) -> Metrics {
+        match &self.nodes[id as usize] {
+            Node::Bool(_) => Metrics {
+                nodes: 1,
+                depth: 1,
+                chain: 0,
+            },
+            Node::Schema(node) => {
+                let mut total = Metrics {
+                    nodes: 1,
+                    depth: 0,
+                    chain: 0,
+                };
+                let children = node
+                    .properties
+                    .iter()
+                    .map(|(_, id)| *id)
+                    .chain(node.additional)
+                    .chain(node.items)
+                    .chain(node.all_of.iter().copied())
+                    .chain(node.any_of.iter().copied())
+                    .chain(node.one_of.iter().copied());
+                for child in children {
+                    let m = self.metrics(child);
+                    total.nodes = total.nodes.saturating_add(m.nodes);
+                    total.depth = total.depth.max(m.depth);
+                    total.chain = total.chain.max(m.chain);
+                }
+                total.depth += 1;
+                total
+            }
+        }
+    }
+
+    fn check_expansion(&mut self, metrics: &Metrics) {
+        self.pointer.clear();
+        if metrics.nodes > limits::MAX_EXPANDED_NODES {
+            self.problem(SchemaCode::LimitExceeded, Some("nodes"));
+        }
+        if metrics.depth > limits::MAX_SCHEMA_DEPTH {
+            self.problem(SchemaCode::LimitExceeded, Some("depth"));
+        }
+        if metrics.chain > limits::MAX_REF_CHAIN {
+            self.problem(SchemaCode::LimitExceeded, Some("ref_chain"));
+        }
+    }
+}
+
+/// True when some array or object in `root` is nested deeper than `max` (the root is level 1).
+/// Iterative, so a hostile document cannot overflow the stack here.
+fn json_depth_exceeds(root: &Value, max: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            Value::Array(items) => {
+                if depth > max {
+                    return true;
+                }
+                stack.extend(items.iter().map(|v| (v, depth + 1)));
+            }
+            Value::Object(map) => {
+                if depth > max {
+                    return true;
+                }
+                stack.extend(map.values().map(|v| (v, depth + 1)));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Compact serialized size of `value`, or `None` as soon as it passes `max` bytes.
+fn serialized_len(value: &Value, max: usize) -> Option<usize> {
+    struct Counter {
+        len: usize,
+        max: usize,
+    }
+    impl io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.len += buf.len();
+            if self.len > self.max {
+                return Err(io::Error::other("schema too large"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { len: 0, max };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.len)
+}

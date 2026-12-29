@@ -15,11 +15,14 @@
 
 #![forbid(unsafe_code)]
 
+mod compile;
 mod keyword;
 pub mod limits;
+mod pointer;
 mod problem;
 mod text;
 
+pub use compile::{Compiled, CompiledSchema, Rejected, Stats, compile};
 pub use keyword::Keyword;
 pub use limits::ValidateLimits;
 pub use problem::{Note, NoteCode, SchemaCode, SchemaProblem};
