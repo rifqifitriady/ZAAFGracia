@@ -46,7 +46,7 @@ MAX_SECRETS_TOTAL = 64
 KEYS: dict[str, set[str]] = {
     "": {
         "cluster_id", "controller_name", "namespace", "watch_namespaces", "leader", "health", "kube", "limits", "queue",
-        "classes", "sets", "defaults", "distributor", "source_lease_seconds", "ledger", "secrets",
+        "classes", "sets", "defaults", "distributor", "source_lease_seconds", "ledger", "secrets", "validator",
     },
     "leader": {"lease_name", "lease_duration_seconds", "renew_deadline_seconds", "retry_period_seconds"},
     "health": {"address"},
@@ -64,6 +64,7 @@ KEYS: dict[str, set[str]] = {
     "distributor.listen": {"address"},
     "ledger": {"config_map", "retention_seconds"},
     "secrets": {"poll_seconds"},
+    "validator": {"binary", "timeout_seconds"},
 }
 REQUIRED = {"cluster_id", "namespace", "watch_namespaces"}
 MAX_WATCH_NAMESPACES = 100  # one informer and one watch connection each
@@ -174,6 +175,14 @@ class SecretSettings:
 
 
 @dataclass(frozen=True)
+class ValidatorSettings:
+    """The `gatewayd check` run that vets every document before it is sent (design 10.7)."""
+
+    binary: str = "gatewayd"  # a bare name is looked up on PATH
+    timeout_seconds: int = 5
+
+
+@dataclass(frozen=True)
 class Settings:
     cluster_id: str
     controller_name: str
@@ -192,6 +201,7 @@ class Settings:
     source_lease_seconds: int = DEFAULT_SOURCE_LEASE_SECONDS
     ledger: LedgerSettings = LedgerSettings()
     secrets: SecretSettings = SecretSettings()
+    validator: ValidatorSettings = ValidatorSettings()
 
     def set_for(self, namespace: str, name: str) -> SetConfig | None:
         return next((entry for entry in self.sets if entry.gateway == (namespace, name)), None)
@@ -260,6 +270,7 @@ def _parse_settings(document: Any) -> Settings:
         source_lease_seconds=_int(top.get("source_lease_seconds", DEFAULT_SOURCE_LEASE_SECONDS), "source_lease_seconds", 30, 3600),
         ledger=_ledger(top.get("ledger", {})),
         secrets=_secrets(top.get("secrets", {})),
+        validator=_validator(top.get("validator", {})),
     )
 
 
@@ -473,6 +484,15 @@ def _ledger(value: Any) -> LedgerSettings:
 def _secrets(value: Any) -> SecretSettings:
     section = _object(value, "secrets", KEYS["secrets"])
     return SecretSettings(_int(section.get("poll_seconds", SecretSettings().poll_seconds), "secrets.poll_seconds", 5, 3600))
+
+
+def _validator(value: Any) -> ValidatorSettings:
+    section = _object(value, "validator", KEYS["validator"])
+    base = ValidatorSettings()
+    binary = _string(section.get("binary", base.binary), "validator.binary")
+    if "\x00" in binary:
+        raise ConfigError("validator.binary: must be a program name or an absolute path")
+    return ValidatorSettings(binary, _int(section.get("timeout_seconds", base.timeout_seconds), "validator.timeout_seconds", 1, 60))
 
 
 def check_files(settings: Settings, *, in_cluster: bool, serving: bool = False) -> None:

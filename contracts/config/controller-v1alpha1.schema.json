@@ -391,6 +391,24 @@
           "default": 30
         }
       }
+    },
+    "validator": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The gatewayd binary that checks each document before it is sent.",
+      "properties": {
+        "binary": {
+          "type": "string",
+          "minLength": 1,
+          "default": "gatewayd"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "default": 5
+        }
+      }
     }
   }
 }

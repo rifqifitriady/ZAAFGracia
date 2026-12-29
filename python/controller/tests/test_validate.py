@@ -1,0 +1,186 @@
+"""The `gatewayd check` runner (K1 design 6.1): bounded, no shell, the Kubernetes context, and the
+real binary for the documents the adapter builds."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_adapter import gateway, http, https, run as adapt_run
+
+from gateway_controller.validate import CheckFailure, Validator
+
+
+def run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def test_the_version_is_read_from_the_binary(gatewayd_bin: Path) -> None:
+    runner = Validator(str(gatewayd_bin))
+    assert run(runner.version()).startswith("gatewayd ") and runner.runnable
+
+
+def test_a_document_built_by_the_adapter_passes_the_kubernetes_check(gatewayd_bin: Path) -> None:
+    runner = Validator(str(gatewayd_bin))
+    for listeners in ((http(),), (http(), https())):
+        adapted = adapt_run(gateway(*listeners))
+        assert adapted.accepted
+        verdict = run(runner.check(adapted.content))
+        assert verdict.valid and verdict.findings == (), listeners
+
+
+def test_a_document_without_listeners_is_invalid_with_a_code_and_a_pointer(gatewayd_bin: Path) -> None:
+    runner = Validator(str(gatewayd_bin))
+    bad = json.loads(adapt_run(gateway(http())).content)
+    bad["spec"]["listeners"] = []
+    verdict = run(runner.check(json.dumps(bad).encode()))
+    assert not verdict.valid and verdict.findings
+    assert verdict.first() == f"{verdict.findings[0].code} at {verdict.findings[0].pointer}"
+
+
+def test_an_invalid_document_reports_codes_and_pointers_only(gatewayd_bin: Path) -> None:
+    verdict = run(Validator(str(gatewayd_bin)).check(b'{"apiVersion": 1}'))
+    assert not verdict.valid
+    assert all(item.code.isupper() and item.pointer.startswith("/") or item.pointer == "" for item in verdict.findings)
+
+
+def test_the_arguments_the_files_and_the_environment(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    record = tmp_path / "record.json"
+    fake = fake_gatewayd(
+        f"""
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+json.dump({{
+    "argv": [a for a in sys.argv[1:] if not a.startswith("--config=")],
+    "bytes": open(config, "rb").read().decode(),
+    "file_mode": oct(os.stat(config).st_mode & 0o777),
+    "dir_mode": oct(os.stat(os.path.dirname(config)).st_mode & 0o777),
+    "env": sorted(os.environ),
+    "stdin": sys.stdin.read(),
+    "config": config,
+}}, open({str(record)!r}, "w"))
+print(json.dumps({{"valid": True}}))
+"""
+    )
+    verdict = run(Validator(str(fake)).check(b'{"a":1}'))
+    seen = json.loads(record.read_text())
+    assert verdict.valid
+    assert seen["argv"] == ["check", "--context=kubernetes", "--output=json"]
+    assert seen["bytes"] == '{"a":1}' and seen["file_mode"] == "0o600" and seen["dir_mode"] == "0o700"
+    # macOS adds `__CF_USER_TEXT_ENCODING` to every process it starts; nothing else may be there.
+    assert [name for name in seen["env"] if name != "__CF_USER_TEXT_ENCODING"] == ["LC_ALL", "PATH"] and seen["stdin"] == ""
+    assert not Path(seen["config"]).parent.exists()
+
+
+def test_exit_one_with_errors_is_an_invalid_document(fake_gatewayd: Callable[[str], Path]) -> None:
+    body = 'print(json.dumps({"valid": False, "errors": [{"code": "SCHEMA_VIOLATION", "pointer": "/spec/x", "message": "m"}]})); sys.exit(1)'
+    verdict = run(Validator(str(fake_gatewayd(body))).check(b"{}"))
+    assert not verdict.valid and verdict.first() == "SCHEMA_VIOLATION at /spec/x"
+
+
+def test_odd_codes_and_pointers_are_made_safe(fake_gatewayd: Callable[[str], Path]) -> None:
+    body = (
+        'print(json.dumps({"valid": False, "errors": [{"code": "bad code\\n", "pointer": "/a\\u0007b/" + "x" * 400, "message": "m"}]})); sys.exit(1)'
+    )
+    verdict = run(Validator(str(fake_gatewayd(body))).check(b"{}"))
+    item = verdict.findings[0]
+    assert item.code == "UNKNOWN" and "\x07" not in item.pointer and len(item.pointer) == 256
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "sys.exit(2)",
+        "print('not json')",
+        "print(json.dumps([1]))",
+        "print(json.dumps({'valid': False})); sys.exit(1)",
+        "print(json.dumps({'valid': False, 'errors': [{'code': 1}]})); sys.exit(1)",
+        "print(json.dumps({'valid': False, 'errors': []})); sys.exit(1)",
+        "print(json.dumps({'valid': True})); sys.exit(1)",
+        "print(json.dumps({'valid': False, 'errors': [{'code': 'X', 'pointer': ''}]}))",
+    ],
+)
+def test_an_unusable_answer_is_a_failure_and_makes_the_runner_not_runnable(fake_gatewayd: Callable[[str], Path], body: str) -> None:
+    runner = Validator(str(fake_gatewayd(body)))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "failed" and not runner.runnable
+
+
+def test_a_run_that_does_not_finish_in_time_is_killed(fake_gatewayd: Callable[[str], Path]) -> None:
+    runner = Validator(str(fake_gatewayd("time.sleep(30)")), timeout=0.3)
+    started = time.monotonic()
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "timeout" and time.monotonic() - started < 5
+
+
+def test_a_program_that_keeps_hanging_stops_being_runnable_and_a_good_run_restores_it(fake_gatewayd: Callable[[str], Path]) -> None:
+    body = """
+config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
+if open(config, "rb").read() == b"slow":
+    time.sleep(30)
+print(json.dumps({"valid": True}))
+"""
+    runner = Validator(str(fake_gatewayd(body)), timeout=0.3)
+    for attempt in (1, 2, 3):
+        assert runner.runnable, attempt
+        with pytest.raises(CheckFailure) as caught:
+            run(runner.check(b"slow"))
+        assert caught.value.kind == "timeout"
+    assert not runner.runnable, "three timeouts in a row"
+    assert run(runner.check(b"{}")).valid and runner.runnable
+
+
+def test_output_over_the_cap_is_a_failure(fake_gatewayd: Callable[[str], Path]) -> None:
+    runner = Validator(str(fake_gatewayd("sys.stdout.write('x' * 5000)")), output_cap=1000)
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "output_too_large"
+
+
+def test_a_missing_binary_is_unavailable_and_a_later_good_run_recovers(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    runner = Validator(str(tmp_path / "absent"))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.check(b"{}"))
+    assert caught.value.kind == "unavailable" and not runner.runnable
+    with pytest.raises(CheckFailure):
+        run(runner.version())
+    good = Validator(str(fake_gatewayd("print(json.dumps({'valid': True}))")))
+    good.last_failure = "unavailable"
+    assert run(good.check(b"{}")).valid and good.runnable
+
+
+def test_a_version_line_that_is_not_a_version_fails_the_self_check(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    script = tmp_path / "odd"
+    script.write_text("#!/bin/sh\necho 'hello world'\n")
+    script.chmod(0o755)
+    runner = Validator(str(script))
+    with pytest.raises(CheckFailure) as caught:
+        run(runner.version())
+    assert caught.value.kind == "failed" and not runner.runnable
+
+
+def test_at_most_four_checks_run_at_once_and_a_fifth_waits_then_gives_up(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    body = f"""
+open(os.path.join({str(marks)!r}, str(os.getpid())), "w").close()
+time.sleep(1.0)
+print(json.dumps({{"valid": True}}))
+"""
+    runner = Validator(str(fake_gatewayd(body)), slot_wait=0.2)
+
+    async def scenario() -> list[Any]:
+        tasks = [asyncio.ensure_future(runner.check(b"{}")) for _ in range(5)]
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = run(scenario())
+    busy = [r for r in results if isinstance(r, CheckFailure) and r.kind == "busy"]
+    done = [r for r in results if not isinstance(r, BaseException)]
+    assert len(busy) == 1 and len(done) == 4 and len(list(marks.iterdir())) == 4
+    assert runner.runnable  # a busy answer says nothing about the program

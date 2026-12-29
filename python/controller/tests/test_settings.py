@@ -156,6 +156,7 @@ def test_the_schema_file_lists_exactly_the_keys_the_parser_accepts() -> None:
         "distributor.listen": properties["distributor"]["properties"]["listen"],
         "ledger": properties["ledger"],
         "secrets": properties["secrets"],
+        "validator": properties["validator"],
     }
     assert set(nodes) == set(KEYS)
     for path, node in nodes.items():
