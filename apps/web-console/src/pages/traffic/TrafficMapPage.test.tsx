@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { loadDemoConfig } from '../../draft/demo';
 import { loadExampleConfig } from '../../draft/example';
@@ -231,6 +231,78 @@ describe('Traffic map', () => {
       expect(run).not.toBeNull();
       expect(Number(run![1]) * Number(run![2])).toBeLessThanOrEqual(5);
       expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.live\s*\{[^}]*animation:\s*none/);
+    });
+  });
+
+  describe('following a route from the table', () => {
+    const diagram = () => screen.getByRole('region', { name: 'Traffic map diagram' });
+    const row = (id: string) => screen.getByRole('region', { name: 'Topology' }).querySelector(`tr[data-route="${id}"]`) as HTMLElement;
+    const lit = (id: string) => diagram().querySelector(`[data-node="route:${id}"]`)?.getAttribute('data-lit') ?? null;
+
+    it('lights the route, its listener and its upstreams while a row is hovered, and dims the rest', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      expect(lit('orders')).toBeNull();
+      await user.hover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+      expect(diagram().querySelector('[data-node="listener:edge"]')).toHaveAttribute('data-lit', 'true');
+      expect(diagram().querySelector('[data-node="listener:secure"]')).toHaveAttribute('data-lit', 'false');
+      expect(diagram().querySelector('[data-node="service:web"]')).toHaveAttribute('data-lit', 'true');
+      expect(diagram().querySelector('[data-node="service:spare"]')).toHaveAttribute('data-lit', 'false');
+      expect(diagram().querySelector('[data-edge="route:orders"]')).toHaveAttribute('data-lit', 'true');
+      expect(diagram().querySelector('[data-edge="route:site"]')).toHaveAttribute('data-lit', 'false');
+      expect(diagram().querySelector('[data-edge="ingress:edge"]')).toHaveAttribute('data-lit', 'true');
+      await user.unhover(row('orders'));
+      expect(lit('orders')).toBeNull();
+    });
+
+    it('lights the route while its row has keyboard focus', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.tab();
+      act(() => row('orders').focus());
+      expect(lit('orders')).toBe('true');
+      act(() => row('orders').blur());
+      expect(lit('orders')).toBeNull();
+    });
+
+    it('selects a route on click, keeps the highlight after the pointer leaves, and clears on a second click', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+      await user.unhover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+      await user.click(row('orders'));
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+      expect(lit('orders')).toBeNull();
+    });
+
+    it('moves the selection to another route and clears it on Escape', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      await user.click(row('site'));
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+      expect(row('site')).toHaveAttribute('aria-current', 'true');
+      await user.unhover(row('site'));
+      expect(lit('site')).toBe('true');
+      await user.keyboard('{Escape}');
+      expect(row('site')).not.toHaveAttribute('aria-current');
+      expect(lit('site')).toBeNull();
+    });
+
+    it('selects with Enter or Space on a focused row', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      act(() => row('orders').focus());
+      await user.keyboard('{Enter}');
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+      await user.keyboard(' ');
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+    });
+
+    it('does not select a route when its link is clicked', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(within(row('orders')).getByRole('link', { name: 'orders' }));
+      expect(row('orders')).not.toHaveAttribute('aria-current');
     });
   });
 });

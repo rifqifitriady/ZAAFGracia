@@ -1,10 +1,10 @@
 import { Activity, ChevronRight } from 'lucide-react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { liveTraffic } from '../../traffic/copy';
 import { layoutTopology } from '../../traffic/layout';
-import { buildTopology, type TrafficFeed } from '../../traffic/topology';
+import { buildTopology, highlightFor, type TrafficFeed } from '../../traffic/topology';
 import { toTrafficMetrics } from '../../traffic/trafficMetrics';
 import { useTraffic } from '../../traffic/useTraffic';
 import { Badge } from '../../ui/Badge';
@@ -37,6 +37,24 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
   const empty = topology.listeners.length === 0 && topology.routes.length === 0;
   const reason = feed ? null : liveReason(traffic);
 
+  const [selected, setSelected] = useState<string | null>(null);
+  const [hovered, setHovered] = useState<ReadonlySet<string> | null>(null);
+  // A route that left the draft cannot stay selected.
+  const selectedRoute = selected !== null && topology.routes.some((r) => r.id === selected) ? selected : null;
+  const active = useMemo<ReadonlySet<string> | null>(
+    () => hovered ?? (selectedRoute === null ? null : new Set([selectedRoute])),
+    [hovered, selectedRoute],
+  );
+  const highlight = useMemo(() => (active === null ? null : highlightFor(topology, active)), [topology, active]);
+  useEffect(() => {
+    if (selectedRoute === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelected(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [selectedRoute]);
+
   return (
     <>
       <PageHeader
@@ -64,12 +82,23 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
       ) : (
         <div className={styles.mapCard}>
           {/* Zooms and pans; scrolls sideways on its own when the workspace is narrower than the drawing. */}
-          <MapCanvas layout={layout} />
+          <MapCanvas layout={layout} highlight={highlight} />
         </div>
       )}
 
       <div className={styles.below}>
-        <TopologyTable topology={topology} feed={feed} />
+        <TopologyTable
+          topology={topology}
+          feed={feed}
+          selected={selectedRoute}
+          highlighted={active}
+          onHover={setHovered}
+          onSelect={(id) => {
+            // The pointer is still over the row: without this the hover would keep a cleared route lit.
+            setHovered(null);
+            setSelected((current) => (current === id ? null : id));
+          }}
+        />
         <details className={styles.planned}>
           <summary>
             <ChevronRight aria-hidden="true" className={styles.summaryIcon} />

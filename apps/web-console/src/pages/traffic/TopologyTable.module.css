@@ -114,6 +114,21 @@
   color: var(--color-muted);
   font-style: italic;
 }
+.routeRow {
+  cursor: pointer;
+}
+.routeRow:hover,
+.lit {
+  background: var(--color-selection);
+}
+.selected {
+  background: var(--color-selection);
+  box-shadow: inset 4px 0 0 var(--color-primary);
+}
+.routeRow:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: -3px;
+}
 .routeCell {
   font-weight: 600;
   overflow-wrap: anywhere;

@@ -14,6 +14,7 @@ import {
 } from 'react';
 import { strings } from '../../i18n/strings';
 import type { Layout } from '../../traffic/layout';
+import type { Highlight } from '../../traffic/topology';
 import { TrafficDiagram } from './TrafficDiagram';
 import styles from './TrafficMap.module.css';
 
@@ -70,7 +71,7 @@ interface Drag {
  * traps the keyboard. Dragging pans too. Ctrl + wheel and pinch zoom around the pointer; a plain
  * wheel still scrolls the page.
  */
-export function MapCanvas({ layout }: { layout: Layout }) {
+export function MapCanvas({ layout, highlight }: { layout: Layout; highlight?: Highlight | null }) {
   const viewport = useRef<HTMLDivElement>(null);
   const anchor = useRef<Anchor | null>(null);
   const drag = useRef<Drag | null>(null);
@@ -282,7 +283,7 @@ export function MapCanvas({ layout }: { layout: Layout }) {
         onClickCapture={onClickCapture}
         onDragStart={(event) => event.preventDefault()}
       >
-        <TrafficDiagram layout={layout} size={size} />
+        <TrafficDiagram layout={layout} size={size} highlight={highlight} />
       </div>
       <p id={hintId} className="visually-hidden">
         {t.zoom.hint}

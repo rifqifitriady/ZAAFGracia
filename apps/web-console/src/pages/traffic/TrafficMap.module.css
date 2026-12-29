@@ -149,6 +149,16 @@
 .arrowHead {
   fill: var(--color-muted);
 }
+/* A highlighted route (table hover, focus or selection): its path stays, everything else steps back. */
+g[data-lit='false'] {
+  opacity: 0.3;
+}
+.edge[data-lit='false'] {
+  opacity: 0.2;
+}
+.edge[data-lit='true'] {
+  stroke: var(--color-primary);
+}
 /* A halo in the card colour keeps edge text readable where a curve passes under it. */
 .edgeLabel,
 .metricsLabel {

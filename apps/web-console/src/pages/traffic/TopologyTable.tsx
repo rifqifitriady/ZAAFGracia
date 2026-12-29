@@ -77,12 +77,43 @@ function LiveCell({ metrics }: { metrics: TrafficMetrics | undefined }) {
   );
 }
 
-function RouteRow({ route, feed }: { route: TopoRoute; feed?: TrafficFeed }) {
+interface Tie {
+  selected: string | null;
+  highlighted: ReadonlySet<string> | null;
+  onHover: (routes: ReadonlySet<string> | null) => void;
+  onSelect: (routeId: string) => void;
+}
+
+function RouteRow({ route, feed, selected, highlighted, onHover, onSelect }: { route: TopoRoute; feed?: TrafficFeed } & Tie) {
+  const lit = highlighted === null ? undefined : highlighted.has(route.id);
+  const isSelected = selected === route.id;
   const host = route.hostnames.length > 0 ? route.hostnames.join(', ') : t.anyHost;
   const methods = route.methods.slice(0, MAX_METHOD_CHIPS);
   const moreMethods = route.methods.length - methods.length;
   return (
-    <tr data-route={route.id} className={styles.routeRow}>
+    <tr
+      data-route={route.id}
+      data-lit={lit === undefined ? undefined : String(lit)}
+      aria-current={isSelected ? 'true' : undefined}
+      tabIndex={0}
+      className={`${styles.routeRow} ${isSelected ? styles.selected : ''} ${lit ? styles.lit : ''}`}
+      onMouseEnter={() => onHover(new Set([route.id]))}
+      onMouseLeave={() => onHover(null)}
+      onFocus={() => onHover(new Set([route.id]))}
+      onBlur={() => onHover(null)}
+      onClick={(event) => {
+        // The link opens the route; only the rest of the row selects it.
+        if ((event.target as HTMLElement).closest('a')) return;
+        onSelect(route.id);
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onSelect(route.id);
+        }
+      }}
+    >
       <th scope="row" data-label={t.column.route} className={styles.routeCell}>
         <Link to={routePath(route.id)} className={styles.link}>
           {route.id}
@@ -159,7 +190,15 @@ function ListenerHeader({ listener, routes, feed }: { listener: TopoListener; ro
  * The topology as a table: routes under listener header rows (in the order HTTPS, HTTP, gRPC / HTTP/2), and the
  * diagram's full text alternative, live numbers included.
  */
-export function TopologyTable({ topology, feed }: { topology: Topology; feed?: TrafficFeed }) {
+export function TopologyTable({
+  topology,
+  feed,
+  selected = null,
+  highlighted = null,
+  onHover = () => undefined,
+  onSelect = () => undefined,
+}: { topology: Topology; feed?: TrafficFeed } & Partial<Tie>) {
+  const tie: Tie = { selected, highlighted, onHover, onSelect };
   const [query, setQuery] = useState('');
   const searching = query.trim() !== '';
   const visible = useMemo(() => topology.routes.filter((route) => routeMatchesQuery(route, query)), [topology.routes, query]);
@@ -215,7 +254,7 @@ export function TopologyTable({ topology, feed }: { topology: Topology; feed?: T
                       <td colSpan={5}>{t.noRoutesRow}</td>
                     </tr>
                   ) : (
-                    shown.map((route) => <RouteRow key={route.id} route={route} feed={feed} />)
+                    shown.map((route) => <RouteRow key={route.id} route={route} feed={feed} {...tie} />)
                   )}
                 </tbody>
               );
@@ -231,7 +270,7 @@ export function TopologyTable({ topology, feed }: { topology: Topology; feed?: T
                     </th>
                   </tr>
                   {shown.map((route) => (
-                    <RouteRow key={route.id} route={route} feed={feed} />
+                    <RouteRow key={route.id} route={route} feed={feed} {...tie} />
                   ))}
                 </tbody>
               );
