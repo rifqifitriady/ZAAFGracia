@@ -507,7 +507,7 @@
     },
     {
       "name": "listener_client_auth_file",
-      "why": "a listener that verifies client certificates against a CA file needs the client_auth step (E2d); a CA file is not a secret reference",
+      "why": "a listener that verifies client certificates against a CA file needs the client_auth step; a CA file is not a secret reference",
       "policies": [],
       "route_policy_ids": [],
       "required": [
@@ -534,7 +534,7 @@
     },
     {
       "name": "listener_client_auth_ca_reference",
-      "why": "a CA named by reference needs the bundle as well (E2a, E2d)",
+      "why": "a CA named by reference needs the bundle as well",
       "policies": [],
       "route_policy_ids": [],
       "required": [
@@ -563,7 +563,7 @@
     },
     {
       "name": "client_cert_policy_with_authorization",
-      "why": "the client_cert kind is its own name, whatever the listener asks for (E2d); an authorization policy beside it adds its own",
+      "why": "the client_cert kind is its own name, whatever the listener asks for; an authorization policy beside it adds its own",
       "policies": [
         {
           "id": "partners-mtls",
