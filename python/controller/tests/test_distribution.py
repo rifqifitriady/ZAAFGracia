@@ -210,7 +210,7 @@ def test_an_authorized_pod_connects_gets_contact_at_once_and_is_counted_only_aft
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
             snap = snapshot(1)
-            h.dist.install(snap)
+            h.dist.install(snap, term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             kinds = []
@@ -237,7 +237,7 @@ def test_a_node_that_reports_the_current_revision_in_hello_counts_without_a_new_
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
             snap = snapshot(2)
-            h.dist.install(snap)
+            h.dist.install(snap, term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello(Revision(snap.epoch, 2, snap.sha256.hex()))
             await eventually(lambda: h.dist.report(SET).current == 1)
@@ -304,12 +304,12 @@ def test_nothing_is_offered_while_the_replica_does_not_lead_or_the_source_is_unh
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.leader = False
-            assert not h.dist.install(snapshot(1)) and await h.dist.current(SET) is None
+            assert not h.dist.install(snapshot(1), term=h.dist.term) and await h.dist.current(SET) is None
             h.leader = True
             h.reasons = ["lease_stale"]
-            assert not h.dist.install(snapshot(2)) and await h.dist.current(SET) is None
+            assert not h.dist.install(snapshot(2), term=h.dist.term) and await h.dist.current(SET) is None
             h.reasons = []
-            assert h.dist.install(snapshot(3)) and (await h.dist.current(SET)) is not None
+            assert h.dist.install(snapshot(3), term=h.dist.term) and (await h.dist.current(SET)) is not None
 
     run(scenario())
 
@@ -321,13 +321,13 @@ def test_the_core_does_not_write_an_offer_when_the_lease_is_lost_in_the_same_ste
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            h.dist.install(snapshot(1))
+            h.dist.install(snapshot(1), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             first = await node.snapshot()
             node.ack(first)
             await eventually(lambda: h.dist.report(SET).current == 1)
-            h.dist.install(snapshot(2))  # queued for the stream
+            h.dist.install(snapshot(2), term=h.dist.term)  # queued for the stream
             h.leader = False  # the Lease is lost in the same step, and nobody halts
             seen, ended = await node.until_end()
             assert ended == (grpc.StatusCode.UNAVAILABLE, "not_leader") and seen == [], "the old leader's snapshot never reached the node"
@@ -340,13 +340,13 @@ def test_halt_takes_back_what_is_queued_even_when_the_gate_opens_again_and_close
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            h.dist.install(snapshot(1))
+            h.dist.install(snapshot(1), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             first = await node.snapshot()
             node.ack(first)
             await eventually(lambda: h.dist.report(SET).current == 1)
-            h.dist.install(snapshot(2))  # offered to the stream, not yet written
+            h.dist.install(snapshot(2), term=h.dist.term)  # offered to the stream, not yet written
             h.leader = False
             h.dist.halt("not_leader")  # the same synchronous step: no await between the offer and this
             h.leader = True  # and the Lease is back before the stream's loop runs: only `halt` stands in the way
@@ -361,11 +361,11 @@ def test_halt_also_drops_a_waiting_snapshot_and_a_pending_retry(tmp_path: Path) 
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            h.dist.install(snapshot(1))
+            h.dist.install(snapshot(1), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             first = await node.snapshot()  # in flight: the node has not answered
-            h.dist.install(snapshot(2))  # waits behind it
+            h.dist.install(snapshot(2), term=h.dist.term)  # waits behind it
             await eventually(lambda: h.dist.sessions.by_node["public-dp-0"].waiting is not None)
             session = h.dist.sessions.by_node["public-dp-0"]
             session.schedule_retry(snapshot(1), 0.0)
@@ -400,7 +400,7 @@ def test_a_node_without_the_capability_is_shown_incompatible_and_gets_no_snapsho
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            h.dist.install(snapshot(1, required=("routing", "managed", "kubernetes_source", "secret_bundle")))
+            h.dist.install(snapshot(1, required=("routing", "managed", "kubernetes_source", "secret_bundle")), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello(caps=("routing", "managed", "kubernetes_source"))
             await eventually(lambda: h.dist.report(SET).missing == ("secret_bundle",))
@@ -416,7 +416,7 @@ def test_a_snapshot_with_a_bundle_goes_out_with_values_and_the_digest_the_node_r
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
             pins = (pin("s-aaa-crt", b"certificate-bytes"), pin("s-aaa-key", b"key-bytes"))
-            h.dist.install(snapshot(1, pins=pins, required=("routing", "managed", "secret_bundle", "kubernetes_source")))
+            h.dist.install(snapshot(1, pins=pins, required=("routing", "managed", "secret_bundle", "kubernetes_source")), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             received = await node.snapshot()
@@ -449,7 +449,7 @@ def test_a_hello_ahead_of_the_ledger_is_the_first_recovery_trigger(tmp_path: Pat
             h.pods.pods["public-dp-0"] = LABELS
             await h.ledger.allocate(SET, Want(NS, "public", "u", HASH_A, "", 60))
             snap = snapshot(1)
-            h.dist.install(snap)
+            h.dist.install(snap, term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello(Revision(h.ledger.entry(SET).epoch + 50, 9, snap.sha256.hex()))  # type: ignore[union-attr]
             await eventually(lambda: 'ledger_behind_nodes_total{trigger="hello"} 1' in h.metrics.render())
@@ -464,7 +464,7 @@ def test_a_stale_nack_of_the_current_snapshot_reports_the_nodes_revision_to_the_
             h.pods.pods["public-dp-0"] = LABELS
             entry = await h.ledger.allocate(SET, Want(NS, "public", "u", HASH_A, "", 60))
             snap = snapshot(1, epoch=entry.epoch)
-            h.dist.install(snap)
+            h.dist.install(snap, term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             received = await node.snapshot()
@@ -482,11 +482,11 @@ def test_a_nack_of_an_older_snapshot_is_no_trigger(tmp_path: Path) -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
             entry = await h.ledger.allocate(SET, Want(NS, "public", "u", HASH_A, "", 60))
-            h.dist.install(snapshot(1, epoch=entry.epoch))
+            h.dist.install(snapshot(1, epoch=entry.epoch), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             received = await node.snapshot()
-            h.dist.install(snapshot(2, epoch=entry.epoch))  # the current one moves on while the first is in flight
+            h.dist.install(snapshot(2, epoch=entry.epoch), term=h.dist.term)  # the current one moves on while the first is in flight
             node.nack(received, "GENERATION_STALE", active=Revision(entry.epoch, 9, "a" * 64))
             await eventually(lambda: h.dist.report(SET).connected == 1 and 'status="nack"' in h.metrics.render())
             assert "ledger_behind_nodes_total{" not in h.metrics.render().replace('ledger_behind_nodes_total{trigger="hello"} 0', "")
@@ -546,11 +546,11 @@ def test_a_snapshot_installed_after_the_lease_was_lost_is_not_served_in_the_next
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            assert h.dist.install(snapshot(1))
+            assert h.dist.install(snapshot(1), term=h.dist.term)
             h.leader = False
             h.dist.halt("not_leader")
             h.dist.forget_view()
-            assert not h.dist.install(snapshot(2))  # a reconcile pass that finishes after the Lease is gone
+            assert not h.dist.install(snapshot(2), term=h.dist.term)  # a reconcile pass that finishes after the Lease is gone
             assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
             h.leader = True  # the same replica leads again
             h.dist.start_leading()
@@ -567,7 +567,7 @@ def test_a_snapshot_installed_while_the_ledger_is_not_loaded_is_not_stored(tmp_p
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.ledger.loaded = False
-            assert not h.dist.install(snapshot(1))
+            assert not h.dist.install(snapshot(1), term=h.dist.term)
             h.ledger.loaded = True
             assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
 
@@ -623,26 +623,35 @@ def test_a_reconcile_pass_in_flight_while_the_lease_is_lost_and_regained_leaves_
     run(scenario())
 
 
-def test_a_reconcile_pass_in_flight_while_the_lease_is_lost_is_refused_without_a_term(tmp_path: Path) -> None:
+def test_a_reconcile_pass_in_flight_while_the_lease_is_lost_in_the_same_term_is_refused(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             resume = asyncio.Event()
             outcome: list[bool] = []
 
             async def reconcile_pass() -> None:
+                began = h.dist.term
                 await resume.wait()
-                outcome.append(h.dist.install(snapshot(7)))
+                outcome.append(h.dist.install(snapshot(7), term=began))
 
             task = asyncio.create_task(reconcile_pass())
             await asyncio.sleep(0)
-            h.leader = False
+            h.leader = False  # the term has not ended (no `forget_view`), but the Lease is not held
             h.dist.halt("not_leader")
-            h.dist.forget_view()
             resume.set()
             await task
             assert outcome == [False] and h.dist.installed(SET) is None
             h.leader = True
             assert await h.dist.current(SET) is None
+
+    run(scenario())
+
+
+def test_install_without_a_term_is_a_type_error(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            with pytest.raises(TypeError):
+                h.dist.install(snapshot(1))  # type: ignore[call-arg]
 
     run(scenario())
 
@@ -654,7 +663,7 @@ def test_a_halt_while_a_pass_is_in_flight_does_not_make_the_pass_send_to_the_clo
     async def scenario() -> None:
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
-            h.dist.install(snapshot(1))
+            h.dist.install(snapshot(1), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             first = await node.snapshot()
@@ -721,7 +730,7 @@ def test_a_node_that_floods_nack_codes_leaves_only_a_few_safe_ones_in_the_report
         async with Harness(tmp_path) as h:
             h.pods.pods["public-dp-0"] = LABELS
             entry = await h.ledger.allocate(SET, Want(NS, "public", "u", HASH_A, "", 60))
-            h.dist.install(snapshot(1, epoch=entry.epoch))
+            h.dist.install(snapshot(1, epoch=entry.epoch), term=h.dist.term)
             node = h.node("public-dp-0")
             node.hello()
             received = await node.snapshot()

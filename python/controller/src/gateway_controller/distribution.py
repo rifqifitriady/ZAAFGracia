@@ -225,16 +225,18 @@ class Distribution:
 
     # -- what the controller does with the core --------------------------------------------------------------------------
 
-    def install(self, snapshot: SetSnapshot, *, term: int | None = None) -> bool:
+    def install(self, snapshot: SetSnapshot, *, term: int) -> bool:
         """Makes `snapshot` the set's current one and offers it to the open streams. Nothing is offered
         unless this replica leads and the source is healthy; returns whether it was offered.
 
         A view is kept only by a replica that serves, and only in the term it was built in: while the
-        Lease is not held or the ledger is not loaded, and when `term` (as read before the pass began)
-        is no longer the current term, the snapshot is refused and not stored, so the next term never
-        starts from an old one. An unhealthy source still stores it (the same term, taken from the
+        Lease is not held or the ledger is not loaded, and when `term` is no longer the current term, the
+        snapshot is refused and not stored, so the next term never starts from an old one. `term` is
+        required: the reconcile worker reads `Distribution.term` before its first await and passes it
+        here, because a pass that finishes after a re-election finds `serving()` true again and only the
+        term tells it apart. An unhealthy source still stores it (the same term, taken from the
         informers again when it recovers) but offers nothing."""
-        if not self.serving() or (term is not None and term != self._term):
+        if not self.serving() or term != self._term:
             log("snapshot_refused", level="warn", set_id=snapshot.set_id, epoch=snapshot.epoch, generation=snapshot.generation)
             return False
         previous = self._views.get(snapshot.set_id)
