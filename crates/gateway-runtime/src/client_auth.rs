@@ -1,4 +1,4 @@
-//! Downstream client certificates on a listener (E2d, spec 8): the trust
+//! Downstream client certificates on a listener (spec 8): the trust
 //! bundle a listener verifies client certificates against, swapped without a
 //! restart; the per-handshake hook that applies it; and the reading of the
 //! verified certificate into what the request path needs.
@@ -232,7 +232,8 @@ impl TrustCell {
 /// resumption of any kind. Spec 8.5: `SSL_OP_NO_TICKET` alone does not stop
 /// TLS 1.3 tickets, and the session cache alone does not stop TLS 1.2
 /// resumption, so all three settings are applied; the spike shows that
-/// together they stop both.
+/// together they stop both. A renegotiation is refused too: the certificate
+/// verified at the handshake stays the only one the connection has.
 pub fn harden(
     builder: &mut SslAcceptorBuilder,
     mode: ClientAuthMode,
@@ -244,7 +245,7 @@ pub fn harden(
     });
     builder.set_verify_depth(u32::from(max_chain_depth));
     builder.set_session_id_context(SESSION_ID_CONTEXT)?;
-    builder.set_options(SslOptions::NO_TICKET);
+    builder.set_options(SslOptions::NO_TICKET | SslOptions::NO_RENEGOTIATION);
     builder.set_num_tickets(0)?;
     builder.set_session_cache_mode(SslSessionCacheMode::OFF);
     Ok(())

@@ -1,4 +1,4 @@
-//! A listener with `client_auth` (E2d): the real acceptor settings and the
+//! A listener with `client_auth`: the real acceptor settings and the
 //! real per-handshake hook, over an in-memory pipe. Every certificate is
 //! built in memory and nothing touches the disk, except the trust-bundle
 //! reload test, which writes a bundle file in a temporary directory.
@@ -788,6 +788,12 @@ mod registry {
         no_ticket && cache_was_off
     }
 
+    /// Whether the acceptor settings refuse a renegotiation, so the
+    /// certificate verified at the handshake stays the one the connection has.
+    fn refuses_renegotiation(settings: &TlsSettings) -> bool {
+        settings.options().contains(SslOptions::NO_RENEGOTIATION)
+    }
+
     /// The settings of the one listener of `config`.
     fn built(config: &CompiledConfig, bundle: &SecretBundle, certs: &ListenerCerts) -> TlsSettings {
         listener_tls_with(&config.listeners, bundle, certs)
@@ -803,6 +809,7 @@ mod registry {
         let certs = ListenerCerts::default();
         let mut settings = built(&config(&dir, &ca_file), &SecretBundle::empty(), &certs);
         assert!(never_resumes(&mut settings));
+        assert!(refuses_renegotiation(&settings));
         assert!(certs.trust_cell("http").is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -827,6 +834,7 @@ mod registry {
         let certs = ListenerCerts::default();
         let mut settings = built(&config, &bundle, &certs);
         assert!(never_resumes(&mut settings));
+        assert!(refuses_renegotiation(&settings));
         assert!(certs.trust_cell("http").is_some());
     }
 
@@ -843,6 +851,7 @@ mod registry {
         );
         let mut settings = built(&config, &SecretBundle::empty(), &certs);
         assert!(!never_resumes(&mut settings));
+        assert!(!refuses_renegotiation(&settings));
         assert!(certs.trust_cell("http").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }

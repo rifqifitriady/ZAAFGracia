@@ -228,7 +228,7 @@ pub(crate) fn install_leaf(ssl: &mut TlsRef, leaf: &LeafMaterial) {
 
 /// Cells by listener id: one process, one registry (like `serve_gate()`).
 /// Beside the certificate cells it holds the trust cells of the listeners
-/// with `client_auth` (E2d), which are staged, committed and forgotten
+/// with `client_auth`, which are staged, committed and forgotten
 /// together with them.
 #[derive(Default)]
 pub struct ListenerCerts {
