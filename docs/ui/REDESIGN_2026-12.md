@@ -167,7 +167,7 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 - Focus draws a primary ring around the node. Listener, gateway and instance shapes are not interactive and are hidden from assistive tech.
 
 **Text alternative.** The "Topology" table gives the same topology as text:
-- each listener is a header row with its ID, protocol chip, address, stream kinds and route count, in the order of the group boxes; under it, one row per route (host, methods, match, pipeline chips with policy IDs in the tooltip, where it sends traffic with weight bars and shares, and its live numbers; "—" when nothing is measured, never 0);
+- each listener is a header row with its ID, group chip, address, transport, stream kinds and route count, in the order of the group boxes; under it, one row per route (host, every method, every match path, pipeline chips with policy IDs in the tooltip and as hidden text for screen readers, where it sends traffic with weight bars and shares, and its live numbers; "—" when nothing is measured, never 0);
 - then one card per upstream, with its TLS/SNI, the routes that use it and its instances.
 
 Routes on a listener that is not in the draft sit under an "Unknown listener X" header row.

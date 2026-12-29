@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { strings } from '../../i18n/strings';
 import { routePath } from '../../paths';
@@ -8,6 +8,7 @@ import {
   formatShare,
   groupListeners,
   listenerGroup,
+  listenerTransport,
   routeMatchesQuery,
   type ListenerGroupKey,
   type PipelineStep,
@@ -25,7 +26,6 @@ const t = strings.traffic;
 
 /** More pipeline chips than this fold into one "+N" chip. */
 const MAX_PIPELINE_CHIPS = 3;
-const MAX_METHOD_CHIPS = 3;
 const GROUP_TONE: Record<ListenerGroupKey, BadgeTone> = { https: 'success', http: 'neutral', grpc: 'primary' };
 
 function PipelineChips({ steps }: { steps: PipelineStep[] }) {
@@ -35,14 +35,17 @@ function PipelineChips({ steps }: { steps: PipelineStep[] }) {
   const describe = (step: PipelineStep) => t.pipelineStep(t.pipeline[step.kind], step.ids);
   return (
     <span className={styles.chips}>
+      {/* The ids are also real text for keyboard, touch and screen reader users; the title is for the pointer. */}
       {shown.map((step, i) => (
         <span key={`${step.kind}-${i}`} title={describe(step)}>
           <Badge>{t.pipeline[step.kind]}</Badge>
+          <span className="visually-hidden">{t.pipelineIds(step.ids)}</span>
         </span>
       ))}
       {rest.length > 0 && (
         <span title={rest.map(describe).join('; ')}>
           <Badge>{t.pipelineMore(rest.length)}</Badge>
+          <span className="visually-hidden">{t.pipelineIds(rest.map(describe))}</span>
         </span>
       )}
     </span>
@@ -102,8 +105,6 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
   const lit = highlighted === null ? undefined : highlighted.has(route.id);
   const isSelected = selected === route.id;
   const host = route.hostnames.length > 0 ? route.hostnames.join(', ') : t.anyHost;
-  const methods = route.methods.slice(0, MAX_METHOD_CHIPS);
-  const moreMethods = route.methods.length - methods.length;
   return (
     <tr
       role="row"
@@ -141,15 +142,19 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
       <td role="cell" data-label={t.column.match}>
         <span className={styles.match}>
           <span className={styles.chips}>
-            {methods.map((method) => (
+            {route.methods.map((method) => (
               <Badge key={method}>{method}</Badge>
             ))}
-            {moreMethods > 0 && <Badge>{t.methodMore(moreMethods)}</Badge>}
           </span>
           <span className={styles.host}>{host}</span>
           <span className={`mono ${styles.path}`} title={route.match}>
             {route.match}
           </span>
+          {route.paths.slice(1).map((path, i) => (
+            <span key={`${path}-${i}`} className={`mono ${styles.path}`}>
+              {path}
+            </span>
+          ))}
         </span>
       </td>
       <td role="cell" data-label={t.column.pipeline}>
@@ -192,8 +197,9 @@ function ListenerHeader({ listener, routes, feed }: { listener: TopoListener; ro
       <th role="rowheader" scope="rowgroup" colSpan={5}>
         <span className={styles.listenerHead}>
           <span className={styles.listenerId}>{listener.id}</span>
-          <Badge tone={GROUP_TONE[group]}>{t.protocolChip[group]}</Badge>
+          <Badge tone={GROUP_TONE[group]}>{t.listenerGroup[group]}</Badge>
           <span className="mono">{listener.address}</span>
+          <span className={styles.meta}>{listenerTransport(listener)}</span>
           <span className={styles.meta}>
             {listener.streams.length > 0 ? listener.streams.map((kind) => t.streams[kind]).join(', ') : t.noStreamKinds}
           </span>
@@ -219,6 +225,7 @@ export function TopologyTable({
   onSelect = noop,
 }: { topology: Topology; feed?: TrafficFeed } & Partial<Tie>) {
   const tie: Tie = { selected, highlighted, onHover, onFocusRoute, onSelect };
+  const hintId = useId();
   const [query, setQuery] = useState('');
   const searching = query.trim() !== '';
   const visible = useMemo(() => topology.routes.filter((route) => routeMatchesQuery(route, query)), [topology.routes, query]);
@@ -252,7 +259,10 @@ export function TopologyTable({
       ) : (
         <div className={styles.tableWrap}>
           {/* The roles are written out: below 900 px the cells are laid out as blocks, which can drop the native table roles. */}
-          <table role="table" className={styles.table}>
+          <p id={hintId} className="visually-hidden">
+            {t.tableHint}
+          </p>
+          <table role="table" className={styles.table} aria-describedby={hintId}>
             <caption className="visually-hidden">{t.tableCaption}</caption>
             <thead role="rowgroup">
               <tr role="row">

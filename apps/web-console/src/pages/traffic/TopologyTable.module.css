@@ -1,4 +1,4 @@
-/* The topology table (replaces the nested list). Existing tokens only. */
+/* The topology table. Existing tokens only. */
 .card {
   margin: 0;
   padding: var(--space-6);
@@ -121,8 +121,11 @@
 .lit {
   background: var(--color-selection);
 }
+/* The marker sits on the first cell: a shadow on a row is not painted by every engine in a collapsed-border table. */
 .selected {
   background: var(--color-selection);
+}
+.selected > :first-child {
   box-shadow: inset 4px 0 0 var(--color-primary);
 }
 .routeRow:focus-visible {
@@ -154,10 +157,8 @@
 }
 .path {
   display: block;
-  max-width: 24ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 28ch;
+  overflow-wrap: anywhere;
 }
 .upstreams {
   display: grid;
@@ -294,11 +295,18 @@
     border: 1px solid var(--color-border);
     border-radius: var(--radius-tile);
   }
+  /* The row is one block here, so the marker runs along the whole block instead of the first cell. */
+  .selected {
+    box-shadow: inset 4px 0 0 var(--color-primary);
+  }
+  .selected > :first-child {
+    box-shadow: none;
+  }
   /* Two classes: the wide-screen cell rules (padding, bottom border) have a higher specificity than one class. */
   .table .routeRow > th,
   .table .routeRow > td {
     display: grid;
-    grid-template-columns: 7rem minmax(0, 1fr);
+    grid-template-columns: 5.5rem minmax(0, 1fr);
     gap: var(--space-3);
     padding: var(--space-2) var(--space-4);
     border-bottom: 0;
@@ -313,15 +321,36 @@
   .path {
     max-width: none;
   }
+  /* A narrow value column: the id and the share share the first line, the bar gets the line below. */
+  .routeRow .upstreams li {
+    grid-template-columns: minmax(0, 1fr) 4ch;
+  }
+  .routeRow .upstreams li > .bar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .routeRow .upstreamId {
+    overflow-wrap: break-word;
+  }
 }
 
 /* Forced colours drop shadows and backgrounds: mark the selected and the lit row with the system colours instead. */
 @media (forced-colors: active) {
-  .selected {
+  .selected > :first-child {
     border-inline-start: 4px solid Highlight;
   }
   .routeRow:not(:focus-visible):is(:hover, .lit) {
     outline: 1px dashed CanvasText;
     outline-offset: -1px;
+  }
+}
+
+/* In a stacked block the row itself carries the marker. */
+@media (forced-colors: active) and (max-width: 899px) {
+  .selected {
+    border-inline-start: 4px solid Highlight;
+  }
+  .selected > :first-child {
+    border-inline-start: 0;
   }
 }

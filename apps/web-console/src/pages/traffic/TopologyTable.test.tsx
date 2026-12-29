@@ -65,6 +65,26 @@ describe('TopologyTable', () => {
     expect(headerText(edge!)).toContain('gRPC, WebSocket, SSE');
   });
 
+  it('writes the transport of every listener in its header', () => {
+    show();
+    const [secure, edge] = bodies();
+    expect(headerText(secure!)).toContain('HTTPS · HTTP/1.1');
+    expect(headerText(edge!)).toContain('HTTP · h2c');
+  });
+
+  it('calls an h2c listener without gRPC a gRPC / HTTP/2 one and still writes its transport', () => {
+    const config = trafficFixture();
+    config.spec.listeners.push({ id: 'h2c-plain', address: '0.0.0.0:9999', protocol: 'HTTP', http2: true });
+    show(config);
+    const heads = bodies().map(headerText);
+    const plain = heads.find((h) => h.includes('h2c-plain'))!;
+    expect(plain).toContain('gRPC / HTTP/2');
+    expect(plain).toContain('HTTP · h2c');
+    expect(plain).toContain('No streams');
+    expect(heads.find((h) => h.startsWith('secure'))).toContain('HTTPS');
+    expect(heads.find((h) => h.startsWith('secure'))).not.toContain('gRPC');
+  });
+
   it('shows the warning tone on an unknown listener and one "No routes" row for a listener without routes', () => {
     const config = trafficFixture();
     config.spec.routes = config.spec.routes.filter((r) => r.id !== 'site');
@@ -94,6 +114,27 @@ describe('TopologyTable', () => {
     expect(legacy).toHaveTextContent('Any host');
   });
 
+  it('shows every method of a route as its own chip, however many there are', () => {
+    const config = trafficFixture();
+    config.spec.routes.find((r) => r.id === 'orders')!.matches[0]!.methods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'];
+    show(config);
+    const cell = screen.getByRole('table').querySelector('tr[data-route="orders"] td[data-label="Match"]') as HTMLElement;
+    for (const method of ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']) expect(within(cell).getByText(method)).toBeInTheDocument();
+    expect(within(cell).queryByText(/^\+\d/)).toBeNull();
+  });
+
+  it('lists every path of a route with several matches, and finds the route by a later one', async () => {
+    const config = trafficFixture();
+    config.spec.routes.find((r) => r.id === 'orders')!.matches.push({ path: { type: 'Exact', value: '/v2/health' }, methods: [] });
+    const user = show(config);
+    const cell = screen.getByRole('table').querySelector('tr[data-route="orders"] td[data-label="Match"]') as HTMLElement;
+    expect(cell).toHaveTextContent('prefix /orders');
+    expect(within(cell).getByText('/v2/health')).toBeInTheDocument();
+    await user.type(screen.getByRole('searchbox', { name: 'Search routes' }), '/v2');
+    expect(screen.getByRole('status')).toHaveTextContent('1 of 3 routes');
+    expect(Array.from(screen.getByRole('table').querySelectorAll('tr[data-route]')).map((r) => r.getAttribute('data-route'))).toEqual(['orders']);
+  });
+
   it('gives every upstream of a route its id, a weight bar and its share in percent', () => {
     show();
     const orders = screen.getByRole('table').querySelector('tr[data-route="orders"]')!;
@@ -109,6 +150,10 @@ describe('TopologyTable', () => {
     expect(within(orders).getByTitle('Rate limit: per-user')).toHaveTextContent('Rate limit');
     expect(within(orders).getByTitle('Lua: add-header')).toHaveTextContent('Lua');
     expect(within(orders).queryByText(/^\+\d/)).toBeNull();
+    // The ids are text too, not only a tooltip: a keyboard or screen reader user reads them.
+    expect(within(orders).getByText(': login')).toHaveClass('visually-hidden');
+    expect(within(orders).getByText(': per-user')).toHaveClass('visually-hidden');
+    expect(within(orders).getByText(': add-header')).toHaveClass('visually-hidden');
 
     const config = trafficFixture();
     config.spec.plugins.push({ id: 'enrich', kind: 'python', server: 'enrich', plugin: 'tier', config: {}, owned_headers: ['x-tier'] });
@@ -118,6 +163,8 @@ describe('TopologyTable', () => {
     const wide = screen.getByRole('table').querySelector('tr[data-route="orders"]')! as HTMLElement;
     expect(within(wide).getByText('+1')).toBeInTheDocument();
     expect(within(wide).getByTitle('Python: enrich')).toHaveTextContent('+1');
+    // The folded step is named in text, not only in the tooltip.
+    expect(within(wide).getByText(': Python: enrich')).toHaveClass('visually-hidden');
     expect(within(wide).getByText('JWT')).toBeInTheDocument();
   });
 
@@ -212,14 +259,28 @@ describe('TopologyTable on narrow screens', () => {
     expect(narrow).toMatch(/thead[\s\S]*clip/);
   });
 
+  it('lets the path wrap instead of clipping it', () => {
+    expect(css).toMatch(/\.path\s*\{[^}]*overflow-wrap:\s*anywhere/);
+    expect(css).not.toMatch(/\.path\s*\{[^}]*(text-overflow|white-space:\s*nowrap)/);
+  });
+
+  it('gives the upstream id a line of its own in a stacked block, with the bar below it', () => {
+    expect(narrow).toMatch(/\.routeRow \.upstreams li\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+4ch/);
+    expect(narrow).toMatch(/\.routeRow \.upstreams li > \.bar\s*\{[^}]*grid-column:\s*1 \/ -1/);
+  });
+
   it('keeps the selected, lit and focused states visible in the stacked block', () => {
-    // The selected marker is a box-shadow on the row itself, so it still draws once the row is a block.
-    expect(css).toMatch(/\.selected\s*\{[^}]*box-shadow:\s*inset/);
+    // The selected marker is a shadow on the first cell; once the row is a block, on the row itself.
+    expect(css).toMatch(/\.selected > :first-child\s*\{[^}]*box-shadow:\s*inset/);
+    expect(narrow).toMatch(/\.selected\s*\{[^}]*box-shadow:\s*inset/);
+    // Never on the row of the wide table: not every engine paints it there.
+    expect(css.slice(0, css.indexOf('@media (max-width: 899px)'))).not.toMatch(/\.selected\s*\{[^}]*box-shadow/);
     // The focus ring is drawn on the row itself, inside its box, so the stacked block keeps it.
     expect(css).toMatch(/\.routeRow:focus-visible\s*\{[^}]*outline:\s*3px[^}]*outline-offset:\s*-3px/);
     expect(narrow).not.toMatch(/\.routeRow:focus-visible/);
     // Forced colours remove shadows and backgrounds: the marker falls back to a border.
-    expect(css).toMatch(/@media \(forced-colors: active\)[\s\S]*\.selected\s*\{[^}]*border-inline-start/);
+    expect(css).toMatch(/@media \(forced-colors: active\)\s*\{\s*\.selected > :first-child\s*\{[^}]*border-inline-start/);
+    expect(css).toMatch(/@media \(forced-colors: active\) and \(max-width: 899px\)\s*\{\s*\.selected\s*\{[^}]*border-inline-start/);
   });
 
   it('labels every cell of a route row, so the stacked block reads label then value', () => {
@@ -256,6 +317,15 @@ describe('TopologyTable accessible names', () => {
       const row = screen.getByRole('table').querySelector(`tr[data-route="${id}"]`) as HTMLElement;
       expect(within(row).getByRole('link', { name: id })).toBeInTheDocument();
     }
+  });
+
+  it('describes how to select a route: the table points at a hint naming the keys', () => {
+    show();
+    const table = screen.getByRole('table');
+    const hint = document.getElementById(table.getAttribute('aria-describedby')!);
+    expect(hint).toHaveTextContent('Press Enter or Space on a route row');
+    expect(hint).toHaveTextContent('Escape');
+    expect(table).toHaveAccessibleDescription(/Enter or Space/);
   });
 
   it('gives each upstream bar no accessible name of its own: the share is text next to it', () => {
