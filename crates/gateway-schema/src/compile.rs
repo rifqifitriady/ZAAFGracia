@@ -37,8 +37,6 @@ pub(crate) enum Scalar {
     String(Box<str>),
 }
 
-// The validator that reads the value of `Bool` arrives in the next task.
-#[expect(dead_code)]
 #[derive(Debug)]
 pub(crate) enum Node {
     /// The boolean schemas `true` and `false`.
@@ -96,18 +94,28 @@ pub struct Stats {
 
 /// A schema that passed the subset check. It is immutable and holds no state, so one value can
 /// be shared by every request.
-// The validator that reads `nodes` and `root` arrives in the next task.
-#[expect(dead_code)]
 #[derive(Debug)]
 pub struct CompiledSchema {
     pub(crate) nodes: Vec<Node>,
     pub(crate) root: NodeId,
-    stats: Stats,
+    pub(crate) stats: Stats,
 }
 
 impl CompiledSchema {
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// True when the root and every `Ref` target point at a node of the arena, and none is
+    /// still waiting for its definition. The compiler only returns schemas for which this holds;
+    /// the validator does not rely on it for memory safety, it fails closed when it is false.
+    pub(crate) fn refs_are_resolved(&self) -> bool {
+        let known = |id: NodeId| id != UNRESOLVED && (id as usize) < self.nodes.len();
+        known(self.root)
+            && self.nodes.iter().all(|node| match node {
+                Node::Ref(target) => known(*target),
+                Node::Bool(_) | Node::Schema(_) => true,
+            })
     }
 }
 
@@ -174,12 +182,14 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
                 patterns: 0,
                 ignored_annotations: builder.ignored,
             };
+            let schema = CompiledSchema {
+                nodes: builder.nodes,
+                root,
+                stats,
+            };
+            debug_assert!(schema.refs_are_resolved());
             Ok(Compiled {
-                schema: CompiledSchema {
-                    nodes: builder.nodes,
-                    root,
-                    stats,
-                },
+                schema,
                 notes: builder.notes,
                 dropped_notes: builder.dropped_notes,
             })

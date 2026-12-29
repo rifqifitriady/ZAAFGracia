@@ -1,4 +1,8 @@
-//! RFC 6901 pointers into the schema (compile problems, built from the document's own keys).
+//! RFC 6901 pointers: into the schema (compile problems, built from the document's own keys) and
+//! into the request body (violations, built only from array indexes and from property names
+//! that the schema itself declares).
+
+use crate::limits;
 
 /// Appends `/` and the escaped `segment` (`~` becomes `~0`, `/` becomes `~1`).
 pub(crate) fn push_segment(out: &mut String, segment: &str) {
@@ -31,6 +35,27 @@ pub(crate) fn cut_to_segments(pointer: &str, max: usize) -> &str {
         Some(index) => &pointer[..index],
         None => "",
     }
+}
+
+/// One step into a request body. A name always borrows from the compiled schema, never from
+/// the request, so text chosen by the client cannot end up in a pointer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Seg<'a> {
+    Index(usize),
+    Name(&'a str),
+}
+
+/// Renders a request-body pointer, cut to `limits::MAX_POINTER_BYTES` between two segments, so
+/// the result is always a valid pointer to an ancestor of the value.
+pub(crate) fn render(path: &[Seg<'_>]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            Seg::Index(index) => push_index(&mut out, *index),
+            Seg::Name(name) => push_segment(&mut out, name),
+        }
+    }
+    cut_to_segments(&out, limits::MAX_POINTER_BYTES).to_owned()
 }
 
 #[cfg(test)]
@@ -71,5 +96,28 @@ mod tests {
         // `~1` is one segment byte pair: "/a~1b" must not become "/a~"
         assert_eq!(cut_to_segments("/x/a~1b", 5), "/x");
         assert_eq!(cut_to_segments("/x/\u{e9}\u{e9}", 5), "/x");
+    }
+
+    #[test]
+    fn renders_names_and_indexes() {
+        let path = [Seg::Name("items"), Seg::Index(3), Seg::Name("a/b")];
+        assert_eq!(render(&path), "/items/3/a~1b");
+        assert_eq!(render(&[]), "");
+    }
+
+    #[test]
+    fn a_rendered_pointer_stops_at_the_last_whole_segment_that_fits() {
+        let long = "x".repeat(200);
+        let path = [Seg::Name(&long), Seg::Name(&long), Seg::Index(1)];
+        let out = render(&path);
+        assert_eq!(out, format!("/{long}"));
+        assert!(out.len() <= limits::MAX_POINTER_BYTES);
+        // an escape is never split: this name is 130 bytes escaped, the pair is over the cap
+        let slashes = "/".repeat(65);
+        let path = [Seg::Name(&slashes), Seg::Name(&slashes)];
+        assert_eq!(render(&path), format!("/{}", "~1".repeat(65)));
+        // a first segment that is already too long leaves the root
+        let huge = "y".repeat(300);
+        assert_eq!(render(&[Seg::Name(&huge)]), "");
     }
 }
