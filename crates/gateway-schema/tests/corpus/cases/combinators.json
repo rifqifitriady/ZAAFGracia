@@ -47,6 +47,33 @@
     ]
   },
   {
+    "description": "allOf reports at the combinator even when a branch fails deeper",
+    "schema": { "allOf": [{ "properties": { "a": { "type": "string" } } }] },
+    "tests": [
+      { "description": "valid", "instance": { "a": "x" }, "expect": "valid" },
+      { "description": "the branch fails at a member", "instance": { "a": 1 }, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "oneOf reports at the combinator even when every branch fails deeper",
+    "schema": { "oneOf": [
+      { "properties": { "a": { "type": "string" } } },
+      { "properties": { "a": { "type": "boolean" } } } ] },
+    "tests": [
+      { "description": "a string matches the first branch only", "instance": { "a": "x" }, "expect": "valid" },
+      { "description": "both branches fail at a member", "instance": { "a": 1 }, "expect": { "keyword": "oneOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "anyOf holds when several branches match",
+    "schema": { "anyOf": [{ "type": "integer" }, { "minimum": 0 }] },
+    "tests": [
+      { "description": "both branches match", "instance": 5, "expect": "valid" },
+      { "description": "only the second matches", "instance": 0.5, "expect": "valid" },
+      { "description": "neither matches", "instance": -0.5, "expect": { "keyword": "anyOf", "pointer": "" } }
+    ]
+  },
+  {
     "description": "additionalProperties sees only its own schema's properties",
     "schema": { "allOf": [
       { "properties": { "a": true }, "additionalProperties": false },

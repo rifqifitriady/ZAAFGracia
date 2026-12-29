@@ -1,10 +1,13 @@
-//! Loading of the corpus files, shared by `corpus.rs` and `differential.rs`.
+//! Loading of the corpus files, shared by the test files that run the corpus.
 #![allow(dead_code)]
 
 use std::fs;
 use std::path::PathBuf;
 
 use serde_json::Value;
+
+/// The corpus must not shrink by accident. Raise it when cases are added.
+pub const MIN_CASES: usize = 133;
 
 #[derive(Debug)]
 pub struct Group {

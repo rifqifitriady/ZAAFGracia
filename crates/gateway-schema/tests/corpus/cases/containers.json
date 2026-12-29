@@ -35,7 +35,7 @@
       { "description": "both right", "instance": { "a": 1, "b": "x" }, "expect": "valid" },
       { "description": "an extra member is fine", "instance": { "a": 1, "z": null }, "expect": "valid" },
       { "description": "a wrong", "instance": { "a": "x" }, "expect": { "keyword": "type", "pointer": "/a" } },
-      { "description": "visited in sorted order, not in the client's", "instance": { "b": 1, "a": "x" }, "expect": { "keyword": "type", "pointer": "/a" } }
+      { "description": "declared properties are checked in name order", "instance": { "b": 1, "a": "x" }, "expect": { "keyword": "type", "pointer": "/a" } }
     ]
   },
   {

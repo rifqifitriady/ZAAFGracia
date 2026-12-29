@@ -9,6 +9,14 @@
     ]
   },
   {
+    "description": "const comes before the bounds",
+    "schema": { "const": "abc", "minLength": 5 },
+    "tests": [
+      { "description": "not the constant, and too short", "instance": "xyz", "expect": { "keyword": "const", "pointer": "" } },
+      { "description": "the constant, then the bound", "instance": "abc", "expect": { "keyword": "minLength", "pointer": "" } }
+    ]
+  },
+  {
     "description": "each bound family applies to its own kind of value",
     "schema": { "minLength": 5, "minimum": 5, "minItems": 5, "minProperties": 5 },
     "tests": [

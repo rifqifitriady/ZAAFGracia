@@ -8,16 +8,12 @@
 //!              { "description": "...", "instance": ..., "expect": { "keyword": "type", "pointer": "/a" } } ] }
 //! ```
 //!
-//! The same files feed the differential test against the reference library
-//! (`tests/differential.rs`). Every group must compile; every expectation must hold exactly.
+//! Every group must compile; every expectation must hold exactly.
 
 mod corpus_support;
 
-use corpus_support::{Expect, load_groups};
+use corpus_support::{Expect, MIN_CASES, load_groups};
 use gateway_schema::{Keyword, ValidateLimits, Verdict, compile};
-
-/// The corpus must not shrink by accident. Raise it when cases are added.
-const MIN_CASES: usize = 120;
 
 #[test]
 fn every_case_of_the_corpus_holds() {
@@ -72,7 +68,7 @@ fn the_corpus_expects_every_keyword_at_least_once() {
     }
     for keyword in Keyword::ALL {
         if keyword == Keyword::Pattern {
-            continue; // the pattern task adds its own corpus file
+            continue; // `pattern` is not compiled yet; its cases arrive with it
         }
         assert!(
             seen.contains(keyword.as_str()),
