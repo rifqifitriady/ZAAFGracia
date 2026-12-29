@@ -45,11 +45,12 @@ _KEY_BLOCK = re.compile(rb"-----BEGIN ((?:RSA |EC )?PRIVATE KEY)-----(" + _BODY 
 
 @dataclass(frozen=True)
 class HeldRef:
-    """A `PinRef` of the distributor core: the id, the version (an integer, the core's type) and the digest."""
+    """A `PinRef` of the distributor core: the id, the version (an integer, the core's type) and the digest.
+    Only the id is shown in `repr`: the version and the digest derive from the value."""
 
     secret_id: str
-    version: int
-    sha256: bytes
+    version: int = field(repr=False)  # the first 8 bytes of the value's digest: left out of `repr`
+    sha256: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -110,9 +111,26 @@ def shape(certificate: bytes, key: bytes) -> bool:
     return bool(chain) and _blocks_only(key, _KEY_BLOCK, limit=1) == 1
 
 
+def _encoded_limit(decoded: int) -> int:
+    """The longest base64 text that can decode to `decoded` bytes or fewer (rounded up to whole groups)."""
+    return 4 * ((decoded + 2) // 3)
+
+
+def oversized(obj: dict[str, Any]) -> bool:
+    """True if a value (or both together) is larger than the node's limit, judged from the length of the
+    base64 text alone, before anything is decoded."""
+    data = obj.get("data")
+    if not isinstance(data, dict):
+        return False
+    lengths = [len(data[name]) for name in (CERTIFICATE_KEY, PRIVATE_KEY_KEY) if isinstance(data.get(name), str)]
+    return any(length > _encoded_limit(MAX_VALUE_BYTES) for length in lengths) or sum(lengths) > _encoded_limit(MAX_BUNDLE_BYTES)
+
+
 def parse(namespace: str, name: str, obj: dict[str, Any]) -> State:
     """The state of one Secret object: `Loaded`, or the code `certificate_invalid`. Never raises on content."""
     data = obj.get("data")
+    if oversized(obj):
+        return CERTIFICATE_INVALID
     if obj.get("type") != TLS_TYPE or not isinstance(data, dict) or set(data) != {CERTIFICATE_KEY, PRIVATE_KEY_KEY}:
         return CERTIFICATE_INVALID
     try:
@@ -170,8 +188,13 @@ class TlsSecrets:
             async with gate:
                 await self._read(namespace, name)
 
-        await asyncio.gather(*(one(namespace, name) for namespace, name in self.names))
+        outcomes = await asyncio.gather(*(one(namespace, name) for namespace, name in self.names), return_exceptions=True)
         self._metrics.tls_secrets_loaded.set(self.loaded())
+        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError)]
+        for failure in failures:
+            log("tls_secret_read_failed", reason=type(failure).__name__)  # the type only, never the text
+        if failures:
+            raise failures[0]  # every Secret was still read; a failure of the callback ends the loop as before
 
     async def run(self, stop: asyncio.Event, *, interval: float | None = None) -> None:
         """Polls until `stop` is set; the first pass runs at once."""
@@ -197,7 +220,7 @@ class TlsSecrets:
             result, new = "unavailable", None
         else:
             new = parse(namespace, name, obj)
-            result = "ok" if isinstance(new, Loaded) else "invalid"
+            result = "ok" if isinstance(new, Loaded) else ("too_large" if oversized(obj) else "invalid")
         self._metrics.secret_reads.inc(result=result)
         if new is None or self._state.get(key) == new:
             return

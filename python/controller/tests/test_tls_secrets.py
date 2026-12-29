@@ -17,7 +17,7 @@ from gateway_controller.adapter import CERTIFICATE_INVALID, SECRET_FORBIDDEN, Se
 from gateway_controller.kube import KubeClient, TokenSource
 from gateway_controller.metrics import ControllerMetrics
 from gateway_controller.settings import ConfigError, parse_settings
-from gateway_controller.tls_secrets import MAX_BUNDLE_BYTES, MAX_VALUE_BYTES, HeldPin, Loaded, TlsSecrets, bundle_within_limit, parse, shape
+from gateway_controller.tls_secrets import MAX_BUNDLE_BYTES, MAX_VALUE_BYTES, HeldPin, Loaded, TlsSecrets, bundle_within_limit, oversized, parse, shape
 
 SECRETS = "/api/v1/secrets"
 CANARY = "CANARY-7f3a91c2d4e5"
@@ -219,6 +219,60 @@ def test_missing_forbidden_invalid_and_oversized_secrets_get_their_codes(tmp_pat
     asyncio.run(scenario())
 
 
+def test_a_value_over_the_limit_is_too_large_and_is_never_decoded(tmp_path: Path, pair: tuple[bytes, bytes], monkeypatch: pytest.MonkeyPatch) -> None:
+    certificate, key = pair
+    decoded: list[int] = []
+    real = base64.b64decode
+
+    def watching(value: Any, *args: Any, **kwargs: Any) -> bytes:
+        decoded.append(len(value))
+        return real(value, *args, **kwargs)
+
+    async def scenario() -> None:
+        async with Rig(tmp_path, "big", "edge", "fine") as rig:
+            rig.fake.apply(SECRETS, secret("big", certificate, b"A" * (2 * 1024 * 1024)))  # about 2.8 MiB of base64, under the response cap
+            rig.fake.apply(SECRETS, secret("edge", certificate, key + b" " * (MAX_VALUE_BYTES - len(key) + 1)))
+            rig.fake.apply(SECRETS, secret("fine", certificate, key))
+            monkeypatch.setattr("gateway_controller.tls_secrets.base64.b64decode", watching)
+            await rig.tls.poll_once()
+            states = rig.tls.states("gateway-system", ["big", "edge", "fine"])
+            assert states["big"] == CERTIFICATE_INVALID and states["edge"] == CERTIFICATE_INVALID and isinstance(states["fine"], Loaded)
+            text = rig.metrics.render()
+            assert 'gateway_controller_secret_reads_total{result="too_large"} 1' in text  # "big": the length says so before any decoding
+            assert 'gateway_controller_secret_reads_total{result="invalid"} 1' in text  # "edge": within the text limit, refused by the shape
+            assert max(decoded) <= len(b64(b"x" * MAX_VALUE_BYTES))  # no oversized text was ever decoded
+
+    asyncio.run(scenario())
+
+
+def test_the_encoded_size_check_matches_the_decoded_limit() -> None:
+    limit = len(b64(b"x" * MAX_VALUE_BYTES))
+    assert not oversized({"data": {"tls.crt": "A" * limit, "tls.key": "A" * limit}})
+    assert oversized({"data": {"tls.crt": "A" * (limit + 4), "tls.key": "A"}})
+    assert not oversized({"data": {"tls.crt": 5, "tls.key": None}}) and not oversized({})
+
+
+def test_a_failing_callback_does_not_stop_the_other_reads_and_is_logged_by_type(tmp_path: Path, pair: tuple[bytes, bytes], capsys: pytest.CaptureFixture[str]) -> None:
+    certificate, key = pair
+
+    async def scenario() -> None:
+        async with Rig(tmp_path, "one", "two") as rig:
+            rig.fake.apply(SECRETS, secret("one", certificate, key))
+            rig.fake.apply(SECRETS, secret("two", certificate + b"\n", key))
+
+            def failing(namespace: str, name: str) -> None:
+                raise RuntimeError(CANARY)
+
+            rig.tls._on_change = failing
+            with pytest.raises(RuntimeError):
+                await rig.tls.poll_once()
+            assert rig.tls.known("gateway-system", ["one", "two"]) and "gateway_controller_tls_secrets_loaded 2" in rig.metrics.render()
+
+    asyncio.run(scenario())
+    logged = capsys.readouterr().err
+    assert "RuntimeError" in logged and CANARY not in logged
+
+
 def test_an_outage_keeps_the_last_state_and_a_secret_that_goes_away_is_reported(tmp_path: Path, pair: tuple[bytes, bytes]) -> None:
     certificate, key = pair
 
@@ -299,10 +353,15 @@ def test_no_value_reaches_a_log_a_metric_a_repr_or_an_error(tmp_path: Path, pair
             await rig.tls.poll_once()
             good = rig.tls.states("gateway-system", ["good"])["good"]
             assert isinstance(good, Loaded)
-            return capsys.readouterr().err + rig.metrics.render() + repr(good) + str(rig.tls.states("gateway-system", ["bad", "good"])) + repr(good.pins)
+            shown = [repr(good), str(good), repr(good.pins), str(good.pins), *(f"{form(pin)} {form(pin.pin)}" for pin in good.pins for form in (repr, str))]
+            return capsys.readouterr().err + rig.metrics.render() + " ".join(shown) + str(rig.tls.states("gateway-system", ["bad", "good"]))
 
     rendered = asyncio.run(scenario())
     pem_line = key.decode().splitlines()[1]
     digest = hashlib.sha256(certificate + b"\n").hexdigest()
-    for needle in (CANARY, pem_line, pem_line[:20], digest, b64(key)[:24]):
+    key_digest = hashlib.sha256(key).digest()
+    needles = [CANARY, pem_line, pem_line[:20], digest, b64(key)[:24]]
+    needles += [repr(key_digest), repr(key_digest[:8]), key_digest.hex(), key_digest[:8].hex(), str(int.from_bytes(key_digest[:8], "big"))]
+    needles += [repr(key[:8]), key[:8].hex()]
+    for needle in needles:
         assert needle not in rendered, needle
