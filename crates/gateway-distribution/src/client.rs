@@ -377,6 +377,8 @@ impl Fencing {
                 supported_payload_formats: vec![PAYLOAD_FORMAT.to_string()],
                 capabilities: self.capabilities.clone(),
                 active_revision: self.active().map(RevisionKey::to_proto),
+                // Filled in once the node keeps credential sets.
+                credential_state: Vec::new(),
             })),
         }
     }
@@ -3026,7 +3028,7 @@ mod tests {
 
         pub enum Wire {
             Opened(u64, String),
-            Message(u64, proto::NodeMessage),
+            Message(u64, Box<proto::NodeMessage>),
         }
 
         pub enum Out {
@@ -3307,7 +3309,7 @@ mod tests {
                                 }
                                 buf.advance(5);
                                 let message = proto::NodeMessage::decode(buf.split_to(len).freeze()).unwrap();
-                                let _ = wire.send(Wire::Message(n, message));
+                                let _ = wire.send(Wire::Message(n, Box::new(message)));
                             }
                         }
                         _ => break,

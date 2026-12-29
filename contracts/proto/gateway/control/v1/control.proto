@@ -19,6 +19,8 @@ message NodeMessage {
     Hello hello = 1;
     ApplyResult apply_result = 2;
     Heartbeat heartbeat = 3;
+    // The answer to a credential_set or credential_delta (E2b2).
+    CredentialApplyResult credential_result = 4;
   }
 }
 
@@ -26,6 +28,11 @@ message ControlMessage {
   oneof payload {
     Snapshot snapshot = 1;
     Heartbeat heartbeat = 2;
+    // Credential state travels on its own lane, with its own (epoch,
+    // generation) per key set, outside revisions and rollouts (E2b2).
+    CredentialSet credential_set = 3;
+    CredentialDelta credential_delta = 4;
+    CredentialSetStatus credential_status = 5;
   }
 }
 
@@ -38,6 +45,8 @@ message Hello {
   repeated string supported_payload_formats = 4;
   repeated string capabilities = 5;
   Revision active_revision = 6;
+  // The credential sets the node holds in memory (E2b2); empty after a start.
+  repeated CredentialState credential_state = 7;
 }
 
 message Revision {
@@ -112,4 +121,107 @@ message ApplyResult {
 
 message Heartbeat {
   uint64 sequence = 1;
+}
+
+
+// ---- Credential channel (E2b2) ----------------------------------------------
+// Each message names a key set and carries that set's own epoch and
+// generation. The epoch is the deployment set's (administrative fence); the
+// generation rises by one per change of the key set.
+
+enum CredentialKind {
+  CREDENTIAL_KIND_UNSPECIFIED = 0;
+  CREDENTIAL_KIND_API_KEY = 1;
+  // Reserved for E2d: a node NACKs it with CREDENTIAL_SET_INVALID until then.
+  CREDENTIAL_KIND_CLIENT_CERT = 2;
+}
+
+message CredentialState {
+  string key_set_id = 1;
+  uint64 epoch = 2;
+  uint64 generation = 3;
+}
+
+// A principal of the key set. Scopes and roles are sorted.
+message CredentialConsumer {
+  string id = 1;
+  string tenant = 2;
+  repeated string scopes = 3;
+  repeated string roles = 4;
+}
+
+// An API key's verifier. `mac` is HMAC-SHA-256 under verifier key
+// `vk_version`; the key itself is never in this message.
+message CredentialEntry {
+  // 10 raw bytes.
+  bytes lookup_id = 1;
+  uint32 vk_version = 2;
+  // 32 bytes.
+  bytes mac = 3;
+  // Index into CredentialSet.consumers (a full set only).
+  uint32 consumer_index = 4;
+  int64 expires_at_unix = 5;
+  // The consumer's id (a delta only: indexes shift when consumers change).
+  string consumer_id = 6;
+}
+
+message CredentialRevoked {
+  bytes lookup_id = 1;
+  // The original expiry of the revoked credential.
+  int64 until_unix = 2;
+}
+
+// Sensitive: the key is held in memory only. The generated Debug is skipped
+// on purpose and replaced by a redacting one (gateway-distribution).
+message VerifierKey {
+  uint32 vk_version = 1;
+  bytes key = 2;
+}
+
+message CredentialSet {
+  string key_set_id = 1;
+  CredentialKind kind = 2;
+  uint64 epoch = 3;
+  uint64 generation = 4;
+  int64 issued_at_unix = 5;
+  repeated CredentialConsumer consumers = 6;
+  repeated CredentialEntry credentials = 7;
+  repeated CredentialRevoked revoked = 8;
+  repeated VerifierKey verifier_keys = 9;
+  // SHA-256 of the canonical text of the set (see the node's digest rule).
+  bytes content_sha256 = 10;
+}
+
+message CredentialDelta {
+  string key_set_id = 1;
+  uint64 epoch = 2;
+  uint64 base_generation = 3;
+  uint64 generation = 4;
+  int64 issued_at_unix = 5;
+  repeated CredentialConsumer upserted_consumers = 6;
+  repeated string removed_consumer_ids = 7;
+  repeated CredentialEntry upserted_credentials = 8;
+  repeated bytes removed_lookup_ids = 9;
+  repeated CredentialRevoked revoked = 10;
+  repeated VerifierKey added_verifier_keys = 11;
+  repeated uint32 retired_vk_versions = 12;
+  // SHA-256 of the set this delta produces.
+  bytes result_sha256 = 13;
+}
+
+// The freshness beacon: the control plane consulted its database and the
+// key set is still at this generation.
+message CredentialSetStatus {
+  string key_set_id = 1;
+  uint64 epoch = 2;
+  uint64 generation = 3;
+}
+
+message CredentialApplyResult {
+  string node_id = 1;
+  string key_set_id = 2;
+  uint64 epoch = 3;
+  uint64 generation = 4;
+  ApplyStatus status = 5;
+  repeated ApplyError errors = 6;
 }
