@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## K1c — 29 Desember 2026
+
+- Kepemilikan sumber, ledger, adapter dan node untuk Kubernetes (K1c). Rust: `gatewayd` menerima `source` (`control-plane` atau `kubernetes`) pada bootstrap, menolak snapshot dari sumber lain dengan `SOURCE_KIND_MISMATCH` (di stream dan dari cache disk; cache sumber lain ditolak tanpa mengubah fencing), melaporkan `source` pada `/v1/status`, node managed melaporkan kapabilitas `secret_bundle` dan `kubernetes_source` (24 nama; node standalone tetap 22) dan `gatewayd check --context kubernetes` menerima tabel route dan backend kosong dengan peringatan `NO_ROUTES`. Inti distributor memeriksa gerbang sumber sebelum setiap tawaran, pengiriman dan pengiriman ulang. Python: modul `service`, `ownership`, `adapter`, `validate`, `tls_secrets`, `ledger`, `distribution`, `status` dan `reconcile` pada `python/controller`, perintah `fence` dan `takeover`, kunci konfigurasi `classes`, `sets`, `defaults`, `distributor`, `source_lease_seconds`, `ledger`, `secrets` dan `validator`. Keputusan dicatat di ADR-024.
+- `deploy/Dockerfile.controller` membawa `gatewayd` (konteks build bernama `gatewayd`) dan inti distributor; `controller.yml` membangun `gatewayd`, memasang inti dari sibling dan menyaring jalur Rust dan inti. Lock `requirements.lock` dan `requirements-runtime.lock` diperbarui (`cryptography`, `grpcio`, `protobuf`, `cffi`, `pycparser`; 13 pin runtime, 20 pin pengembangan) dan `tests/test_pins.py` menjaga pin inti sama dengan pin controller. Runbook baru `docs/runbooks/kubernetes.md`; OPERATIONS, PROJECT_STRUCTURE, README controller, README contoh dan IMPLEMENTATION_PLAN diselaraskan; jumlah nama kapabilitas node managed di OPERATIONS dikoreksi dari 23 menjadi 24.
+- Status bukti: seluruh test controller dan seluruh test Rust lulus di macOS terhadap fake API server dan `gatewayd` nyata; lihat `docs/evidence/kubernetes-k1c/README.md`. Belum dijalankan: CI Linux, build dan pemindaian image, API server Kubernetes nyata dan `kind` (K1d). Tidak ada uji beban atau benchmark.
+
 ## CI: pemindaian image gateway mingguan — 28 Desember 2026
 
 - Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.

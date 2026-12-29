@@ -5,15 +5,33 @@ on:
     branches: [main]
     paths:
       - "python/controller/**"
-      - "contracts/config/controller-v1alpha1.schema.json"
-      - "examples/kubernetes/controller-config.json"
+      - "python/distributor-core/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "tools/proto-gen/**"
+      - "contracts/proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - "examples/kubernetes/**"
       - "deploy/Dockerfile.controller"
       - ".github/workflows/controller.yml"
   pull_request:
     paths:
       - "python/controller/**"
-      - "contracts/config/controller-v1alpha1.schema.json"
-      - "examples/kubernetes/controller-config.json"
+      - "python/distributor-core/**"
+      - "apps/gatewayd/**"
+      - "crates/**"
+      - "tools/proto-gen/**"
+      - "contracts/proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "contracts/config/**"
+      - "examples/standalone/**"
+      - "examples/kubernetes/**"
       - "deploy/Dockerfile.controller"
       - ".github/workflows/controller.yml"
   schedule:
@@ -27,27 +45,55 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  OPENSSL_NO_VENDOR: "1"
+  CARGO_TERM_COLOR: always
+
 jobs:
   controller:
     name: Controller (Linux amd64, fake API server)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install python3-venv
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y python3-venv
-      - name: Install the controller (hash-checked)
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      # Restores the crate registry and the release build of gatewayd, so a warm run rebuilds only what changed.
+      # Caches written by a pull request stay scoped to that pull request.
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: controller-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            controller-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Install the controller and the distributor core (hash-checked)
         working-directory: python/controller
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.lock
+          # The distributor core is a sibling package: its third-party pins are the ones just installed from the lock.
+          .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e ../distributor-core
           .venv/bin/python -m pip install --disable-pip-version-check --no-deps --no-build-isolation -e .
-      - name: Tests (unit and fake API server)
+      - name: Tests (unit, fake API server, real gatewayd)
         working-directory: python/controller
+        env:
+          ZAAF_GATEWAYD: ${{ github.workspace }}/target/release/gatewayd
         run: .venv/bin/python -m pytest -q
       - name: The shipped example config passes `check`
         working-directory: python/controller
@@ -56,13 +102,44 @@ jobs:
   image:
     name: Controller image (Linux amd64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake libssl-dev pkg-config python3-venv
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      # Restores the crate registry and the release build of gatewayd, so a warm run rebuilds only what changed.
+      # Caches written by a pull request stay scoped to that pull request.
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: controller-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            controller-cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build gatewayd
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked -p gatewayd
+      - name: Stage gatewayd as the image's build context
+        run: |
+          mkdir -p "$RUNNER_TEMP/gatewayd-context"
+          install -m 0755 target/release/gatewayd "$RUNNER_TEMP/gatewayd-context/gatewayd"
       - name: Build the image
-        run: docker build -f deploy/Dockerfile.controller -t zaaf-gracia-controller:ci .
+        run: docker build -f deploy/Dockerfile.controller --build-context gatewayd="$RUNNER_TEMP/gatewayd-context" -t zaaf-gracia-controller:ci .
+      - name: The image carries a gatewayd that can check a document and the distributor core
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/gatewayd zaaf-gracia-controller:ci --version
+          docker run --rm --entrypoint /opt/controller/bin/python zaaf-gracia-controller:ci -c "import gateway_distributor, gateway_controller"
       - name: The image checks the example config with a read-only root filesystem and runs as uid 10001
         run: |
           docker run --rm --read-only \

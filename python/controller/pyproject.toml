@@ -9,8 +9,14 @@ description = "ZAAF Gracia Kubernetes controller: watches, leader election and a
 readme = "README.md"
 requires-python = ">=3.12"
 license = "GPL-3.0-only"
+# cryptography, grpcio and protobuf are the distributor core's packages (python/distributor-core): the controller
+# lists them so its hash-checked lock holds them, and installs the core itself with `pip install --no-deps -e`.
+# tests/test_pins.py keeps these pins equal to the core's.
 dependencies = [
+  "cryptography==50.0.2",
+  "grpcio==1.85.4",
   "httpx2==2.16.2",
+  "protobuf==7.36.2",
 ]
 
 [project.optional-dependencies]

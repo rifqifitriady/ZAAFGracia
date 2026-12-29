@@ -11,3 +11,10 @@ Manifest JSON diterima kubectl; penyusunan blueprint ini tidak menerapkan resour
 Contoh resource bukan bukti UI/controller berjalan. UI U4 menampilkan source owner/provenance secara read-only; tidak menulis konfigurasi K8s melalui jalur Admin API paralel.
 
 Lihat [PRD terbaru](../../docs/PRD.md), [UI/UX](../../docs/ui/WEB_CONSOLE_DESIGN.md), [palette/font/design system](../../docs/ui/DESIGN_SYSTEM.md) dan [rencana implementasi](../../docs/IMPLEMENTATION_PLAN.md). Requirement baru masih planned.
+
+## controller-config.json (K1b, K1c)
+
+Configuration of `gateway-controller`: one set (the Gateway `gateway-system/public`, served by the pods of the StatefulSet
+`public-dp`), its two listeners and one TLS Secret, and the distributor's listen address and certificates. Check it with
+`gateway-controller check --config examples/kubernetes/controller-config.json`. The ledger ConfigMap (`zaaf-gracia-ledger`), the Lease,
+the GatewayClass, the StatefulSet and the Secrets are created by the operator; the manifests that do so arrive with K1d.
