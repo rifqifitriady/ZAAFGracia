@@ -1,4 +1,4 @@
--- ZAAF Gracia control plane E2b2: API key sets, consumers, credentials and the credential channel
+-- ZAAF Gracia control plane: API key sets, consumers, credentials and the credential channel
 -- (E2 spec 10.2). Adds tables; no earlier table changes meaning, except that `node_status.held_reason`
 -- accepts one more value. Never edit after release: the runner refuses a database whose recorded
 -- checksum differs from this file.

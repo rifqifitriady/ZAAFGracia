@@ -49,8 +49,11 @@ class KeySetBody(BaseModel):
     max_lifetime_days: int = Field(default=366, ge=1, le=1830, strict=True)
 
 
-class ConsumerFields(BaseModel):
+class ConsumerCreate(BaseModel):
+    """A new consumer: every field but the id has a default."""
+
     model_config = ConfigDict(extra="forbid")
+    id: str = Field(pattern=CONSUMER_PATTERN)
     tenant: str = Field(default="default", pattern=TENANT_PATTERN)
     description: str | None = Field(default=None, max_length=256, pattern=CLEAN_TEXT_PATTERN)
     scopes: list[Claim] = Field(default_factory=list, max_length=8)
@@ -58,8 +61,16 @@ class ConsumerFields(BaseModel):
     disabled: bool = False
 
 
-class ConsumerCreate(ConsumerFields):
-    id: str = Field(pattern=CONSUMER_PATTERN)
+class ConsumerReplace(BaseModel):
+    """The whole mutable part of a consumer. `PUT` replaces the consumer, so no field has a default: a body
+    that leaves one out would otherwise reset it (the tenant to `default`, the scopes and roles to none)."""
+
+    model_config = ConfigDict(extra="forbid")
+    tenant: str = Field(pattern=TENANT_PATTERN)
+    scopes: list[Claim] = Field(max_length=8)
+    roles: list[Claim] = Field(max_length=8)
+    description: str | None = Field(max_length=256, pattern=CLEAN_TEXT_PATTERN)
+    disabled: bool
 
 
 class CredentialBody(BaseModel):
@@ -97,7 +108,7 @@ def _lookup(text: str) -> bytes:
     return found
 
 
-def _check_claims(body: ConsumerFields) -> None:
+def _check_claims(body: ConsumerCreate | ConsumerReplace) -> None:
     if len({*body.scopes}) != len(body.scopes) or len({*body.roles}) != len(body.roles):
         raise Problem(422, "request_invalid", "The request body is not valid.",
                       errors=[{"code": "duplicate_claim", "pointer": "/scopes", "message": "scopes and roles must not repeat a value"}])
@@ -165,6 +176,18 @@ async def _check_size(conn: Connection, set_id: UUID, key_set: str) -> None:
         raise Problem(409, "credential_set_full", "The key set would pass the size one message may have.")
 
 
+async def _lock_set(conn: Connection, set_id: UUID) -> None:
+    """The set lock, as publish takes it: READ COMMITTED so a server default of REPEATABLE READ or SERIALIZABLE cannot
+    make the reads that follow use a snapshot from before the lock was granted, and a wait past 5 s is `set_busy`."""
+    await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    await conn.execute("SET LOCAL lock_timeout = '5s'")
+    await conn.execute("SET LOCAL statement_timeout = '10s'")
+    try:
+        await sets_store.lock(conn, set_id)
+    except psycopg.errors.LockNotAvailable:
+        raise Problem(503, "set_busy", "Another change holds this deployment set.", headers={"Retry-After": "1"}) from None
+
+
 def _entry(request: Request, access: SetAccess, action: str, key_set: str) -> Any:
     """The audit entry of an action on a key set. A path segment that is not a key set id (a mistake, or a key
     pasted into the URL) is never written down."""
@@ -200,6 +223,9 @@ async def create_key_set(request: Request, access: SetAccess = Depends(set_acces
         set_id = access.deployment_set.id
         try:
             async with services.db.connection() as conn, conn.transaction():
+                # The count and the insert run under the set lock, as a delete does, so two creates cannot both
+                # pass the limit. No credential change takes the set lock, so no other order meets this one.
+                await _lock_set(conn, set_id)
                 if await store.count_key_sets(conn, set_id) >= store.MAX_KEY_SETS_PER_SET:
                     raise Problem(409, "key_set_limit", "The set already holds the most key sets it may.")
                 row = await store.create_key_set(conn, set_id, body.id, body.max_lifetime_days, access.caller.subject)
@@ -230,7 +256,7 @@ async def delete_key_set(request: Request, key_set: str, access: SetAccess = Dep
             # first makes a delete and a publish of a document that declares the key set run one after the
             # other, so one of them sees the other. No credential change takes the set lock, so the order
             # (set, then key set) cannot meet another order.
-            await sets_store.lock(conn, set_id)
+            await _lock_set(conn, set_id)
             await _live(conn, set_id, key_set, lock=True)
             if await _declared_by_newest(conn, set_id, key_set):
                 raise Problem(409, "key_set_in_use", "The newest published revision declares this key set.")
@@ -304,7 +330,7 @@ async def update_consumer(
     _note_consumer(entry, consumer_id)
     async with audited(services.db, entry):
         expected = parse_if_match(if_match_of(request))
-        body = await read_json(request, ConsumerFields)
+        body = await read_json(request, ConsumerReplace)
         _check_claims(body)
         set_id = access.deployment_set.id
         async with services.db.connection() as conn, conn.transaction():

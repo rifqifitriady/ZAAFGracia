@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx2
+import psycopg
+import psycopg.sql
 import pytest
-from conftest import create_set, example_document, publish, put_draft, rows, validate
+from conftest import create_set, example_document, publish, put_draft, rows, run_app, validate
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway_control import api_keys
 from gateway_control.settings import Settings
+from gateway_control.store import sets as sets_store
 
 BASE = "/api/v1/deployment-sets"
 
@@ -132,7 +140,7 @@ def test_consumer_updates_need_the_current_version(world: World) -> None:
     url = f"{world.base}/partners/consumers/acme"
     current = world.api.get(url, headers=world.roles["viewer"])
     assert current.headers["etag"] == '"1"'
-    body = {"tenant": "default", "scopes": ["orders:read", "orders:write"], "roles": ["partner"]}
+    body = {"tenant": "default", "scopes": ["orders:read", "orders:write"], "roles": ["partner"], "description": None, "disabled": False}
     assert world.api.put(url, json=body, headers=world.roles["publisher"]).status_code == 428
     updated = world.api.put(url, json=body, headers={**world.roles["publisher"], "If-Match": '"1"'})
     assert updated.status_code == 200 and updated.json()["version"] == 2 and updated.json()["scopes"] == ["orders:read", "orders:write"]
@@ -164,10 +172,54 @@ def test_a_consumer_with_active_credentials_cannot_be_deleted_and_its_id_is_not_
     assert again.status_code == 409 and again.json()["code"] == "consumer_exists"
 
 
+def full_consumer(consumer: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """The body of a replacement: every mutable field of the consumer as it is now, with the changes applied."""
+    current = {k: consumer[k] for k in ("tenant", "scopes", "roles", "description", "disabled")}
+    return {**current, **changes}
+
+
 def test_disabling_a_consumer_is_audited_as_such(world: World, database: str) -> None:
     url = f"{world.base}/partners/consumers/acme"
-    assert world.api.put(url, json={"disabled": True}, headers={**world.roles["publisher"], "If-Match": '"1"'}).status_code == 200
+    current = world.api.get(url, headers=world.roles["viewer"]).json()
+    assert world.api.put(url, json=full_consumer(current, disabled=True), headers={**world.roles["publisher"], "If-Match": '"1"'}).status_code == 200
     assert ("consumer.disable",) in rows(database, "SELECT action FROM audit_log")
+
+
+def test_a_partial_consumer_replacement_is_refused_and_changes_nothing(world: World, database: str) -> None:
+    publisher = world.roles["publisher"]
+    base = f"{world.base}/partners/consumers"
+    assert world.api.post(base, json={"id": "p1", "tenant": "partner-a", "scopes": ["orders:read"], "roles": ["buyer"], "description": "a partner"}, headers=publisher).status_code == 201
+    url = f"{base}/p1"
+    before = world.api.get(url, headers=world.roles["viewer"]).json()
+    generation = rows(database, "SELECT generation FROM key_sets WHERE id = 'partners'")
+    complete = full_consumer(before)
+    for field in complete:
+        partial = {k: v for k, v in complete.items() if k != field}
+        refused = world.api.put(url, json=partial, headers={**publisher, "If-Match": '"1"'})
+        assert refused.status_code == 422 and refused.json()["code"] == "request_invalid", field
+        assert [e["pointer"] for e in refused.json()["errors"]] == [f"/{field}"], field
+    only_disabled = world.api.put(url, json={"disabled": True}, headers={**publisher, "If-Match": '"1"'})
+    assert only_disabled.status_code == 422
+    assert [e["pointer"] for e in only_disabled.json()["errors"]] == ["/tenant", "/scopes", "/roles", "/description"]
+    after = world.api.get(url, headers=world.roles["viewer"]).json()
+    assert after == before and after["version"] == 1
+    assert rows(database, "SELECT generation FROM key_sets WHERE id = 'partners'") == generation
+
+
+def test_a_full_replacement_that_changes_only_disabled_keeps_the_rest(world: World) -> None:
+    publisher = world.roles["publisher"]
+    base = f"{world.base}/partners/consumers"
+    assert world.api.post(base, json={"id": "p1", "tenant": "partner-a", "scopes": ["orders:read"], "roles": ["buyer"], "description": "a partner"}, headers=publisher).status_code == 201
+    url = f"{base}/p1"
+    current = world.api.get(url, headers=world.roles["viewer"]).json()
+    off = world.api.put(url, json=full_consumer(current, disabled=True), headers={**publisher, "If-Match": '"1"'})
+    assert off.status_code == 200 and off.json()["version"] == 2
+    assert (off.json()["tenant"], off.json()["scopes"], off.json()["roles"], off.json()["description"], off.json()["disabled"]) == (
+        "partner-a", ["orders:read"], ["buyer"], "a partner", True)
+    on = world.api.put(url, json=full_consumer(off.json(), disabled=False), headers={**publisher, "If-Match": '"2"'})
+    assert on.status_code == 200 and on.json()["version"] == 3
+    assert (on.json()["tenant"], on.json()["scopes"], on.json()["roles"], on.json()["description"], on.json()["disabled"]) == (
+        "partner-a", ["orders:read"], ["buyer"], "a partner", False)
 
 
 def test_roles(world: World) -> None:
@@ -265,7 +317,8 @@ def test_a_key_pasted_into_a_path_is_refused_and_never_written_down(world: World
     publisher = world.roles["publisher"]
     assert world.api.post(f"{world.base}/partners/credentials/{key}/revoke", headers=publisher).status_code == 404
     assert world.api.post(f"{world.base}/partners/credentials/{key}/rotate", json={}, headers=publisher).status_code == 404
-    assert world.api.put(f"{world.base}/partners/consumers/{key}", json={}, headers={**publisher, "If-Match": '"1"'}).status_code == 404
+    body = {"tenant": "default", "scopes": [], "roles": [], "description": None, "disabled": False}
+    assert world.api.put(f"{world.base}/partners/consumers/{key}", json=body, headers={**publisher, "If-Match": '"1"'}).status_code == 404
     assert world.api.delete(f"{world.base}/{key}/consumers/acme", headers=publisher).status_code == 404
     assert key not in str(rows(database, "SELECT * FROM audit_log")) and key.split("_", 1)[1][16:] not in str(rows(database, "SELECT * FROM audit_log"))
 
@@ -312,3 +365,83 @@ def test_every_change_takes_one_generation_and_one_outbox_row(world: World, data
     generation = rows(database, "SELECT generation FROM key_sets")[0][0]
     assert rows(database, "SELECT generation FROM credential_outbox ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
     assert rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
+
+
+def hold_the_set_lock(dsn: str, set_id: str, seconds: float) -> threading.Thread:
+    """Another transaction holding the set row as a publish does, for `seconds`; returns once it holds it."""
+    locked = threading.Event()
+
+    def hold() -> None:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SELECT id FROM deployment_sets WHERE id = %s FOR NO KEY UPDATE", (set_id,))
+            locked.set()
+            time.sleep(seconds)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert locked.wait(10)
+    return holder
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_creating_and_deleting_key_sets_wait_for_the_set_lock_and_give_set_busy(world: World, database: str, method: str) -> None:
+    holder = hold_the_set_lock(database, world.set_id, 7)
+    started = time.monotonic()
+    try:
+        if method == "POST":
+            busy = world.api.post(world.base, json={"id": "other"}, headers=world.roles["admin"])
+        else:
+            busy = world.api.delete(f"{world.base}/partners", headers=world.roles["admin"])
+        waited = time.monotonic() - started
+    finally:
+        holder.join()
+    assert 4.5 <= waited < 7
+    assert (busy.status_code, busy.json()["code"], busy.headers["Retry-After"]) == (503, "set_busy", "1")
+    assert rows(database, "SELECT id FROM key_sets WHERE deleted_at IS NULL ORDER BY id") == [("partners",)]
+
+
+@pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+def test_key_set_changes_take_the_set_lock_under_read_committed(
+    make_client: Callable[..., TestClient], make_settings: Callable[..., Settings], secrets_section: dict[str, Any],
+    roles: dict[str, dict[str, str]], database: str, monkeypatch: pytest.MonkeyPatch, isolation: str,
+) -> None:
+    """With a stricter server default, a snapshot taken before the lock was granted would hide a publish that
+    committed meanwhile: the isolation level is set before the lock is asked for."""
+    with psycopg.connect(database, autocommit=True) as conn:
+        name = conn.execute("SELECT current_database()").fetchone()
+        assert name is not None
+        conn.execute(psycopg.sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}").format(
+            psycopg.sql.Identifier(name[0]), psycopg.sql.Literal(isolation)))
+    world = World(make_client(settings=make_settings(secrets=secrets_section)), roles)
+    seen: list[str] = []
+    original = sets_store.lock
+
+    async def spy(conn: Any, set_id: Any) -> None:
+        seen.append(str((await (await conn.execute("SHOW transaction_isolation")).fetchone())["transaction_isolation"]))
+        await original(conn, set_id)
+
+    monkeypatch.setattr(sets_store, "lock", spy)
+    assert world.api.post(world.base, json={"id": "other"}, headers=roles["admin"]).status_code == 201
+    assert world.api.delete(f"{world.base}/other", headers=roles["admin"]).status_code == 204
+    assert seen == ["read committed", "read committed"]
+
+
+def test_racing_key_set_creates_cannot_pass_the_limit(
+    world: World, make_app: Callable[..., FastAPI], make_settings: Callable[..., Settings], secrets_section: dict[str, Any], database: str
+) -> None:
+    for n in range(14):
+        assert world.api.post(world.base, json={"id": f"ks-{n}"}, headers=world.roles["admin"]).status_code == 201
+    assert rows(database, "SELECT count(*) FROM key_sets WHERE deleted_at IS NULL") == [(15,)]
+    # Both creates start while another transaction holds the set row, so they meet at the lock whatever the timing.
+    holder = hold_the_set_lock(database, world.set_id, 1.5)
+
+    async def scenario(http: httpx2.AsyncClient) -> list[httpx2.Response]:
+        return list(await asyncio.gather(*(http.post(world.base, json={"id": name}, headers=world.roles["admin"]) for name in ("one", "two"))))
+
+    try:
+        responses = asyncio.run(run_app(make_app(settings=make_settings(secrets=secrets_section)), scenario))
+    finally:
+        holder.join()
+    assert sorted(r.status_code for r in responses) == [201, 409]
+    assert [r.json()["code"] for r in responses if r.status_code == 409] == ["key_set_limit"]
+    assert rows(database, "SELECT count(*) FROM key_sets WHERE deleted_at IS NULL") == [(16,)]

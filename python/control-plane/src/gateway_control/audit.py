@@ -57,7 +57,7 @@ DETAIL_KEYS = frozenset(
         "secret_id",
         "secret_version",
         "secret_kind",
-        # E2b2: ids and generations of credentials, never a key
+        # credentials: ids and generations, never a key
         "key_set",
         "consumer_id",
         "credential_id",
