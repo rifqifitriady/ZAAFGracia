@@ -62,7 +62,7 @@ class World:
 
     async def declare(self, session: Session, generation: int = 1, needs: tuple[str, ...] = (KEY_SET,)) -> SetSnapshot:
         snapshot = dataclasses.replace(snapshot_of(session.set_id, generation), needs=needs)
-        await self.consumer.declare(session, snapshot)
+        await self.consumer.declare(session, [snapshot])
         return snapshot
 
     async def answer(self, session: Session, message: pb.ControlMessage, *, ack: bool = True, code: str = "") -> str | None:
@@ -412,6 +412,32 @@ def test_a_key_set_that_is_no_longer_declared_gives_up_its_place_at_the_gate(dat
         w.consumer.gate.queue[("edge-1", KEY_SET)] = None
         await w.declare(session, 2, needs=())
         assert not w.consumer.gate.queue and session.lane_state.lanes == {}
+
+    run(database, scenario)
+
+
+def test_a_key_set_is_sent_while_the_nodes_desired_or_newest_revision_declares_it(database: str) -> None:
+    set_id = UUID(insert_set(database, "union"))
+
+    async def scenario(w: World) -> None:
+        await seed(database, set_id)
+        conn = await connect(database)
+        try:
+            async with conn.transaction():
+                await store.create_key_set(conn, set_id, "internal", 366, "test")
+        finally:
+            await conn.close()
+        session = w.session("edge-1", set_id)
+        desired = dataclasses.replace(snapshot_of(set_id, 1), needs=(KEY_SET,))
+        newest = dataclasses.replace(snapshot_of(set_id, 2), needs=("internal",))
+        await w.consumer.declare(session, [desired])
+        [full] = await w.pump(session, after_snapshot=True)
+        await w.answer(session, full)
+        await w.consumer.declare(session, [newest, desired])  # a halted canary: the node's desired revision still declares it
+        assert set(session.lane_state.lanes) == {KEY_SET, "internal"}
+        assert session.lane_state.lanes[KEY_SET].held == (full.credential_set.epoch, full.credential_set.generation)
+        await w.consumer.declare(session, [newest])  # neither declares it any more: least privilege
+        assert set(session.lane_state.lanes) == {"internal"}
 
     run(database, scenario)
 

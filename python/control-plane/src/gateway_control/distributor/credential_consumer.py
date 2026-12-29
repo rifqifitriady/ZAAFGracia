@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -81,13 +81,15 @@ class CredentialConsumer:
     def close(self, session: Session) -> None:
         self.gate.release_all(session.node_id)
 
-    async def declare(self, session: Session, snapshot: SetSnapshot) -> None:
-        """The key sets the newest snapshot of this stream declares. A key set whose generation is not known yet is read
-        first, so the generation a snapshot waits for is not a stale one."""
+    async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
+        """The key sets this stream is sent: those its newest snapshot or its node's desired one declares (spec 5.2 step
+        7). A key set whose generation is not known yet is read first, so the generation a snapshot waits for is not a
+        stale one."""
         lanes = lanes_of(session)
-        if lanes.enabled and any(self.head(session.set_id, ks) is None for ks in snapshot.needs):
+        needs = {key_set for snapshot in snapshots for key_set in snapshot.needs}
+        if lanes.enabled and any(self.head(session.set_id, ks) is None for ks in needs):
             await self.refresh()
-        for key_set in lanes.declare(set(snapshot.needs), {ks: self.head(session.set_id, ks) for ks in snapshot.needs}):
+        for key_set in lanes.declare(needs, {ks: self.head(session.set_id, ks) for ks in needs}):
             self.gate.release((session.node_id, key_set))  # a place in the queue for a key set no longer declared
         if lanes.lanes:
             session.poke_lane()  # the loop takes a turn at once: a lane that is owed a set does not wait for its timer

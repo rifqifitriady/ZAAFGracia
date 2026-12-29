@@ -361,7 +361,9 @@ async def _next(messages: AsyncIterator[pb.NodeMessage]) -> pb.NodeMessage:
 async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
     """Sends `snapshot` now (returns its apply deadline), keeps it as the waiting one, or drops it
     for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
+    session.desired = snapshot  # every offer is the node's desired snapshot
     if not session.is_new(snapshot):
+        await _declare(d, session)  # the desired revision went back (a halted rollout): what it declares is served again
         await _release(d, session, snapshot)
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
@@ -374,11 +376,27 @@ async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, co
     if missing:
         session.waiting = None  # the newest generation supersedes an older waiting one
         return None
-    await d.lanes.declare(session, snapshot)
+    session.lane_newest = snapshot
+    await _declare(d, session)
     if session.in_flight is not None:
         session.waiting = snapshot
         return None
     return await _send(d, session, snapshot, context)
+
+
+async def _declare(d: DistributorCore, session: Session) -> None:
+    """Tells the host's lanes what they serve when it changed: the stream's newest compatible snapshot and the node's
+    desired one, if compatible. A key set is sent to a node only while its desired or its newest revision declares it."""
+    snapshots: list[SetSnapshot] = []
+    for snapshot in (session.lane_newest, session.desired):
+        if snapshot is None or any(snapshot.key == other.key for other in snapshots):
+            continue
+        if snapshot is session.lane_newest or not missing_for(snapshot, session.hello):
+            snapshots.append(snapshot)
+    keys = tuple(snapshot.key for snapshot in snapshots)
+    if keys != session.lanes_for:
+        session.lanes_for = keys
+        await d.lanes.declare(session, snapshots)
 
 
 async def _hold(d: DistributorCore, session: Session, snapshot: SetSnapshot, reason: str) -> None:
@@ -614,6 +632,7 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                         apply_deadline = sent
                 elif (lane_close := await d.lanes.on_message(session, message, loop.time())) is not None:
                     raise Close(grpc.StatusCode.UNAVAILABLE, lane_close)
+            await _declare(d, session)  # a retract can change the desired snapshot outside the loop
             deferred = session.deferred
             if deferred is not None and session.in_flight is None and d.lanes.releasable(session, deferred):
                 session.deferred = None

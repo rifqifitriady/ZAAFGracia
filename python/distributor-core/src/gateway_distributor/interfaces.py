@@ -92,8 +92,11 @@ class LaneHost(Protocol):
     def close(self, session: Session) -> None:
         """The stream ended; release what it held."""
 
-    async def declare(self, session: Session, snapshot: SetSnapshot) -> None:
-        """A compatible snapshot is about to be offered to the stream: learn what it needs (`snapshot.needs`)."""
+    async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
+        """What the stream's lanes serve: the stream's newest compatible snapshot and the node's desired one, when
+        compatible (one entry when they are the same; none at all is possible). Anything neither needs
+        (`snapshot.needs`) is no longer served. Called before a newer snapshot is sent, and whenever the pair changes:
+        a desired revision that goes back (a halted rollout) or that a retract removes."""
 
     async def hold_reason(self, session: Session, snapshot: SetSnapshot) -> str | None:
         """A reason `snapshot` must wait (it is recorded as `held_reason` and the snapshot is kept in
@@ -126,7 +129,7 @@ class NoLanes:
     def close(self, session: Session) -> None:
         return None
 
-    async def declare(self, session: Session, snapshot: SetSnapshot) -> None:
+    async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
         return None
 
     async def hold_reason(self, session: Session, snapshot: SetSnapshot) -> str | None:

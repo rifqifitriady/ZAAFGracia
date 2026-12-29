@@ -133,6 +133,11 @@ class Session:
     lane_state: Any = None
     deferred: SetSnapshot | None = None
     lane_poked: bool = False
+    # What the lanes serve (`interfaces.LaneHost.declare`): the newest compatible snapshot this stream was offered, the
+    # node's desired snapshot as last offered or retracted to, and the keys of those the host was last told about.
+    lane_newest: SetSnapshot | None = None
+    desired: SetSnapshot | None = None
+    lanes_for: tuple[tuple[int, int, bytes], ...] = ()
 
     def poke_lane(self) -> None:
         """Asks the stream's loop for a turn: a host's lane has something to do. Coalesces."""
@@ -152,6 +157,9 @@ class Session:
             self.reset_retry()
         if self.deferred is not None and (current is None or self.deferred.key != current.key):
             self.deferred = None  # a snapshot that waited for a host's lane is not the node's desired one any more
+        if (current.key if current is not None else None) != (self.desired.key if self.desired is not None else None):
+            self.desired = current
+            self.poke_lane()  # the loop tells the host's lanes in its next turn
 
     def schedule_retry(self, snapshot: SetSnapshot, now: float) -> None:
         delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS

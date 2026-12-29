@@ -154,8 +154,8 @@ class Lanes:
     needed: dict[str, tuple[int, int]] = field(default_factory=dict)  # (epoch, generation) each must reach
 
     def declare(self, key_sets: set[str], heads: dict[str, Head | None]) -> list[str]:
-        """The key sets the newest snapshot of this stream declares; a lane of one no longer declared is dropped
-        (its id is returned). `needed` is the (epoch, generation) each must hold before a snapshot that declares it is
+        """The key sets this stream is sent: those its newest or its node's desired snapshot declares. A lane of one
+        neither declares any more is dropped (its id is returned). `needed` is the (epoch, generation) each must hold before a snapshot that declares it is
         sent: the newest the distributor knows when the first snapshot that declares it was declared (spec 5.2 step 6).
         Once the stream holds that, later snapshots do not wait for newer generations: the lane sends them, and the node
         answers `CREDENTIALS_PENDING` to a snapshot it cannot apply yet. Another epoch is a new start: it is needed again.

@@ -5,7 +5,8 @@ here is a fake: what a real lane sends is the host's business."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 import grpc
@@ -42,8 +43,8 @@ class FakeLanes(NoLanes):
     def close(self, session: Session) -> None:
         self.calls.append("close")
 
-    async def declare(self, session: Session, snapshot: SetSnapshot) -> None:
-        self.calls.append(f"declare {snapshot.generation}")
+    async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
+        self.calls.append("declare " + " ".join(str(snapshot.generation) for snapshot in snapshots))
 
     async def hold_reason(self, session: Session, snapshot: SetSnapshot) -> str | None:
         return "lane_pending" if snapshot.needs and not self.release else None
@@ -73,8 +74,6 @@ def serving(lanes: FakeLanes, *, needs: tuple[str, ...] = ()) -> Any:
     registry.nodes["edge-1"] = SET_A
     snapshot = snapshot_of(SET_A, 1)
     if needs:
-        from dataclasses import replace
-
         snapshot = replace(snapshot, needs=needs)
     source.views[SET_A] = MemoryView(SET_A, default=snapshot)
     return core, source, status
@@ -203,3 +202,41 @@ def test_a_poke_is_one_turn_however_many_times_it_is_asked() -> None:
     session.poke_lane()
     session.poke_lane()
     assert session.events.qsize() == 1 and session.events.get_nowait() == ("lane", None)
+
+
+class Declared(NoLanes):
+    """Records what the stream's lanes are declared for, and holds a snapshot that needs B."""
+
+    def __init__(self) -> None:
+        self.declared: list[list[tuple[int, tuple[str, ...]]]] = []
+
+    async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
+        self.declared.append([(snapshot.generation, snapshot.needs) for snapshot in snapshots])
+
+    async def hold_reason(self, session: Session, snapshot: SetSnapshot) -> str | None:
+        return "credentials_pending" if "B" in snapshot.needs else None
+
+
+def test_lanes_serve_what_the_nodes_desired_or_newest_revision_declares() -> None:
+    async def scenario() -> None:
+        lanes = Declared()
+        core, source, registry, status = make_core(lanes=lanes)
+        registry.nodes["edge-1"] = SET_A
+        running = replace(snapshot_of(SET_A, 1), needs=("A",))
+        source.views[SET_A] = MemoryView(SET_A, default=running)
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        node.send(apply_result(await node.next_snapshot()))
+        session = core.sessions.by_node["edge-1"]
+        await eventually(lambda: session.in_flight is None)
+        session.offer(replace(snapshot_of(SET_A, 2), needs=("B",)))  # a canary revision that declares B instead of A
+        await eventually(lambda: ("held", "edge-1", "credentials_pending") in status.events)
+        assert lanes.declared == [[(1, ("A",))], [(2, ("B",))]]
+        session.offer(running)  # the rollout halts: the node's desired revision is the one it runs, which declares A
+        await eventually(lambda: ("held", "edge-1", None) in status.events)
+        await eventually(lambda: lanes.declared[-1] == [(2, ("B",)), (1, ("A",))])
+        session.retract(None)  # the set's plan is gone: the node has no desired revision, the newest stays
+        await eventually(lambda: lanes.declared[-1] == [(2, ("B",))])
+        await node.close()
+
+    run(scenario)
