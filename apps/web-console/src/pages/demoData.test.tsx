@@ -80,11 +80,11 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.queryByRole('heading', { name: 'spare-svc' })).toBeNull();
   });
 
-  it('shows 31 policies grouped by kind, each kind with its own tab', async () => {
+  it('shows 33 policies grouped by kind, each kind with its own tab', async () => {
     const { user } = renderDemo('/policies');
-    expect(await screen.findByRole('radio', { name: /^All 31/ })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^All 33/ })).toBeChecked();
     const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(titles()).toHaveLength(31);
+    expect(titles()).toHaveLength(33);
     for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4]] as const) {
       await user.click(screen.getByRole('radio', { name: new RegExp(`^${name} ${count}`) }));
       expect(titles()).toHaveLength(count);
@@ -102,6 +102,13 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(facts('suspended-deny')).toContain(`${strings.policies.denyConditions}roles_any (1)`);
     await user.click(screen.getByRole('radio', { name: /^Response cache 2/ }));
     expect(titles()).toEqual(['storefront-cache', 'media-cache']);
+    // A client certificate policy is listed with its counts and cannot be edited here either.
+    await user.click(screen.getByRole('radio', { name: /^Client certificate 2/ }));
+    expect(titles()).toEqual(['partner-mtls', 'payments-mtls']);
+    expect(screen.queryByRole('link', { name: /^Edit partner-mtls/ })).toBeNull();
+    expect(screen.getAllByText(strings.policies.clientCertNote)).toHaveLength(2);
+    expect(facts('payments-mtls')).toContain(`${strings.policies.certMappings}2 entries`);
+    expect(facts('payments-mtls')).toContain(`${strings.policies.certRevoked}1 entry`);
   });
 
   it('lists all 21 listeners, with TLS, client IP and HTTP/2 shown per listener', async () => {

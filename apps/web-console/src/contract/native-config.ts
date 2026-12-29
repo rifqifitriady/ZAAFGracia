@@ -11,6 +11,14 @@ export type Listener = {
   http2: boolean;
   tls?: ListenerTls;
   client_ip?: ClientIp;
+  client_auth?: {
+    [k: string]: unknown;
+  } & {
+    mode?: 'optional' | 'required';
+    ca_file?: string;
+    ca_ref?: string;
+    max_chain_depth?: number;
+  };
 };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -503,6 +511,61 @@ export type Policy =
           ];
       revision?: number;
       partition?: 'none' | 'principal' | 'tenant';
+    }
+  | {
+      id: string;
+      kind: 'client_cert';
+      /**
+       * @maxItems 1000
+       */
+      mappings: ({
+        [k: string]: unknown;
+      } & {
+        san_uri?: string;
+        san_dns?: string;
+        spki_sha256?: string;
+        consumer: string;
+        tenant?: string;
+        /**
+         * @maxItems 8
+         */
+        scopes?:
+          | []
+          | [string]
+          | [string, string]
+          | [string, string, string]
+          | [string, string, string, string]
+          | [string, string, string, string, string]
+          | [string, string, string, string, string, string]
+          | [string, string, string, string, string, string, string]
+          | [string, string, string, string, string, string, string, string];
+        /**
+         * @maxItems 8
+         */
+        roles?:
+          | []
+          | [string]
+          | [string, string]
+          | [string, string, string]
+          | [string, string, string, string]
+          | [string, string, string, string, string]
+          | [string, string, string, string, string, string]
+          | [string, string, string, string, string, string, string]
+          | [string, string, string, string, string, string, string, string];
+      })[];
+      /**
+       * @maxItems 1000
+       */
+      revoked?: ({
+        [k: string]: unknown;
+      } & {
+        cert_sha256?: string;
+        spki_sha256?: string;
+      })[];
+      allow_any_authenticated?: boolean;
+      identity?: {
+        forward?: boolean;
+      };
     };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema

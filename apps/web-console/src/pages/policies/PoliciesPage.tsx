@@ -7,6 +7,7 @@ import {
   Plus,
   ShieldBan,
   ShieldCheck,
+  Stamp,
   Trash2,
   type LucideIcon,
 } from 'lucide-react';
@@ -37,6 +38,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   cors: Globe,
   authorization: ShieldCheck,
   response_cache: Database,
+  client_cert: Stamp,
 };
 
 /** At most three origins, then "+N more". */
@@ -113,6 +115,19 @@ function Facts({ policy }: { policy: Policy }) {
         </>
       );
     }
+    case 'client_cert':
+      return (
+        <>
+          <div>
+            <dt>{t.certMappings}</dt>
+            <dd>{t.certEntries(policy.mappings.length)}</dd>
+          </div>
+          <div>
+            <dt>{t.certRevoked}</dt>
+            <dd>{(policy.revoked ?? []).length === 0 ? t.none : t.certEntries((policy.revoked ?? []).length)}</dd>
+          </div>
+        </>
+      );
     case 'authorization':
       return (
         <>
@@ -225,6 +240,7 @@ export function PoliciesPage() {
                 { value: 'cors', label: t.filterCors, count: count('cors') },
                 { value: 'authorization', label: t.filterAuthorization, count: count('authorization') },
                 { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
+                { value: 'client_cert', label: t.filterClientCert, count: count('client_cert') },
               ]}
             />
           </div>
@@ -258,7 +274,7 @@ export function PoliciesPage() {
                         </div>
                       </dl>
                       <div className={r.actions}>
-                        {policy.kind !== 'authorization' && (
+                        {policy.kind !== 'authorization' && policy.kind !== 'client_cert' && (
                           <Link
                             to={policyEditPath(policy.id)}
                             className={`${buttonStyles.button} ${buttonStyles.secondary}`}
@@ -276,6 +292,7 @@ export function PoliciesPage() {
                     </div>
                     {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
                     {policy.kind === 'authorization' && <p className={r.note}>{t.authorizationNote}</p>}
+                    {policy.kind === 'client_cert' && <p className={r.note}>{t.clientCertNote}</p>}
                     {blocked?.id === policy.id && (
                       <p className={r.blocked} role="alert">
                         {t.deleteBlocked(blocked.routes)}

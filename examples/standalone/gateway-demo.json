@@ -72,6 +72,11 @@
           ],
           "header": "forwarded",
           "max_hops": 1
+        },
+        "client_auth": {
+          "mode": "required",
+          "ca_file": "/etc/zaaf/tls/payments-clients-ca.pem",
+          "max_chain_depth": 2
         }
       },
       {
@@ -82,6 +87,9 @@
         "tls": {
           "certificate_file": "/etc/zaaf/tls/partner.crt",
           "private_key_file": "/etc/zaaf/tls/partner.key"
+        },
+        "client_auth": {
+          "ca_file": "/etc/zaaf/tls/partner-clients-ca.pem"
         }
       },
       {
@@ -1569,6 +1577,7 @@
         },
         "policy_ids": [
           "payments-jwt",
+          "payments-mtls",
           "per-user-strict",
           "payments-ip-allow"
         ],
@@ -1980,6 +1989,7 @@
         },
         "policy_ids": [
           "partner-jwt",
+          "partner-mtls",
           "per-user-partner",
           "partner-ip-allow"
         ],
@@ -2587,6 +2597,56 @@
           "token"
         ],
         "revision": 1
+      },
+      {
+        "id": "partner-mtls",
+        "kind": "client_cert",
+        "mappings": [
+          {
+            "san_uri": "spiffe://partners.example.org/acme/orders",
+            "consumer": "acme-orders",
+            "tenant": "acme"
+          },
+          {
+            "san_dns": "orders.partner.example.org",
+            "consumer": "globex-orders",
+            "tenant": "globex"
+          }
+        ],
+        "allow_any_authenticated": true
+      },
+      {
+        "id": "payments-mtls",
+        "kind": "client_cert",
+        "mappings": [
+          {
+            "spki_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "consumer": "billing-service",
+            "scopes": [
+              "charges:write"
+            ]
+          },
+          {
+            "san_uri": "spiffe://payments.example.org/refunds",
+            "consumer": "refund-service",
+            "scopes": [
+              "charges:write",
+              "refunds:write"
+            ],
+            "roles": [
+              "finance"
+            ]
+          }
+        ],
+        "revoked": [
+          {
+            "cert_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "allow_any_authenticated": true,
+        "identity": {
+          "forward": true
+        }
       }
     ],
     "plugins": [
