@@ -76,10 +76,21 @@ enum PolicyState {
 
 /// The values of one request header an `api_key` policy reads. Every value
 /// line counts: two lines are two values, and two values are a refusal.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct KeyHeader<'a> {
     pub name: &'a str,
     pub values: &'a [&'a str],
+}
+
+/// The values are live credentials: the printed form carries the header
+/// name and the number of values, never the text.
+impl std::fmt::Debug for KeyHeader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyHeader")
+            .field("name", &self.name)
+            .field("values", &self.values.len())
+            .finish()
+    }
 }
 
 /// Facts about one request that policies may read.
@@ -541,12 +552,13 @@ impl PolicySet {
             return Presented::Failed(Rejection::InvalidKey(KeyReason::Malformed));
         }
         let posture = self.postures.get(set.id()).copied().unwrap_or_default();
-        match set.availability(&posture, now.monotonic) {
+        let availability = set.availability(&posture, now.monotonic);
+        match availability {
             Availability::Pending => return Presented::Failed(Rejection::CredentialsUnavailable),
             Availability::Stale => return Presented::Failed(Rejection::CredentialsStale),
-            Availability::StaleAccepted => set.count_stale_accept(),
-            Availability::Fresh => {}
+            Availability::StaleAccepted | Availability::Fresh => {}
         }
+        let stale_accepted = matches!(availability, Availability::StaleAccepted);
         let Some(key) = api_key::parse(value) else {
             return Presented::Failed(Rejection::InvalidKey(KeyReason::Malformed));
         };
@@ -557,19 +569,27 @@ impl PolicySet {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         match set.verify(&key, unix) {
-            Ok(verified) => Presented::Verified(Box::new(Identity {
-                policy_id: policy_id.to_string(),
-                method: AuthMethod::ApiKey,
-                subject: verified.credential_id.to_string(),
-                consumer: Some(Arc::clone(&verified.consumer.qualified)),
-                tenant: verified.consumer.tenant,
-                scopes: verified.consumer.scopes,
-                roles: verified.consumer.roles,
-                claims: Arc::clone(no_claims),
-                credential_id: Some(verified.credential_id),
-                forward: *forward,
-                forward_credential: *forward_credential,
-            })),
+            Ok(verified) => {
+                // Only a key that a stale set actually accepted counts: a
+                // refused key says nothing about how far the stated
+                // trade-off was used.
+                if stale_accepted {
+                    set.count_stale_accept();
+                }
+                Presented::Verified(Box::new(Identity {
+                    policy_id: policy_id.to_string(),
+                    method: AuthMethod::ApiKey,
+                    subject: verified.credential_id.to_string(),
+                    consumer: Some(Arc::clone(&verified.consumer.qualified)),
+                    tenant: verified.consumer.tenant,
+                    scopes: verified.consumer.scopes,
+                    roles: verified.consumer.roles,
+                    claims: Arc::clone(no_claims),
+                    credential_id: Some(verified.credential_id),
+                    forward: *forward,
+                    forward_credential: *forward_credential,
+                }))
+            }
             Err(failure) => Presented::Failed(Rejection::InvalidKey(failure.into())),
         }
     }
@@ -723,10 +743,43 @@ impl Evaluation {
 }
 
 /// True for an `Authorization` value that is empty or names a scheme other
-/// than `Bearer`.
+/// than `Bearer`. The scheme ends at the first space or tab, so a Bearer
+/// credential with a tab after the scheme still counts as presented (and is
+/// then refused as malformed).
 fn not_bearer(value: &str) -> bool {
-    let scheme = value.split_once(' ').map_or(value, |(scheme, _)| scheme);
+    let scheme = value
+        .split_once([' ', '\t'])
+        .map_or(value, |(scheme, _)| scheme);
     scheme.is_empty() || !scheme.eq_ignore_ascii_case("bearer")
+}
+
+/// What stands in for an `Authorization` value that is not visible ASCII but
+/// names the `Bearer` scheme: presented, and never a well-formed credential.
+pub const UNREADABLE_BEARER: &str = "Bearer \u{fffd}";
+
+/// The text of one raw `Authorization` header value, as `RequestFacts` wants
+/// it. A value that is not visible ASCII cannot be read as text. When it
+/// names the `Bearer` scheme it was presented and is malformed, so it is
+/// returned as `UNREADABLE_BEARER`: a broken credential must never read as
+/// "not presented" and let another authenticator admit the request. A value
+/// of another scheme stays an empty string, which counts as an
+/// `Authorization` header that is not Bearer.
+pub fn authorization_text(raw: &[u8]) -> &str {
+    let visible = |b: &u8| (0x20..0x7f).contains(b) || *b == b'\t';
+    if raw.iter().all(visible)
+        && let Ok(text) = std::str::from_utf8(raw)
+    {
+        return text;
+    }
+    let scheme_end = raw
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t'))
+        .unwrap_or(raw.len());
+    if raw[..scheme_end].eq_ignore_ascii_case(b"bearer") {
+        UNREADABLE_BEARER
+    } else {
+        ""
+    }
 }
 
 fn check_jwt(

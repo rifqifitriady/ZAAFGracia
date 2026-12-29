@@ -17,6 +17,7 @@ use gateway_policy::credential_set::{
 use gateway_policy::registry::{CredentialRegistry, Fence};
 use gateway_policy::{
     AuthMethod, Evaluation, KeyHeader, KeyReason, KeySet, Now, PolicySet, Rejection, RequestFacts,
+    UNREADABLE_BEARER, authorization_text,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -431,6 +432,88 @@ fn another_scheme_or_an_empty_authorization_is_not_a_presented_token() {
     }
 }
 
+#[test]
+fn a_tab_after_bearer_or_a_non_ascii_token_is_presented_and_refused_beside_a_valid_key() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let set = jwt_ready_set(&registry, t);
+    let key = key_text();
+    let high_byte = authorization_text(b"Bearer abc\x80def");
+    let cases: [(&str, &str); 5] = [
+        ("a tab after the scheme", "Bearer\tabc.def.ghi"),
+        ("a tab and no token", "Bearer\t"),
+        ("a lower-case scheme and a tab", "bearer\tabc.def.ghi"),
+        ("a non-ASCII token byte", high_byte),
+        (
+            "a non-ASCII byte right after the scheme",
+            authorization_text(b"Bearer \xc3\xa9"),
+        ),
+    ];
+    for (what, value) in cases {
+        let eval = decide(&set, &["key", "jwt"], &[&key], &[value], at(t, 1));
+        assert_eq!(eval.rejection, Some(Rejection::InvalidToken), "{what}");
+        assert!(eval.identity.is_none(), "{what}");
+        assert!(!eval.drop_authorization, "{what}");
+    }
+}
+
+#[test]
+fn a_non_ascii_authorization_value_beside_a_valid_key_is_refused_only_when_it_names_bearer() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let set = jwt_ready_set(&registry, t);
+    let key = key_text();
+    // The converter keeps readable values, marks an unreadable Bearer value
+    // and leaves an unreadable value of another scheme as an empty header.
+    assert_eq!(authorization_text(b"Bearer abc"), "Bearer abc");
+    assert_eq!(authorization_text(b"Bearer\tabc"), "Bearer\tabc");
+    assert_eq!(authorization_text(b"BEARER \xff"), UNREADABLE_BEARER);
+    assert_eq!(authorization_text(b"Bearer\t\xff"), UNREADABLE_BEARER);
+    assert_eq!(authorization_text(b"Bearer\xff"), "");
+    assert_eq!(authorization_text(b"Basic \xff"), "");
+    assert_eq!(authorization_text(b"\xff"), "");
+    // Another scheme with a non-ASCII byte is not a Bearer credential.
+    let other = authorization_text(b"Basic \xff");
+    let eval = decide(&set, &["key", "jwt"], &[&key], &[other], at(t, 1));
+    assert_eq!(eval.rejection, None);
+    assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
+    // A Bearer value with a non-ASCII byte is presented and refused.
+    let unreadable = authorization_text(b"Bearer \xff");
+    let eval = decide(&set, &["key", "jwt"], &[&key], &[unreadable], at(t, 1));
+    assert_eq!(eval.rejection, Some(Rejection::InvalidToken));
+    assert!(eval.identity.is_none());
+}
+
+#[test]
+fn a_malformed_bearer_alone_on_a_token_route_is_refused_as_invalid() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let set = jwt_ready_set(&registry, t);
+    for value in ["Bearer\tabc.def.ghi", UNREADABLE_BEARER] {
+        let eval = decide(&set, &["jwt"], &[], &[value], at(t, 1));
+        assert_eq!(eval.rejection, Some(Rejection::InvalidToken), "{value:?}");
+    }
+}
+
+#[test]
+fn key_headers_never_print_the_key() {
+    let key = key_text();
+    let secret = &key[key.len() - 52..];
+    let values = [key.as_str()];
+    let header = KeyHeader {
+        name: "x-api-key",
+        values: &values,
+    };
+    for printed in [format!("{header:?}"), format!("{header:#?}")] {
+        assert!(!printed.contains(&key), "{printed}");
+        assert!(!printed.contains(secret), "{printed}");
+        assert!(printed.contains("x-api-key"), "{printed}");
+    }
+}
+
 fn authorization(rule: &str, body: serde_json::Value) -> Policy {
     let mut doc = serde_json::json!({"id": "authz"});
     doc[rule] = body;
@@ -600,4 +683,39 @@ fn the_access_log_reasons_are_the_closed_list() {
         ),
         (503, "credentials_unavailable")
     );
+}
+
+#[test]
+fn only_an_accepted_key_counts_as_a_stale_accept() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let lenient = set(
+        &registry,
+        &[policy("key")],
+        Some(WhenStale::AcceptLastKnown),
+    );
+    let now = at(t, 121);
+    let stale_accepts = || lenient.credential_status(now.monotonic)[0].stale_accepts;
+    let wrong_secret = format_key(&ID, &[6; 32]);
+    let unknown = format_key(&[2; 10], &SECRET);
+    for (what, value) in [
+        ("a value that is not a key", "not-a-key"),
+        ("a wrong secret", wrong_secret.as_str()),
+        ("an unknown key", unknown.as_str()),
+    ] {
+        let eval = decide(&lenient, &["key"], &[value], &[], now);
+        assert!(
+            matches!(eval.rejection, Some(Rejection::InvalidKey(_))),
+            "{what}"
+        );
+        assert_eq!(stale_accepts(), 0, "{what} must not count");
+    }
+    let key = key_text();
+    assert!(
+        decide(&lenient, &["key"], &[&key], &[], now)
+            .rejection
+            .is_none()
+    );
+    assert_eq!(stale_accepts(), 1);
 }

@@ -30,6 +30,6 @@ pub use jwt::{
 };
 pub use policy_set::{
     Attempt, CredentialStatus, Evaluation, JwksSource, KeyHeader, Now, PolicySet, RequestFacts,
-    StateReset, policy_fingerprint,
+    StateReset, UNREADABLE_BEARER, authorization_text, policy_fingerprint,
 };
 pub use rate_limit::{Admission, MAX_TRACKED_KEYS, RateLimiter};

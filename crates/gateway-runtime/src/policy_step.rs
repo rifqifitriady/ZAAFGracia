@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use gateway_config::CompiledRoute;
-use gateway_policy::{Evaluation, Now, RequestFacts};
+use gateway_policy::{Evaluation, Now, RequestFacts, authorization_text};
 use pingora::http::RequestHeader;
 
 use crate::snapshot::Snapshot;
@@ -20,13 +20,14 @@ pub(crate) fn enforce(
     if route.policy_ids.is_empty() {
         return Evaluation::default();
     }
-    // A value that is not visible ASCII cannot be a Bearer token: it stays in
-    // the list as "" so it still counts as an Authorization header.
+    // A value that is not visible ASCII stays in the list: as a malformed
+    // Bearer credential when it names that scheme, as "" otherwise, so it
+    // still counts as an Authorization header.
     let authorization: Vec<&str> = request
         .headers
         .get_all("authorization")
         .iter()
-        .map(|v| v.to_str().unwrap_or(""))
+        .map(|v| authorization_text(v.as_bytes()))
         .collect();
     snapshot.policies().decide(
         &route.policy_ids,
