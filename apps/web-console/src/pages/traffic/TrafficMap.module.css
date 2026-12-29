@@ -149,8 +149,9 @@
 .arrowHead {
   fill: var(--color-muted);
 }
-/* A highlighted route (table hover, focus or selection): its path stays, everything else steps back. */
-g[data-lit='false'] {
+/* A highlighted route (table hover, focus or selection): its path stays, everything else steps back.
+   A node holding keyboard focus stays at full strength so its focus ring keeps its contrast. */
+g[data-lit='false']:not(:focus-within) {
   opacity: 0.3;
 }
 .edge[data-lit='false'] {

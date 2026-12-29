@@ -1,5 +1,5 @@
 import { Search } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { strings } from '../../i18n/strings';
 import { routePath } from '../../paths';
@@ -80,11 +80,25 @@ function LiveCell({ metrics }: { metrics: TrafficMetrics | undefined }) {
 interface Tie {
   selected: string | null;
   highlighted: ReadonlySet<string> | null;
-  onHover: (routes: ReadonlySet<string> | null) => void;
+  /** The pointer entered (`true`) or left (`false`) a route's row, or the row went away. */
+  onHover: (routeId: string, on: boolean) => void;
+  /** A route's row gained (`true`) or lost (`false`) keyboard focus, or the row went away. */
+  onFocusRoute: (routeId: string, on: boolean) => void;
   onSelect: (routeId: string) => void;
 }
 
-function RouteRow({ route, feed, selected, highlighted, onHover, onSelect }: { route: TopoRoute; feed?: TrafficFeed } & Tie) {
+const noop = () => undefined;
+
+function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, onSelect }: { route: TopoRoute; feed?: TrafficFeed } & Tie) {
+  const routeId = route.id;
+  // A row that unmounts (the route left the draft, or the search hid it) gets no mouseleave or blur.
+  useEffect(
+    () => () => {
+      onHover(routeId, false);
+      onFocusRoute(routeId, false);
+    },
+    [routeId, onHover, onFocusRoute],
+  );
   const lit = highlighted === null ? undefined : highlighted.has(route.id);
   const isSelected = selected === route.id;
   const host = route.hostnames.length > 0 ? route.hostnames.join(', ') : t.anyHost;
@@ -97,19 +111,23 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onSelect }: { r
       aria-current={isSelected ? 'true' : undefined}
       tabIndex={0}
       className={`${styles.routeRow} ${isSelected ? styles.selected : ''} ${lit ? styles.lit : ''}`}
-      onMouseEnter={() => onHover(new Set([route.id]))}
-      onMouseLeave={() => onHover(null)}
-      onFocus={() => onHover(new Set([route.id]))}
-      onBlur={() => onHover(null)}
+      onMouseEnter={() => onHover(route.id, true)}
+      onMouseLeave={() => onHover(route.id, false)}
+      onFocus={() => onFocusRoute(route.id, true)}
+      onBlur={() => onFocusRoute(route.id, false)}
       onClick={(event) => {
         // The link opens the route; only the rest of the row selects it.
         if ((event.target as HTMLElement).closest('a')) return;
+        // A click focuses the row too; the pointer's choice must not stay lit as "focus" after a second click.
+        onFocusRoute(route.id, false);
         onSelect(route.id);
       }}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
+          // The row has the focus: it keeps lighting the map after Enter or Space deselects it.
+          onFocusRoute(route.id, true);
           onSelect(route.id);
         }
       }}
@@ -195,10 +213,11 @@ export function TopologyTable({
   feed,
   selected = null,
   highlighted = null,
-  onHover = () => undefined,
-  onSelect = () => undefined,
+  onHover = noop,
+  onFocusRoute = noop,
+  onSelect = noop,
 }: { topology: Topology; feed?: TrafficFeed } & Partial<Tie>) {
-  const tie: Tie = { selected, highlighted, onHover, onSelect };
+  const tie: Tie = { selected, highlighted, onHover, onFocusRoute, onSelect };
   const [query, setQuery] = useState('');
   const searching = query.trim() !== '';
   const visible = useMemo(() => topology.routes.filter((route) => routeMatchesQuery(route, query)), [topology.routes, query]);

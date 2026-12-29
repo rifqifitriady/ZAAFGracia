@@ -1,5 +1,5 @@
 import { Activity, ChevronRight } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useDraft } from '../../draft/DraftProvider';
 import { strings } from '../../i18n/strings';
 import { liveTraffic } from '../../traffic/copy';
@@ -38,13 +38,19 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
   const reason = feed ? null : liveReason(traffic);
 
   const [selected, setSelected] = useState<string | null>(null);
-  const [hovered, setHovered] = useState<ReadonlySet<string> | null>(null);
-  // A route that left the draft cannot stay selected.
-  const selectedRoute = selected !== null && topology.routes.some((r) => r.id === selected) ? selected : null;
-  const active = useMemo<ReadonlySet<string> | null>(
-    () => hovered ?? (selectedRoute === null ? null : new Set([selectedRoute])),
-    [hovered, selectedRoute],
-  );
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [focused, setFocused] = useState<string | null>(null);
+  // Setting is for one row, clearing only if that row is still the one on record.
+  const hoverRoute = useCallback((id: string, on: boolean) => setHovered((current) => (on ? id : current === id ? null : current)), []);
+  const focusRoute = useCallback((id: string, on: boolean) => setFocused((current) => (on ? id : current === id ? null : current)), []);
+  // A route that left the draft cannot stay hovered, focused or selected.
+  const known = (id: string | null) => (id !== null && topology.routes.some((r) => r.id === id) ? id : null);
+  const hoveredRoute = known(hovered);
+  const focusedRoute = known(focused);
+  const selectedRoute = known(selected);
+  // The pointer wins, then keyboard focus, then the selection.
+  const activeRoute = hoveredRoute ?? focusedRoute ?? selectedRoute;
+  const active = useMemo<ReadonlySet<string> | null>(() => (activeRoute === null ? null : new Set([activeRoute])), [activeRoute]);
   const highlight = useMemo(() => (active === null ? null : highlightFor(topology, active)), [topology, active]);
   useEffect(() => {
     if (selectedRoute === null) return;
@@ -92,10 +98,11 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
           feed={feed}
           selected={selectedRoute}
           highlighted={active}
-          onHover={setHovered}
+          onHover={hoverRoute}
+          onFocusRoute={focusRoute}
           onSelect={(id) => {
-            // The pointer is still over the row: without this the hover would keep a cleared route lit.
-            setHovered(null);
+            // The pointer may still be over the row: without this the hover would keep a cleared route lit.
+            setHovered((current) => (current === id ? null : current));
             setSelected((current) => (current === id ? null : id));
           }}
         />

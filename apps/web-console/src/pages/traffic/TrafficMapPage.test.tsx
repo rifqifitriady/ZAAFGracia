@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { loadDemoConfig } from '../../draft/demo';
+import { useDraft } from '../../draft/DraftProvider';
+import type { DraftAction } from '../../draft/reducer';
 import { loadExampleConfig } from '../../draft/example';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
@@ -9,6 +11,12 @@ import { renderWithDraft } from '../../test/renderWithDraft';
 import { trafficFixture } from '../../traffic/fixture';
 import type { TrafficFeed } from '../../traffic/topology';
 import TrafficMapPage from './TrafficMapPage';
+
+/** Renders nothing; hands the draft's dispatch to the test so it can change the draft while the pointer stays put. */
+function DraftHandle({ onReady }: { onReady: (dispatch: (action: DraftAction) => void) => void }) {
+  onReady(useDraft().dispatch);
+  return null;
+}
 
 const NOTICE = 'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)';
 
@@ -297,6 +305,82 @@ describe('Traffic map', () => {
       expect(row('orders')).toHaveAttribute('aria-current', 'true');
       await user.keyboard(' ');
       expect(row('orders')).not.toHaveAttribute('aria-current');
+    });
+
+    it('keeps the route lit by keyboard focus after Enter or Space deselects it', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      act(() => row('orders').focus());
+      await user.keyboard('{Enter}');
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+      await user.keyboard(' ');
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+      expect(row('orders')).toHaveFocus();
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+      act(() => row('orders').blur());
+      expect(lit('orders')).toBeNull();
+    });
+
+    it('keeps the focused route lit while the pointer passes over and leaves another row', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      act(() => row('orders').focus());
+      await user.hover(row('site'));
+      expect(lit('site')).toBe('true');
+      expect(lit('orders')).toBe('false');
+      await user.unhover(row('site'));
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+    });
+
+    it('shows a hovered row over the selection, and returns to the selection when the pointer leaves', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      await user.hover(row('site'));
+      expect(lit('site')).toBe('true');
+      expect(lit('orders')).toBe('false');
+      await user.unhover(row('site'));
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+    });
+
+    it('lights nothing, and dims nothing, once the hovered route has left the draft', async () => {
+      let dispatch: ((action: DraftAction) => void) | undefined;
+      const { user } = renderWithDraft(
+        <>
+          <TrafficMapPage />
+          <DraftHandle onReady={(d) => (dispatch = d)} />
+        </>,
+        trafficFixture(),
+      );
+      await user.hover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      act(() => dispatch!({ type: 'deleteRoute', id: 'orders' }));
+      expect(screen.queryByRole('link', { name: 'orders' })).toBeNull();
+      expect(diagram().querySelectorAll('[data-lit]')).toHaveLength(0);
+    });
+
+    it('lights nothing once the search has hidden the hovered row, and nothing once it has hidden the focused row', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const search = screen.getByRole('searchbox', { name: 'Search routes' });
+      await user.hover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      fireEvent.change(search, { target: { value: 'site' } });
+      expect(screen.getByRole('region', { name: 'Topology' }).querySelector('tr[data-route="orders"]')).toBeNull();
+      expect(diagram().querySelectorAll('[data-lit]')).toHaveLength(0);
+
+      fireEvent.change(search, { target: { value: '' } });
+      await user.unhover(row('orders'));
+      act(() => row('orders').focus());
+      expect(lit('orders')).toBe('true');
+      fireEvent.change(search, { target: { value: 'site' } });
+      expect(diagram().querySelectorAll('[data-lit]')).toHaveLength(0);
+    });
+
+    it('does not dim a map node that holds keyboard focus', () => {
+      const css = readFileSync('src/pages/traffic/TrafficMap.module.css', 'utf8');
+      expect(css).toMatch(/g\[data-lit='false'\]:not\(:focus-within\)\s*\{\s*opacity:\s*0\.3;/);
+      expect(css).not.toMatch(/g\[data-lit='false'\]\s*\{/);
     });
 
     it('does not select a route when its link is clicked', async () => {
