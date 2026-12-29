@@ -13,7 +13,7 @@ from uuid import UUID
 
 import pytest
 from conftest import insert_set, register_node, rows
-from test_credential_sets import KEK, KEY_SET, WRAP, Node, connect, create_key_set
+from test_credential_sets import KEK, KEY_SET, WRAP, Node, connect
 
 from gateway_control import api_keys
 from gateway_control.distributor import credential_consumer as consumer_module
