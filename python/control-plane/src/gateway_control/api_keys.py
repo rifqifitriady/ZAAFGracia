@@ -14,7 +14,9 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
 import secrets
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -44,7 +46,7 @@ def b32decode(text: str, size: int) -> bytes | None:
     return raw if len(raw) == size and b32encode(raw) == text else None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class NewKey:
     lookup_id: bytes
     secret: bytes = field(repr=False)
@@ -54,9 +56,13 @@ class NewKey:
         return format_key(self.lookup_id, self.secret)
 
 
-def verifier_key_aad(set_id: object, key_set: str, version: int) -> bytes:
+def verifier_key_aad(set_id: uuid.UUID, key_set: str, version: int) -> bytes:
     """Binds a sealed verifier key to its deployment set, key set and version."""
-    return f'["verifier-key","{set_id}","{key_set}",{version}]'.encode()
+    if not isinstance(set_id, uuid.UUID):
+        raise TypeError("set_id must be a UUID")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise TypeError("version must be an int")
+    return json.dumps(["verifier-key", str(set_id), key_set, version], separators=(",", ":")).encode()
 
 
 def generate_verifier_key() -> bytes:
@@ -87,7 +93,16 @@ def lookup_from_text(text: str) -> bytes | None:
     return b32decode(text, LOOKUP_BYTES)
 
 
+def _require_length(name: str, value: bytes, size: int) -> None:
+    if len(value) != size:
+        raise ValueError(f"{name} must be {size} bytes")
+
+
 def mac(verifier_key: bytes, lookup_id: bytes, secret: bytes) -> bytes:
+    """Lengths match the node's: an empty or wrong-length input could never verify there."""
+    _require_length("verifier key", verifier_key, VERIFIER_KEY_BYTES)
+    _require_length("lookup id", lookup_id, LOOKUP_BYTES)
+    _require_length("secret", secret, SECRET_BYTES)
     return hmac.new(verifier_key, LABEL + b"\x00" + lookup_id + secret, hashlib.sha256).digest()
 
 
@@ -99,7 +114,7 @@ class DigestConsumer:
     roles: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class DigestCredential:
     lookup_id: bytes
     vk_version: int

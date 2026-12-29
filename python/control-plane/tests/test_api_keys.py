@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import uuid
 from pathlib import Path
+
+import pytest
 
 from gateway_control import api_keys as k
 
@@ -81,3 +85,58 @@ def test_the_repr_of_a_new_key_hides_the_secret() -> None:
         assert k.b32encode(key.secret) not in shown
         assert key.secret.hex() not in shown
         assert key.text not in shown
+
+
+SET_ID = uuid.UUID("6f1c2b7e-3d4a-4e5f-8a9b-0c1d2e3f4a5b")
+
+
+def test_verifier_key_aad_is_the_json_array_the_stored_data_was_bound_to() -> None:
+    assert k.verifier_key_aad(SET_ID, "partners", 3) == b'["verifier-key","6f1c2b7e-3d4a-4e5f-8a9b-0c1d2e3f4a5b","partners",3]'
+
+
+def test_verifier_key_aad_escapes_a_quote_in_the_key_set() -> None:
+    aad = k.verifier_key_aad(SET_ID, 'a","b', 1)
+    assert json.loads(aad) == ["verifier-key", str(SET_ID), 'a","b', 1]
+    assert aad != k.verifier_key_aad(SET_ID, "a", 1)
+
+
+def test_verifier_key_aad_refuses_a_non_uuid_set_id_or_a_non_int_version() -> None:
+    with pytest.raises(TypeError):
+        k.verifier_key_aad(str(SET_ID), "partners", 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        k.verifier_key_aad(SET_ID, "partners", True)
+    with pytest.raises(TypeError):
+        k.verifier_key_aad(SET_ID, "partners", "1")  # type: ignore[arg-type]
+
+
+def test_generated_verifier_keys_are_32_random_bytes() -> None:
+    first, second = k.generate_verifier_key(), k.generate_verifier_key()
+    assert len(first) == k.VERIFIER_KEY_BYTES == 32
+    assert first != second
+
+
+def test_key_digest_is_the_sha256_of_the_verifier_key() -> None:
+    vk = bytes(range(32))
+    assert k.key_digest(vk) == hashlib.sha256(vk).digest()
+    assert len(k.key_digest(vk)) == 32
+
+
+def test_lookup_text_round_trips_and_refuses_other_spellings() -> None:
+    lookup_id = bytes(range(10))
+    text = k.lookup_text(lookup_id)
+    assert len(text) == 16 and k.lookup_from_text(text) == lookup_id
+    assert k.lookup_from_text(text.lower()) is None
+    assert k.lookup_from_text(text[:-1]) is None
+
+
+def test_mac_refuses_inputs_of_the_wrong_length() -> None:
+    vk, lookup_id, secret = b"\x01" * 32, b"\x02" * 10, b"\x03" * 32
+    assert len(k.mac(vk, lookup_id, secret)) == 32
+    with pytest.raises(ValueError):
+        k.mac(b"", lookup_id, secret)
+    with pytest.raises(ValueError):
+        k.mac(vk[:31], lookup_id, secret)
+    with pytest.raises(ValueError):
+        k.mac(vk, b"\x02" * 9, secret)
+    with pytest.raises(ValueError):
+        k.mac(vk, lookup_id, b"\x03" * 33)
