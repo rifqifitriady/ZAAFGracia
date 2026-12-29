@@ -235,7 +235,7 @@ export function formatMetrics(metrics: TrafficMetrics | undefined): string | nul
 }
 
 /** One decimal below 100; a small non-zero value is "< 0.1", never "0". Exact zero stays "0". */
-function formatNumber(value: number): string {
+export function formatNumber(value: number): string {
   if (value > 0 && value < 0.1) return '< 0.1';
   if (value >= 100) return String(Math.round(value));
   return String(Math.round(value * 10) / 10);
@@ -244,4 +244,59 @@ function formatNumber(value: number): string {
 /** Share as a whole percent, "100%" or "33%". */
 export function formatShare(share: number): string {
   return `${Math.round(share * 100)}%`;
+}
+
+/** The three groups the map and the table draw listeners in, in this order. */
+export type ListenerGroupKey = 'https' | 'http' | 'grpc';
+export const LISTENER_GROUP_ORDER: readonly ListenerGroupKey[] = ['https', 'http', 'grpc'];
+
+/**
+ * Which group a listener is drawn in. A listener whose streams include gRPC, or that serves h2c (plain
+ * HTTP with `http2`), is "gRPC / HTTP/2", also when it has TLS; other TLS listeners are "HTTPS" and the
+ * remaining plain ones "HTTP".
+ */
+export function listenerGroup(listener: Pick<TopoListener, 'protocol' | 'http2' | 'streams'>): ListenerGroupKey {
+  if (listener.streams.includes('grpc')) return 'grpc';
+  if (listener.protocol === 'HTTP') return listener.http2 ? 'grpc' : 'http';
+  return 'https';
+}
+
+const byAddress = (a: TopoListener, b: TopoListener) =>
+  a.address.localeCompare(b.address, 'en', { numeric: true }) || a.id.localeCompare(b.id, 'en', { numeric: true });
+
+/** Listeners by group in the fixed group order, each group sorted by address; a group without listeners is left out. */
+export function groupListeners(listeners: readonly TopoListener[]): Array<{ key: ListenerGroupKey; listeners: TopoListener[] }> {
+  return LISTENER_GROUP_ORDER.map((key) => ({
+    key,
+    listeners: listeners.filter((l) => listenerGroup(l) === key).sort(byAddress),
+  })).filter((group) => group.listeners.length > 0);
+}
+
+/** What a hover or a selection lights up on the map: the routes, the listeners they sit on and the upstreams they send to. */
+export interface Highlight {
+  routes: ReadonlySet<string>;
+  listeners: ReadonlySet<string>;
+  backends: ReadonlySet<string>;
+}
+
+export function highlightFor(topology: Topology, routeIds: ReadonlySet<string>): Highlight {
+  const routes = new Set<string>();
+  const listeners = new Set<string>();
+  const backends = new Set<string>();
+  for (const route of topology.routes) {
+    if (!routeIds.has(route.id)) continue;
+    routes.add(route.id);
+    listeners.add(route.listenerId);
+    for (const ref of route.backends) backends.add(ref.backendId);
+  }
+  return { routes, listeners, backends };
+}
+
+/** The table's search: route id, host name, path or upstream id, ignoring case; a blank query matches every route. */
+export function routeMatchesQuery(route: TopoRoute, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (needle === '') return true;
+  return [route.id, ...route.hostnames, route.match, ...route.backends.map((ref) => ref.backendId)].some((text) =>
+    text.toLowerCase().includes(needle),
+  );
 }
