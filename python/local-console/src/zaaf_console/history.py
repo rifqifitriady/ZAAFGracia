@@ -375,7 +375,14 @@ class HistoryRecorder:
             "days": WINDOW_DAYS,
             "now_ms": int(now * 1000),
             "hours": [
-                {"t_ms": row.hour_utc * 1000, "requests": row.requests, "r4xx": row.r4xx, "r5xx": row.r5xx, "covered_s": row.covered_s}
+                {
+                    "t_ms": row.hour_utc * 1000,
+                    "requests": row.requests,
+                    "r4xx": row.r4xx,
+                    "r5xx": row.r5xx,
+                    # An interval is credited whole to the later scrape's hour, so a sum can pass the hour.
+                    "covered_s": min(row.covered_s, HOUR_SECONDS),
+                }
                 for row in rows
             ],
             "routes": routes,
