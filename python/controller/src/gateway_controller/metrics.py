@@ -180,6 +180,7 @@ APPLY_CODES = (
     "ENVELOPE_INVALID",
     "INVALID_VALUE",
     "SCHEMA_VIOLATION",
+    "OTHER",
 )
 STATUS_KINDS = ("GatewayClass", "Gateway")
 STATUS_RESULTS = ("written", "unchanged", "conflict", "error")
