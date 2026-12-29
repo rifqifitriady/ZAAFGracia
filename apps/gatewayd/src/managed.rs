@@ -31,8 +31,8 @@ use gateway_distribution::{
 };
 use gateway_runtime::{
     AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
-    SecretsFingerprint, TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, emit, emit_lifecycle,
-    managed_warnings, secrets_fingerprint, serve_gate, set_level, startup_warnings,
+    SecretsFingerprint, TLS_KEY_FILE_IN_MANAGED_MODE, Trigger, credential_cache_warnings, emit,
+    emit_lifecycle, managed_warnings, secrets_fingerprint, serve_gate, set_level, startup_warnings,
     unavailable_capabilities_in,
 };
 use gateway_telemetry::{Handler, HttpServer, Metrics, Reply};
@@ -170,7 +170,12 @@ fn open_cache(bootstrap: &Bootstrap, node_id: &str) -> Result<Option<Arc<Cache>>
         SystemClock::shared(),
         events(),
     )
-    .map(|cache| Some(Arc::new(cache)))
+    .map(|cache| {
+        // The fence and the revocations of the previous run go back into the
+        // registry before the first message of this one.
+        gateway_distribution::credentials::restore_process_fences(&cache);
+        Some(Arc::new(cache))
+    })
 }
 
 /// C3 spec §10.4 step 1: what the cache gives startup. The persisted last
@@ -498,6 +503,10 @@ type Load = fn(&Bootstrap, &[u8]) -> Result<Loaded, Vec<Problem>>;
 /// The thread that prepares a first snapshot (C3 spec §10.5, review N-2).
 pub(crate) const FIRST_PREPARE_THREAD: &str = "first-prepare";
 
+/// The temporary NACK of a configuration whose key sets have not arrived.
+/// It carries no id: the distributor knows which sets it owes the node.
+const CREDENTIALS_PENDING: &str = "CREDENTIALS_PENDING";
+
 struct ManagedApply {
     bootstrap: Bootstrap,
     load: Load,
@@ -517,6 +526,20 @@ struct ManagedApply {
 
 impl Apply for ManagedApply {
     fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+        self.apply_checked(snapshot, true)
+    }
+
+    /// The cache's snapshot is applied without waiting for key sets: they
+    /// reach this node only from the control plane, so a restart while the
+    /// control plane is away must still serve (a route that needs a key set
+    /// the node does not hold answers 503 `credentials_unavailable`).
+    fn apply_cached(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+        self.apply_checked(snapshot, false)
+    }
+}
+
+impl ManagedApply {
+    fn apply_checked(&self, snapshot: &VerifiedSnapshot, wait_for_key_sets: bool) -> ApplyOutcome {
         if let Some(failure) = self
             .pins
             .lock()
@@ -524,6 +547,17 @@ impl Apply for ManagedApply {
             .check(&snapshot.secrets)
         {
             return ApplyOutcome::Rejected(vec![failure]);
+        }
+        // A key set this configuration declares and the node does not hold
+        // yet: temporary, the distributor sends it and offers this again.
+        if wait_for_key_sets
+            && !gateway_distribution::credentials::pending_process_sets(&snapshot.payload)
+                .is_empty()
+        {
+            return single(
+                CREDENTIALS_PENDING,
+                "a declared key set has not arrived on this node yet",
+            );
         }
         let result = match self.reloader.get() {
             Some(reloader) => outcome(reloader.apply_snapshot(
@@ -535,9 +569,7 @@ impl Apply for ManagedApply {
         };
         self.settle(result, &snapshot.secrets)
     }
-}
 
-impl ManagedApply {
     /// Remembers the pins of `bundle` once it was applied; a refused bundle
     /// never served, so it is not remembered. Returns `result` unchanged.
     fn settle(&self, result: ApplyOutcome, bundle: &SecretBundle) -> ApplyOutcome {
@@ -655,7 +687,11 @@ fn prepare_first(
             json!({ "code": warning.code, "pointer": warning.pointer, "message": warning.message }),
         );
     }
-    let managed_notes = managed_warnings(&loaded.config);
+    let mut managed_notes = managed_warnings(&loaded.config);
+    managed_notes.extend(credential_cache_warnings(
+        &loaded.config,
+        bootstrap.cache.enabled,
+    ));
     let level = loaded.config.native.spec.telemetry.log_level.into();
     let first = serve::prepare_first(loaded.config, bootstrap.directory(), &snapshot.secrets)
         .map_err(|problem| rejected(vec![problem]))?;
@@ -1060,6 +1096,39 @@ mod tests {
         assert_eq!(loaded.config.listeners.len(), 1);
         assert_eq!(loaded.sha256.len(), 64);
         assert!(load_snapshot(&bootstrap(), b"{ nope").is_err());
+    }
+
+    #[test]
+    fn a_configuration_whose_key_set_has_not_arrived_is_nacked_as_temporary() {
+        let (tx, rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let payload =
+            br#"{"spec": {"credential_sets": [{"id": "never-sent", "kind": "api_key"}]}}"#;
+        let ApplyOutcome::Rejected(errors) = apply.apply(&verified(payload)) else {
+            panic!("a pending key set must be refused");
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, CREDENTIALS_PENDING);
+        assert!(client::TEMPORARY.contains(&CREDENTIALS_PENDING));
+        assert!(rx.try_recv().is_err(), "nothing was handed over");
+        assert!(
+            apply.first.lock().unwrap().is_some(),
+            "still waiting for a first snapshot"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_from_the_cache_does_not_wait_for_its_key_sets() {
+        let (tx, _rx) = mpsc::channel();
+        let apply = ManagedApply::new(bootstrap(), load_snapshot, tx);
+        let payload =
+            br#"{"spec": {"credential_sets": [{"id": "never-sent", "kind": "api_key"}]}}"#;
+        // The payload is not a servable configuration, so the cache apply
+        // fails; what matters is that it did not stop at the key set.
+        let ApplyOutcome::Rejected(errors) = apply.apply_cached(&verified(payload)) else {
+            panic!("this payload cannot compile");
+        };
+        assert_ne!(errors[0].code, CREDENTIALS_PENDING);
     }
 
     #[test]

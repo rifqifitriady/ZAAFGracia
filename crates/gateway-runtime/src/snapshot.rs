@@ -10,6 +10,7 @@ use gateway_config::{
     BackendProtocol, CompiledActiveHealth, CompiledBackend, CompiledConfig, CompiledEndpoint,
     CompiledRoute, Policy, Problem,
 };
+use gateway_policy::registry::credential_registry;
 use gateway_policy::{PolicySet, StateReset};
 
 use crate::cache::route::{self as cache_route, RouteCache};
@@ -43,7 +44,10 @@ pub struct Snapshot {
     /// binds one.
     python: Option<Arc<PythonSet>>,
     /// State of every policy bound to a route (JWKS caches, rate-limit
-    /// buckets). Owned by the snapshot, never process-global.
+    /// buckets). Owned by the snapshot, never process-global, with one
+    /// exception: the credential sets of `api_key` policies live in the
+    /// process registry of `gateway-policy`, because a set changes on its own
+    /// channel between two generations. This state holds handles to them.
     policies: Arc<PolicySet>,
     /// Upstream health of every backend with `health` (E3); endpoint states
     /// are shared with other generations by key.
@@ -85,7 +89,8 @@ impl Snapshot {
     /// lookups. Blocking: call at startup only. Errors carry
     /// `TLS_UNAVAILABLE`, `TLS_INVALID` or `ENDPOINT_UNRESOLVED`.
     pub fn prepare(config: CompiledConfig, generation: u64) -> Result<Self, Problem> {
-        let policies = PolicySet::new(&bound_policies(&config));
+        let policies = PolicySet::new(&bound_policies(&config))
+            .with_credential_sets(&config.native.spec.credential_sets, credential_registry());
         Self::build(config, generation, policies, None, None).map(|(snapshot, _)| snapshot)
     }
 
@@ -101,6 +106,8 @@ impl Snapshot {
     ) -> Result<(Self, Vec<StateReset>, Vec<HealthReset>), Problem> {
         let (policies, resets) =
             PolicySet::carry_over(&bound_policies(&config), Some(previous.policies()));
+        let policies = policies
+            .with_credential_sets(&config.native.spec.credential_sets, credential_registry());
         let (snapshot, health_resets) = Self::build(
             config,
             generation,
@@ -108,6 +115,9 @@ impl Snapshot {
             Some(previous.health()),
             Some(&previous.cache),
         )?;
+        // A key set that a generation once used and no generation uses now
+        // is released; the previous generation still holds its own handles.
+        credential_registry().collect();
         Ok((snapshot, resets, health_resets))
     }
 

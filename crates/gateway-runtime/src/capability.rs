@@ -4,7 +4,9 @@
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
 //! JWT and rate-limit policies, JWT identity and authorization policies, Lua
-//! plugins and Python plugins are enforced by this build. The response cache
+//! plugins and Python plugins are enforced by this build. Credential sets
+//! and API key policies are enforced by a managed node only: a standalone
+//! process refuses them. The response cache
 //! is enforced for public responses only: a `partition` other than `none`
 //! needs the identity work of E2 and is refused until then.
 
@@ -14,6 +16,16 @@ pub const CAPABILITY_UNAVAILABLE: &str = "CAPABILITY_UNAVAILABLE";
 pub const NOT_ENFORCED: &str = "NOT_ENFORCED";
 /// A route authenticates callers with a JWT policy and binds no authorization policy (E2b1).
 pub const AUTHORIZATION_NOT_BOUND: &str = "AUTHORIZATION_NOT_BOUND";
+
+/// A key set keeps accepting its last set after it went stale: a key revoked
+/// during a partition is honoured for up to `max_stale_seconds +
+/// stale_grace_seconds`.
+pub const CREDENTIAL_STALE_ACCEPT: &str = "CREDENTIAL_STALE_ACCEPT";
+
+/// A managed node declares key sets and has no cache: after a restart it
+/// forgets which credentials were revoked, and every route that binds a key
+/// answers 503 until the control plane is reachable again.
+pub const CREDENTIALS_NOT_PERSISTED: &str = "CREDENTIALS_NOT_PERSISTED";
 /// A plugin server may accept more concurrent calls than the whole gateway.
 pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
 /// A bound Python plugin can build a request larger than its server accepts.
@@ -57,6 +69,27 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
         }
     }
     if mode == Mode::Standalone {
+        // Credential sets arrive from a control plane. A standalone process
+        // has none, so a route that binds an API key policy would answer 503
+        // for ever; worse would be to serve it unprotected, so the document
+        // is refused.
+        let spec = &config.native.spec;
+        if !spec.credential_sets.is_empty() {
+            problems.push(Problem::new(
+                CAPABILITY_UNAVAILABLE,
+                "/spec/credential_sets",
+                "credential sets need a managed node: the control plane sends them",
+            ));
+        }
+        for (i, policy) in spec.policies.iter().enumerate() {
+            if matches!(policy, Policy::ApiKey(_)) {
+                problems.push(Problem::new(
+                    CAPABILITY_UNAVAILABLE,
+                    format!("/spec/policies/{i}"),
+                    "an api_key policy needs a managed node: the control plane sends the keys",
+                ));
+            }
+        }
         for (i, listener) in config.listeners.iter().enumerate() {
             let by_reference = listener.tls.as_ref().is_some_and(|tls| {
                 matches!(tls.source(), Some(gateway_config::TlsSource::Refs { .. }))
@@ -109,7 +142,47 @@ pub fn startup_warnings(config: &CompiledConfig) -> Vec<Problem> {
     warnings.extend(telemetry_warnings(config));
     warnings.extend(other_warnings(config));
     warnings.extend(authorization_warnings(config));
+    warnings.extend(credential_warnings(config));
     warnings
+}
+
+/// `accept_last_known` is a deliberate weakening: say so where the document
+/// is checked. `gatewayd check` prints these too.
+pub fn credential_warnings(config: &CompiledConfig) -> Vec<Problem> {
+    config
+        .native
+        .spec
+        .credential_sets
+        .iter()
+        .enumerate()
+        .filter(|(_, set)| set.accepts_last_known())
+        .map(|(i, set)| {
+            Problem::new(
+                CREDENTIAL_STALE_ACCEPT,
+                format!("/spec/credential_sets/{i}/when_stale"),
+                format!(
+                    "key set `{}` keeps accepting its last set for up to {} seconds past max_stale_seconds: a key revoked during a partition is honoured until then",
+                    set.id,
+                    set.stale_grace_seconds()
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Key sets need the node cache to survive a restart: the fence and the
+/// revocations are written there, and the configuration of the last good
+/// generation is read from there while the control plane is away. Without it
+/// the node starts empty each time.
+pub fn credential_cache_warnings(config: &CompiledConfig, cache_enabled: bool) -> Vec<Problem> {
+    if cache_enabled || config.native.spec.credential_sets.is_empty() {
+        return Vec::new();
+    }
+    vec![Problem::new(
+        CREDENTIALS_NOT_PERSISTED,
+        "/spec/credential_sets",
+        "the node cache is off: a restart forgets which credentials were revoked, and routes that bind an API key answer 503 until the control plane is reachable again",
+    )]
 }
 
 /// A route whose JWT policy authenticates every caller, and that binds no
@@ -249,10 +322,10 @@ fn response_cache_warnings(config: &CompiledConfig) -> Vec<Problem> {
                 "response_cache never applies: the route does not match GET or HEAD",
             ));
         }
-        let authenticated = spec
-            .policies
-            .iter()
-            .any(|p| matches!(p, Policy::Jwt(_)) && route.policy_ids.iter().any(|id| id == p.id()));
+        let authenticated = spec.policies.iter().any(|p| {
+            matches!(p, Policy::Jwt(_) | Policy::ApiKey(_))
+                && route.policy_ids.iter().any(|id| id == p.id())
+        });
         if authenticated
             && cache.partition == CachePartition::None
             && let Some(position) = spec.policies.iter().position(|p| p.id() == cache.policy_id)

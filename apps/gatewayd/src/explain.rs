@@ -1,5 +1,5 @@
 use gateway_config::{
-    CompiledConfig, CompiledRoute, FailureMode, Operations, PreflightDecision, Problem,
+    CompiledConfig, CompiledRoute, FailureMode, Operations, Policy, PreflightDecision, Problem,
     RequestMeta, has_dot_segment, select_preflight, select_route_match,
 };
 use gateway_runtime::explain_cache;
@@ -101,6 +101,9 @@ pub fn run(args: &ExplainArgs) -> u8 {
                 if let Some(cors_preflight) = cors_preflight {
                     body["cors_preflight"] = cors_preflight;
                 }
+                if let Some(authentication) = authentication_json(&config, route) {
+                    body["authentication"] = authentication;
+                }
                 if let Some(rewrite) = &rewrite {
                     body["rewrite"] = rewrite.json();
                 }
@@ -152,6 +155,9 @@ pub fn run(args: &ExplainArgs) -> u8 {
                         println!("rewrite host: {host}");
                     }
                 }
+                for line in authentication_lines(&config, route) {
+                    println!("{line}");
+                }
                 if let Some(cache) = &cache {
                     match cache.bypass {
                         None => println!(
@@ -179,6 +185,67 @@ pub fn run(args: &ExplainArgs) -> u8 {
         },
     }
     exit::OK
+}
+
+/// What a route authenticates and authorizes with: the authenticators in
+/// policy order, with the header and the key set of an API key policy, and
+/// the authorization policies. Ids and header names only: nothing here reads
+/// a credential, a consumer or a secret. `None` for a route that binds none
+/// of these, so the output of such a route is unchanged.
+fn authentication_json(config: &CompiledConfig, route: &CompiledRoute) -> Option<Value> {
+    let (authenticators, authorization) = route_auth(config, route);
+    if authenticators.is_empty() && authorization.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "authenticators": authenticators,
+        "authorization_policy_ids": authorization,
+    }))
+}
+
+fn authentication_lines(config: &CompiledConfig, route: &CompiledRoute) -> Vec<String> {
+    let (authenticators, authorization) = route_auth(config, route);
+    let mut lines: Vec<String> = authenticators
+        .iter()
+        .map(|a| match a["method"].as_str() {
+            Some("api_key") => format!(
+                "authentication: API key `{}` in header `{}` (key set `{}`)",
+                a["policy_id"].as_str().unwrap_or(""),
+                a["header"].as_str().unwrap_or(""),
+                a["credential_set"].as_str().unwrap_or("")
+            ),
+            _ => format!(
+                "authentication: JWT `{}`",
+                a["policy_id"].as_str().unwrap_or("")
+            ),
+        })
+        .collect();
+    if !authorization.is_empty() {
+        lines.push(format!("authorization: {}", authorization.join(", ")));
+    }
+    lines
+}
+
+fn route_auth(config: &CompiledConfig, route: &CompiledRoute) -> (Vec<Value>, Vec<String>) {
+    let mut authenticators = Vec::new();
+    let mut authorization = Vec::new();
+    for id in &route.policy_ids {
+        match config.native.spec.policies.iter().find(|p| p.id() == id) {
+            Some(Policy::Jwt(_)) => {
+                authenticators.push(json!({ "policy_id": id, "method": "jwt" }));
+            }
+            Some(Policy::ApiKey(key)) => authenticators.push(json!({
+                "policy_id": id,
+                "method": "api_key",
+                "header": key.header_name(),
+                "credential_set": key.credential_set,
+                "forward_credential": key.forward_credential.unwrap_or(false),
+            })),
+            Some(Policy::Authorization(_)) => authorization.push(id.clone()),
+            _ => {}
+        }
+    }
+    (authenticators, authorization)
 }
 
 /// One entry per plugin the route binds, in `plugin_ids` order. Python

@@ -59,7 +59,8 @@ pub(crate) const CAPABILITIES: [&str; 22] = [
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
 /// them.
-pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 3] =
+    ["secret_bundle", "credential_sets", "api_key"];
 
 /// Access log queue length; entries beyond it are dropped and counted.
 pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -630,6 +631,8 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
     register_lua_queue_depth(&metrics, &store);
     register_python_server_metrics(&metrics, &store);
     gateway_runtime::register_cache_metrics(&metrics, &store);
+    register_credential_metrics(&metrics, &store);
+    watch_credential_staleness(&store);
     let hooks = ServerHooks {
         telemetry,
         metrics: Some(metrics),
@@ -861,6 +864,176 @@ fn python_rows(set: Option<&PythonSet>, value: StatusValue) -> Vec<(String, f64)
     .unwrap_or_default()
 }
 
+/// The credential set families, read from the active generation at scrape
+/// time. Labels are key set ids and closed results: never a consumer, a
+/// tenant or a credential.
+fn register_credential_metrics(metrics: &Metrics, store: &Arc<SnapshotStore>) {
+    let s = Arc::clone(store);
+    metrics.register_labelled_gauge(
+        "credential_set_entries",
+        "Credentials in each key set the active generation declares.",
+        "key_set",
+        move || {
+            s.load()
+                .policies()
+                .credential_status(Instant::now())
+                .into_iter()
+                .map(|c| (c.key_set, c.entries as f64))
+                .collect()
+        },
+    );
+    let s = Arc::clone(store);
+    metrics.register_labelled_gauge(
+        "credential_set_generation",
+        "Generation of each key set held in memory (0 before a set arrived).",
+        "key_set",
+        move || {
+            s.load()
+                .policies()
+                .credential_status(Instant::now())
+                .into_iter()
+                .map(|c| (c.key_set, c.generation as f64))
+                .collect()
+        },
+    );
+    let s = Arc::clone(store);
+    metrics.register_labelled_gauge(
+        "credential_set_age_seconds",
+        "Seconds since each key set was last set, changed or confirmed by the control plane.",
+        "key_set",
+        move || {
+            s.load()
+                .policies()
+                .credential_status(Instant::now())
+                .into_iter()
+                .filter_map(|c| c.age_seconds.map(|age| (c.key_set, age as f64)))
+                .collect()
+        },
+    );
+    let s = Arc::clone(store);
+    metrics.register_labelled_counter(
+        "credential_stale_accepts_total",
+        "Requests accepted on a key set older than max_stale_seconds (accept_last_known).",
+        "key_set",
+        move || {
+            s.load()
+                .policies()
+                .credential_status(Instant::now())
+                .into_iter()
+                .map(|c| (c.key_set, c.stale_accepts as f64))
+                .collect()
+        },
+    );
+    for (name, help, delta) in [
+        (
+            "credential_set_apply_total",
+            "Full credential sets answered, by key set and result.",
+            false,
+        ),
+        (
+            "credential_delta_total",
+            "Credential deltas answered, by key set and result.",
+            true,
+        ),
+    ] {
+        let s = Arc::clone(store);
+        metrics.register_pair_counter(name, help, ("key_set", "result"), move || {
+            let at = usize::from(delta) * 2;
+            s.load()
+                .policies()
+                .credential_status(Instant::now())
+                .into_iter()
+                .flat_map(|c| {
+                    [
+                        (
+                            (c.key_set.clone(), "ack".to_string()),
+                            c.answered[at] as f64,
+                        ),
+                        ((c.key_set, "nack".to_string()), c.answered[at + 1] as f64),
+                    ]
+                })
+                .collect()
+        });
+    }
+}
+
+/// How often the staleness of the key sets is looked at. A set goes stale by
+/// the clock, not by an event, so a thread of its own reports it whether or
+/// not traffic arrives.
+const CREDENTIAL_WATCH_PERIOD: Duration = Duration::from_secs(5);
+
+/// Reports each change of a key set between stale and not stale once:
+/// `credential_set_stale` when the copy this node holds is older than the
+/// posture allows, `credential_set_recovered` when it is current again.
+/// Fields are the key set id and an age in seconds, never a value of a set.
+#[derive(Default)]
+struct StaleWatch {
+    stale: std::collections::HashSet<String>,
+}
+
+impl StaleWatch {
+    /// `states` is `(key set, state, age in seconds)` for every declared
+    /// set, as `PolicySet::credential_status` reports it.
+    fn changes(
+        &mut self,
+        states: &[(String, &'static str, Option<u64>)],
+    ) -> Vec<(&'static str, String, Option<u64>)> {
+        let mut out = Vec::new();
+        for (key_set, state, age) in states {
+            let is_stale = *state == "stale";
+            if is_stale && self.stale.insert(key_set.clone()) {
+                out.push(("credential_set_stale", key_set.clone(), *age));
+            } else if !is_stale && self.stale.remove(key_set) {
+                out.push(("credential_set_recovered", key_set.clone(), *age));
+            }
+        }
+        // A set the active generation no longer declares is forgotten.
+        self.stale
+            .retain(|id| states.iter().any(|(k, _, _)| k == id));
+        out
+    }
+}
+
+fn watch_credential_staleness(store: &Arc<SnapshotStore>) {
+    let store = Arc::clone(store);
+    let spawned = std::thread::Builder::new()
+        .name("credential-watch".into())
+        .spawn(move || {
+            let mut watch = StaleWatch::default();
+            loop {
+                std::thread::sleep(CREDENTIAL_WATCH_PERIOD);
+                let states: Vec<_> = store
+                    .load()
+                    .policies()
+                    .credential_status(Instant::now())
+                    .into_iter()
+                    .map(|c| (c.key_set, c.state, c.age_seconds))
+                    .collect();
+                for (event, key_set, age) in watch.changes(&states) {
+                    let level = if event == "credential_set_stale" {
+                        gateway_runtime::Level::Warn
+                    } else {
+                        gateway_runtime::Level::Info
+                    };
+                    gateway_runtime::emit(
+                        level,
+                        event,
+                        json!({ "key_set": key_set, "age_seconds": age }),
+                    );
+                }
+            }
+        });
+    // Without the thread the node still serves and still answers 503 on a
+    // stale set; it only does not say so in the log.
+    if spawned.is_err() {
+        gateway_runtime::emit(
+            gateway_runtime::Level::Warn,
+            "credential_watch_unavailable",
+            json!({}),
+        );
+    }
+}
+
 /// Registers the Python plugin server families. Each is read from the active
 /// generation of `store` at scrape time, so a reload that publishes a new
 /// snapshot is followed without registering again, and a server whose client
@@ -884,9 +1057,9 @@ mod tests {
 
     use super::{
         CAPABILITIES, FATAL, MANAGED_ONLY_CAPABILITIES, PLUGIN_UNAVAILABLE, Problem, SeriesKind,
-        connect_target, exit_code, install_panic_hook, overlaps, prepare_first, python_rows,
-        python_server_series, register_lua_queue_depth, register_python_server_metrics,
-        safe_source_path, wait_for_listeners,
+        StaleWatch, connect_target, exit_code, install_panic_hook, overlaps, prepare_first,
+        python_rows, python_server_series, register_lua_queue_depth,
+        register_python_server_metrics, safe_source_path, wait_for_listeners,
     };
     use gateway_config::SecretBundle;
 
@@ -1150,6 +1323,42 @@ mod tests {
     }
 
     #[test]
+    fn a_set_going_stale_and_coming_back_is_reported_once_each() {
+        let mut watch = StaleWatch::default();
+        let fresh = [("partners".to_string(), "fresh", Some(10))];
+        let stale = [("partners".to_string(), "stale", Some(1_000))];
+        assert!(watch.changes(&fresh).is_empty());
+        let first = watch.changes(&stale);
+        assert_eq!(
+            first,
+            [("credential_set_stale", "partners".to_string(), Some(1_000))]
+        );
+        assert!(watch.changes(&stale).is_empty(), "once per change");
+        let back = watch.changes(&fresh);
+        assert_eq!(
+            back,
+            [("credential_set_recovered", "partners".to_string(), Some(10))]
+        );
+        assert!(watch.changes(&fresh).is_empty());
+    }
+
+    #[test]
+    fn a_set_that_never_arrived_is_not_stale_and_a_dropped_one_is_forgotten() {
+        let mut watch = StaleWatch::default();
+        let pending = [("partners".to_string(), "pending", None)];
+        assert!(watch.changes(&pending).is_empty());
+        watch.changes(&[("partners".to_string(), "stale", Some(5))]);
+        assert!(watch.changes(&[]).is_empty());
+        // Declared again, stale again: reported again.
+        assert_eq!(
+            watch
+                .changes(&[("partners".to_string(), "stale", Some(6))])
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn wildcard_listeners_are_probed_through_loopback() {
         assert_eq!(connect_target(addr("0.0.0.0:80")), addr("127.0.0.1:80"));
         assert_eq!(connect_target(addr("[::]:80")), addr("[::1]:80"));
@@ -1175,7 +1384,9 @@ mod tests {
         for name in MANAGED_ONLY_CAPABILITIES {
             assert!(!CAPABILITIES.contains(&name), "{name}");
         }
-        assert_eq!(MANAGED_ONLY_CAPABILITIES, ["secret_bundle"]);
+        for name in ["secret_bundle", "credential_sets", "api_key"] {
+            assert!(MANAGED_ONLY_CAPABILITIES.contains(&name), "{name}");
+        }
     }
 
     #[test]
@@ -1194,6 +1405,9 @@ mod tests {
             let mut document = vector["base"].clone();
             document["spec"]["policies"] = case["policies"].clone();
             document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"].clone();
+            if let Some(sets) = case.get("credential_sets") {
+                document["spec"]["credential_sets"] = sets.clone();
+            }
             if let Some(listeners) = case.get("listeners") {
                 document["spec"]["listeners"] = listeners.clone();
                 document["spec"]["routes"][0]["listener_id"] = listeners[0]["id"].clone();

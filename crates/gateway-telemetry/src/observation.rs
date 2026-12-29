@@ -59,6 +59,14 @@ pub struct Observation<'a> {
     pub consumer_id: Option<&'a str>,
     /// Identity header values dropped for size before forwarding (E2b1).
     pub identity_headers_dropped: u8,
+    /// The policy and method of the authenticator the request met: the one
+    /// that verified it, the one that refused it, or the first bound one
+    /// when nothing was presented. Closed: policy ids and method names.
+    pub auth_policy: Option<&'a str>,
+    pub auth_attempt_method: Option<&'static str>,
+    /// The credential's own id (an API key's lookup id, 16 characters).
+    /// Never the key or any part of its secret half.
+    pub credential_id: Option<&'a str>,
     pub policy: Option<PolicyOutcome>,
     pub plugin: Option<PluginOutcome>,
     /// The Python plugin binding that decided a failed, rejected, bypassed
@@ -127,6 +135,11 @@ pub enum PolicyOutcome {
     Forbidden,
     /// The policy could not decide (for example JWKS unavailable).
     Unavailable,
+    /// An API key set is missing or too old to decide; `reason` is
+    /// `unavailable` or `stale_set`. The response is 503.
+    CredentialsUnavailable {
+        reason: &'static str,
+    },
 }
 
 impl PolicyOutcome {
@@ -137,7 +150,9 @@ impl PolicyOutcome {
             PolicyOutcome::RateLimited => "rate_limited",
             PolicyOutcome::IpDenied => "ip_denied",
             PolicyOutcome::Forbidden => "forbidden",
-            PolicyOutcome::Unavailable => "unavailable",
+            PolicyOutcome::Unavailable | PolicyOutcome::CredentialsUnavailable { .. } => {
+                "unavailable"
+            }
         }
     }
 }

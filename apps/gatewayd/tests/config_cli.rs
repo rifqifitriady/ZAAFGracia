@@ -1492,6 +1492,34 @@ fn check_warns_about_a_jwt_route_without_authorization_and_still_exits_zero() {
 }
 
 #[test]
+fn check_accepts_a_key_document_and_warns_about_accept_last_known() {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway-minimal.json")).unwrap()).unwrap();
+    doc["spec"]["credential_sets"] = json!([
+        {"id": "partners", "kind": "api_key", "when_stale": "accept_last_known"}
+    ]);
+    doc["spec"]["policies"] = json!([
+        {"id": "key", "kind": "api_key", "credential_set": "partners", "allow_any_authenticated": true}
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["key"]);
+    let path = temp_file("check-keys.json", &serde_json::to_vec(&doc).unwrap());
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path.to_str().unwrap(),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], true);
+    let warnings = body["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"], "CREDENTIAL_STALE_ACCEPT");
+    assert_eq!(warnings[0]["pointer"], "/spec/credential_sets/0/when_stale");
+}
+
+#[test]
 fn check_without_a_finding_prints_no_warnings_key() {
     let out = gatewayd(&[
         "check",
@@ -1523,4 +1551,74 @@ fn check_refuses_an_authorization_rule_the_jwt_policy_cannot_feed() {
     let body = stdout_json(&out);
     assert_eq!(body["errors"][0]["code"], "MISSING_DEPENDENCY");
     assert_eq!(body["errors"][0]["pointer"], "/spec/routes/0/policy_ids/1");
+}
+
+/// `gateway.json` with an API key policy and an authorization policy on its
+/// route.
+fn key_document() -> PathBuf {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway.json")).unwrap()).unwrap();
+    doc["spec"]["credential_sets"] = json!([{"id": "partners", "kind": "api_key"}]);
+    let policies = doc["spec"]["policies"].as_array_mut().unwrap();
+    policies.push(json!({
+        "id": "partner-key", "kind": "api_key", "credential_set": "partners", "header": "x-partner-key"
+    }));
+    policies.push(json!({
+        "id": "partner-authz", "kind": "authorization", "require": {"scopes_any": ["orders:read"]}
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip-limit", "partner-key", "partner-authz"]);
+    temp_file("explain-key.json", &serde_json::to_vec(&doc).unwrap())
+}
+
+#[test]
+fn explain_names_the_authenticators_and_the_key_set_but_no_value() {
+    let path = key_document();
+    let out = gatewayd(&[
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        stdout_json(&out)["authentication"],
+        json!({
+            "authenticators": [{
+                "policy_id": "partner-key", "method": "api_key", "header": "x-partner-key",
+                "credential_set": "partners", "forward_credential": false
+            }],
+            "authorization_policy_ids": ["partner-authz"]
+        })
+    );
+    let text = gatewayd(&[
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ]);
+    let text = String::from_utf8_lossy(&text.stdout).to_string();
+    assert!(
+        text.contains(
+            "authentication: API key `partner-key` in header `x-partner-key` (key set `partners`)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("authorization: partner-authz"), "{text}");
 }

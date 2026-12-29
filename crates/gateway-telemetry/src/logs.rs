@@ -77,8 +77,19 @@ pub fn access_line(level: LogLevel, obs: &Observation<'_>) -> Option<Value> {
     }
     // Why a JWT was refused with 401: `missing`, `invalid` (it failed validation) or `identity` (it is
     // genuine, its identity claims cannot be read safely). Only for that outcome.
-    if let Some(crate::observation::PolicyOutcome::AuthRejected { reason }) = obs.policy {
+    // The credential reasons (`unavailable`, `stale_set`) are written the same way.
+    if let Some(
+        crate::observation::PolicyOutcome::AuthRejected { reason }
+        | crate::observation::PolicyOutcome::CredentialsUnavailable { reason },
+    ) = obs.policy
+    {
         map.insert("auth_reason".into(), Value::from(reason));
+    }
+    if let Some(policy) = obs.auth_policy {
+        map.insert("auth_policy".into(), Value::from(policy));
+    }
+    if let Some(credential) = obs.credential_id {
+        map.insert("credential_id".into(), Value::from(credential));
     }
     // Who was authenticated, for every request a `jwt` policy accepted, with or without an `identity`
     // block, also when a later policy refused it.
@@ -329,6 +340,32 @@ mod tests {
             .unwrap();
             assert!(line.get("auth_reason").is_none());
         }
+    }
+
+    #[test]
+    fn credential_fields_and_reasons_are_written() {
+        let unavailable = Observation {
+            auth_policy: Some("partners-key"),
+            policy: Some(crate::observation::PolicyOutcome::CredentialsUnavailable {
+                reason: "stale_set",
+            }),
+            ..obs(Some(503), Some("credentials_stale"))
+        };
+        let line = access_line(LogLevel::Info, &unavailable).unwrap();
+        assert_eq!(line["auth_reason"], "stale_set");
+        assert_eq!(line["auth_policy"], "partners-key");
+        assert_eq!(line["policy"], "unavailable");
+        let verified = Observation {
+            auth_policy: Some("partners-key"),
+            auth_method: Some("api_key"),
+            consumer_id: Some("api_key:acme"),
+            credential_id: Some("AAAAAAAAAAAAAAAA"),
+            ..obs(Some(200), None)
+        };
+        let line = access_line(LogLevel::Info, &verified).unwrap();
+        assert_eq!(line["credential_id"], "AAAAAAAAAAAAAAAA");
+        assert_eq!(line["consumer_id"], "api_key:acme");
+        assert!(line.get("auth_reason").is_none());
     }
 
     #[test]

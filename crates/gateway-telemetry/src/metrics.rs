@@ -104,6 +104,9 @@ struct LabelledSource {
 struct PairSource {
     name: &'static str,
     help: &'static str,
+
+    /// `gauge` or `counter`.
+    kind: &'static str,
     labels: (&'static str, &'static str),
     read: PairGauge,
 }
@@ -124,6 +127,10 @@ struct Inner {
     last_reload_seconds: Option<f64>,
     retained_generations: Option<u64>,
     auth_rejections: BTreeMap<(String, &'static str), u64>,
+
+    /// `auth_total{policy,method,outcome}`. Policy ids are not pruned on
+    /// reload; the series cap bounds them.
+    auth_total: BTreeMap<(String, &'static str, &'static str), u64>,
     rate_limited: BTreeMap<String, u64>,
     ip_denied: BTreeMap<String, u64>,
     cors_preflights: BTreeMap<(String, &'static str), u64>,
@@ -188,6 +195,7 @@ const BUILT_IN: &[&str] = &[
     "last_reload_timestamp_seconds",
     "retained_generations",
     "auth_rejections_total",
+    "auth_total",
     "rate_limited_total",
     "ip_denied_total",
     "cors_preflights_total",
@@ -323,6 +331,7 @@ impl Metrics {
             overload,
             identity_headers_dropped,
             auth_rejections,
+            auth_total,
             rate_limited,
             ip_denied,
             cors_preflights,
@@ -385,6 +394,25 @@ impl Metrics {
             *overload += 1;
         }
         *identity_headers_dropped += u64::from(obs.identity_headers_dropped);
+        if let (Some(policy), Some(method)) = (obs.auth_policy, obs.auth_attempt_method) {
+            let outcome = match obs.policy {
+                Some(PolicyOutcome::AuthRejected { .. }) => "rejected",
+                Some(PolicyOutcome::Unavailable | PolicyOutcome::CredentialsUnavailable { .. }) => {
+                    "unavailable"
+                }
+                Some(PolicyOutcome::Forbidden) => "forbidden",
+                _ => "ok",
+            };
+            if let Some(count) = slot(
+                auth_total,
+                (policy.to_string(), method, outcome),
+                || (other(), method, outcome),
+                series,
+                || 0,
+            ) {
+                *count += 1;
+            }
+        }
         let count = match obs.policy {
             Some(PolicyOutcome::AuthRejected { reason }) => slot(
                 auth_rejections,
@@ -792,6 +820,30 @@ impl Metrics {
         sources.pairs.push(PairSource {
             name,
             help,
+            kind: "gauge",
+            labels,
+            read: Arc::new(read),
+        });
+        true
+    }
+
+    /// `register_pair_gauge` for a counter (the credential set apply and
+    /// delta counters, by key set and result).
+    pub fn register_pair_counter(
+        &self,
+        name: &'static str,
+        help: &'static str,
+        labels: (&'static str, &'static str),
+        read: impl Fn() -> Vec<((String, String), f64)> + Send + Sync + 'static,
+    ) -> bool {
+        let mut sources = self.sources();
+        if sources.taken(name) {
+            return false;
+        }
+        sources.pairs.push(PairSource {
+            name,
+            help,
+            kind: "counter",
             labels,
             read: Arc::new(read),
         });
@@ -979,6 +1031,24 @@ impl Metrics {
         );
         labelled_counters(
             &mut out,
+            "auth_total",
+            "Requests met by an authenticator, by policy, method and outcome (ok, rejected, forbidden, unavailable).",
+            &inner
+                .auth_total
+                .iter()
+                .map(|((policy, method, outcome), v)| {
+                    (
+                        format!(
+                            "policy=\"{}\",method=\"{method}\",outcome=\"{outcome}\"",
+                            label_value(policy)
+                        ),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        labelled_counters(
+            &mut out,
             "rate_limited_total",
             "Requests rejected by a local rate limit, by route.",
             &inner
@@ -1151,7 +1221,7 @@ impl Metrics {
             }
         }
         for source in &sources.pairs {
-            header(&mut out, source.name, source.help, "gauge");
+            header(&mut out, source.name, source.help, source.kind);
             let rows = distinct_pairs((source.read)());
             // At most MAX_SERIES - rendered - 1 rows keep their labels; the
             // rest fold into one `_other` series (spec E3 section 7).
@@ -1559,6 +1629,68 @@ mod tests {
         // What is left carries no route: 3 lock-wait outcomes, 1 bypass
         // reason and 3 not-stored reasons (a miss that waited names one).
         assert_eq!(m.series(), 7);
+    }
+
+    #[test]
+    fn auth_total_counts_by_policy_method_and_a_closed_outcome() {
+        let m = Metrics::new("t");
+        let met = |policy: Option<PolicyOutcome>, status| Observation {
+            auth_policy: Some("partners-key"),
+            auth_attempt_method: Some("api_key"),
+            policy,
+            ..obs(Some("api"), status)
+        };
+        m.observe(&met(Some(PolicyOutcome::Allowed), 200));
+        m.observe(&met(Some(PolicyOutcome::Allowed), 200));
+        m.observe(&met(
+            Some(PolicyOutcome::AuthRejected { reason: "unknown" }),
+            401,
+        ));
+        m.observe(&met(
+            Some(PolicyOutcome::CredentialsUnavailable {
+                reason: "stale_set",
+            }),
+            503,
+        ));
+        m.observe(&met(Some(PolicyOutcome::Forbidden), 403));
+        m.observe(&obs(Some("api"), 200));
+        let text = m.render();
+        for (outcome, count) in [
+            ("ok", 2),
+            ("rejected", 1),
+            ("unavailable", 1),
+            ("forbidden", 1),
+        ] {
+            let line = format!(
+                "gatewayd_auth_total{{policy=\"partners-key\",method=\"api_key\",outcome=\"{outcome}\"}} {count}"
+            );
+            assert!(text.contains(&line), "{line}\n{text}");
+        }
+        assert_eq!(
+            text.matches("gatewayd_auth_total{").count(),
+            4,
+            "a request with no authenticator adds no series"
+        );
+        assert!(text.contains("# TYPE gatewayd_auth_total counter"));
+    }
+
+    #[test]
+    fn a_pair_counter_is_typed_as_a_counter() {
+        let m = Metrics::new("t");
+        assert!(m.register_pair_counter(
+            "credential_set_apply_total",
+            "Credential messages applied, by key set and result.",
+            ("key_set", "result"),
+            || vec![(("partners".into(), "ack".into()), 3.0)],
+        ));
+        let text = m.render();
+        assert!(
+            text.contains("# TYPE gatewayd_credential_set_apply_total counter"),
+            "{text}"
+        );
+        assert!(text.contains(
+            "gatewayd_credential_set_apply_total{key_set=\"partners\",result=\"ack\"} 3"
+        ));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, the E4a response cache, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them; a case with `response_cache_store` sets spec.response_cache_store. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests.",
+  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, the E4a response cache, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them; a case with `response_cache_store` sets spec.response_cache_store. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests. A case with `credential_sets` sets spec.credential_sets.",
   "version": 1,
   "base": {
     "apiVersion": "gateway.example.org/v1alpha1",
@@ -503,6 +503,83 @@
         "response_cache",
         "jwt_identity",
         "authorization"
+      ]
+    },
+    {
+      "name": "credential_set_declared",
+      "why": "a declared key set needs the credential channel",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders",
+        "ip-limit"
+      ],
+      "credential_sets": [
+        {
+          "id": "partners",
+          "kind": "api_key"
+        }
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "local_rate_limit",
+        "credential_sets"
+      ]
+    },
+    {
+      "name": "api_key_policy",
+      "why": "the api_key kind is unknown to an older node, and its key set needs the channel",
+      "policies": [
+        {
+          "id": "partner-key",
+          "kind": "api_key",
+          "credential_set": "partners",
+          "allow_any_authenticated": true
+        },
+        {
+          "id": "ip-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 100,
+          "burst": 200,
+          "key": "client_ip"
+        }
+      ],
+      "route_policy_ids": [
+        "partner-key",
+        "ip-limit"
+      ],
+      "credential_sets": [
+        {
+          "id": "partners",
+          "kind": "api_key"
+        }
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "local_rate_limit",
+        "credential_sets",
+        "api_key"
       ]
     }
   ]

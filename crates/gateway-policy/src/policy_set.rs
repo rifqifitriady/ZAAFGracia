@@ -673,10 +673,12 @@ impl PolicySet {
                 CredentialStatus {
                     key_set: status.key_set,
                     state,
+                    epoch: status.epoch,
                     generation: status.generation,
                     entries: status.entries,
                     age_seconds: status.age.map(|a| a.as_secs()),
                     stale_accepts: handle.stale_accepts(),
+                    answered: handle.answered(),
                 }
             })
             .collect();
@@ -691,10 +693,13 @@ pub struct CredentialStatus {
     pub key_set: String,
     /// `pending` (nothing received), `fresh` or `stale`.
     pub state: &'static str,
+    pub epoch: u64,
     pub generation: u64,
     pub entries: usize,
     pub age_seconds: Option<u64>,
     pub stale_accepts: u64,
+    /// Messages answered: `[full ack, full nack, delta ack, delta nack]`.
+    pub answered: [u64; 4],
 }
 
 /// What one authenticator found in the request.
