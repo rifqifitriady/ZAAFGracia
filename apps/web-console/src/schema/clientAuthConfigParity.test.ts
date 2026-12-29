@@ -15,6 +15,7 @@ interface Case {
   spec: Record<string, unknown>;
   schema: 'accept' | 'refuse';
   rust: 'accept' | 'refuse';
+  rust_problem?: [string, string];
   divergence?: string;
 }
 
@@ -44,6 +45,19 @@ describe('client certificate configuration parity cases', () => {
       } else {
         expect(issues.length, `${entry.id}: expected a refusal`).toBeGreaterThan(0);
       }
+    }
+  });
+
+  it('reports each refusal at the pointer the Rust parser reports', () => {
+    // Where both refuse, the console check names the pointer of the parser's first problem, so a refusal for
+    // another reason (a typo in a case, a pointer that moved to the parent) is caught here too. A choice of
+    // keys that is missing altogether is reported by the schema at each key it could have, under that pointer.
+    for (const entry of all.filter((candidate) => candidate.schema === 'refuse' && candidate.rust === 'refuse')) {
+      const pointer = entry.rust_problem?.[1];
+      expect(pointer, `${entry.id}: a refusal names its code and pointer`).toBeDefined();
+      const pointers = checkSchema(documentOf(entry)).map((issue) => issue.pointer);
+      const reported = pointers.some((found) => found === pointer || found.startsWith(`${pointer}/`));
+      expect(reported, `${entry.id}: expected an issue at ${pointer}, got ${pointers.join(', ')}`).toBe(true);
     }
   });
 

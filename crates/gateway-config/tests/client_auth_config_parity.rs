@@ -42,8 +42,27 @@ fn parse_config_gives_every_case_its_verdict() {
                     panic!("{id}: expected accept, got {e:?}");
                 }
             }
-            "refuse" => assert!(result.is_err(), "{id}: expected refuse, but it parsed"),
+            "refuse" => {
+                let problems = result.expect_err(id).problems;
+                // A refusal is held to its reason: the code and the pointer of the first problem.
+                let expected = case
+                    .get("rust_problem")
+                    .and_then(Value::as_array)
+                    .unwrap_or_else(|| panic!("{id}: a refusal names its code and pointer"));
+                assert_eq!(
+                    (problems[0].code, problems[0].pointer.as_str()),
+                    (expected[0].as_str().unwrap(), expected[1].as_str().unwrap()),
+                    "{id}: the first problem is {:?}",
+                    problems[0]
+                );
+            }
             other => panic!("{id}: unknown verdict {other}"),
+        }
+        if case["rust"] == "accept" {
+            assert!(
+                case.get("rust_problem").is_none(),
+                "{id}: only a refusal names a problem"
+            );
         }
     }
 }
