@@ -344,6 +344,53 @@ describe('Traffic map', () => {
       expect(row('orders')).toHaveAttribute('aria-current', 'true');
     });
 
+    it('shows the focused row over the selection, and returns to the selection when the focus leaves', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      await user.unhover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      act(() => row('site').focus());
+      expect(lit('site')).toBe('true');
+      expect(lit('orders')).toBe('false');
+      act(() => row('site').blur());
+      expect(lit('orders')).toBe('true');
+      expect(lit('site')).toBe('false');
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+    });
+
+    it('lights nothing, and dims nothing, once the selected route has left the draft', async () => {
+      let dispatch: ((action: DraftAction) => void) | undefined;
+      const { user } = renderWithDraft(
+        <>
+          <TrafficMapPage />
+          <DraftHandle onReady={(d) => (dispatch = d)} />
+        </>,
+        trafficFixture(),
+      );
+      await user.click(row('orders'));
+      await user.unhover(row('orders'));
+      expect(lit('orders')).toBe('true');
+      act(() => dispatch!({ type: 'deleteRoute', id: 'orders' }));
+      expect(screen.queryByRole('link', { name: 'orders' })).toBeNull();
+      expect(diagram().querySelectorAll('[data-lit]')).toHaveLength(0);
+    });
+
+    it('lights nothing, and dims nothing, once the focused route has left the draft', async () => {
+      let dispatch: ((action: DraftAction) => void) | undefined;
+      renderWithDraft(
+        <>
+          <TrafficMapPage />
+          <DraftHandle onReady={(d) => (dispatch = d)} />
+        </>,
+        trafficFixture(),
+      );
+      act(() => row('orders').focus());
+      expect(lit('orders')).toBe('true');
+      act(() => dispatch!({ type: 'deleteRoute', id: 'orders' }));
+      expect(screen.queryByRole('link', { name: 'orders' })).toBeNull();
+      expect(diagram().querySelectorAll('[data-lit]')).toHaveLength(0);
+    });
+
     it('lights nothing, and dims nothing, once the hovered route has left the draft', async () => {
       let dispatch: ((action: DraftAction) => void) | undefined;
       const { user } = renderWithDraft(
