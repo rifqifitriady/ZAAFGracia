@@ -52,7 +52,9 @@ ALLOWED = [
 ]
 
 
-def document_for(pki: Pki, gatewayd: str, listen: str = "127.0.0.1:0", **changes: Any) -> dict[str, Any]:
+def document_for(
+    pki: Pki, gatewayd: str, listen: str = "127.0.0.1:0", *, listeners: list[dict[str, str]] | None = None, tls_secrets: list[str] | None = None, **changes: Any
+) -> dict[str, Any]:
     cert, key = pki.issue("server", ip="127.0.0.1")
     document: dict[str, Any] = {
         "cluster_id": "test-eu1", "namespace": NS, "watch_namespaces": [NS],
@@ -62,7 +64,8 @@ def document_for(pki: Pki, gatewayd: str, listen: str = "127.0.0.1:0", **changes
         "sets": [{
             "gateway": {"namespace": NS, "name": "public"},
             "data_plane": {"namespace": NS, "statefulset": "public-dp", "pod_labels": LABELS},
-            "listeners": [{"gateway_listener": "http", "address": "0.0.0.0:8080"}],
+            "listeners": listeners or [{"gateway_listener": "http", "address": "0.0.0.0:8080"}],
+            "tls_secrets": tls_secrets or [],
         }],
         "distributor": {"listen": {"address": listen}, "certificate_file": str(cert), "private_key_file": str(key), "client_ca_file": str(pki.ca_file)},
         "validator": {"binary": gatewayd},
@@ -71,8 +74,8 @@ def document_for(pki: Pki, gatewayd: str, listen: str = "127.0.0.1:0", **changes
     return document
 
 
-def settings_for(pki: Pki, gatewayd: str, **changes: Any) -> Any:
-    return parse_settings(document_for(pki, gatewayd, **changes))
+def settings_for(pki: Pki, gatewayd: str, *, listeners: list[dict[str, str]] | None = None, tls_secrets: list[str] | None = None, **changes: Any) -> Any:
+    return parse_settings(document_for(pki, gatewayd, listeners=listeners, tls_secrets=tls_secrets, **changes))
 
 
 class Replica:
