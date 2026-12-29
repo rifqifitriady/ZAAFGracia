@@ -16,7 +16,7 @@ const record = (seq: number, extra: Partial<ActivityRecord> = {}): ActivityRecor
   ...extra,
 });
 
-describe('Activity page without --admin-socket (Task 9 I2)', () => {
+describe('Activity page without --admin-socket', () => {
   it('says Apply is not configured and does not ask for the log', async () => {
     const api = fakeApi({
       getActivity: vi.fn(async () => Promise.reject(new ApiError(409, 'apply_not_configured', 'x', {}))),
@@ -77,7 +77,7 @@ describe('Activity page', () => {
     expect(getActivity).toHaveBeenLastCalledWith({ before: 7 });
   });
 
-  it('filters by the refused state and shows the duration (Task 5 E1, E3)', async () => {
+  it('filters by the refused state and shows the duration', async () => {
     const api = applyModeApi({
       getActivity: vi.fn(async () => ({
         records: [record(4, { kind: 'apply', phase: 'finished', state: 'refused', code: 'file_write_failed', duration_ms: 1234, http_status: 500 })],
@@ -91,7 +91,7 @@ describe('Activity page', () => {
     await waitFor(() => expect(api.getActivity).toHaveBeenLastCalledWith({ state: 'refused' }));
   });
 
-  it('in example mode says Apply is not available, not a blank page (Task 8 M8)', async () => {
+  it('in example mode says Apply is not available, not a blank page', async () => {
     renderApp('/activity');
     expect(await screen.findByRole('heading', { level: 1, name: 'Activity' })).toBeInTheDocument();
     expect(screen.getAllByText('Requires runtime apply (U3)').length).toBeGreaterThan(0);
@@ -112,7 +112,7 @@ describe('Activity page', () => {
     expect(within(table).getByText('Apply (write only, restart pending)')).toBeInTheDocument();
   });
 
-  it('drops a "Load older" answer that arrives after the filter changed, and never shows a seq twice (Task 9 M5)', async () => {
+  it('drops a "Load older" answer that arrives after the filter changed, and never shows a seq twice', async () => {
     let older: (value: { records: ActivityRecord[] }) => void = () => undefined;
     const getActivity = vi.fn(async (query?: { kind?: string; before?: number }) => {
       if (query?.before !== undefined) return new Promise<{ records: ActivityRecord[] }>((resolve) => (older = resolve));
@@ -130,7 +130,7 @@ describe('Activity page', () => {
     expect(within(screen.getByRole('table')).queryByRole('cell', { name: 'Apply' })).toBeNull();
   });
 
-  it('adds an overlapping older page without repeating a seq (Task 9 M5)', async () => {
+  it('adds an overlapping older page without repeating a seq', async () => {
     const getActivity = vi.fn(async (query?: { before?: number }) =>
       query?.before === undefined ? { records: [record(9), record(8)] } : { records: [record(8), record(7)] },
     );

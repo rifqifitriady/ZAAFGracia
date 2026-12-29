@@ -132,14 +132,14 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     await s.press(s.confirm());
     expect(within(s.dialog).getByRole('status')).toHaveTextContent('Checking the result…');
     expect(within(s.dialog).getByRole('button', { name: 'Apply' })).toBeDisabled();
-    // Checking can be left (Task 9 I1); the operation itself cannot be cancelled.
+    // Checking can be left; the operation itself cannot be cancelled.
     expect(within(s.dialog).queryByRole('button', { name: 'Cancel' })).toBeNull();
     expect(within(s.dialog).getByRole('button', { name: 'Close' })).toBeEnabled();
     await s.wait(RESULT_POLL_MS);
     expect(s.onDone).toHaveBeenCalledTimes(1);
   });
 
-  it('a POST that never answers turns into "Checking the result…" at its deadline (Task 9 I1)', async () => {
+  it('a POST that never answers turns into "Checking the result…" at its deadline', async () => {
     const s = setup({ run: vi.fn<Run>(() => new Promise<ApplyResult>(() => undefined)) });
     let answer: (result: ApplyResult) => void = () => {};
     s.recover.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
@@ -155,7 +155,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(s.onDone).toHaveBeenCalledWith(expect.objectContaining({ state: 'unknown' }));
   });
 
-  it('a look-up that never answers still ends in "Outcome unknown" at 60 s by the clock (Task 9 I1)', async () => {
+  it('a look-up that never answers still ends in "Outcome unknown" at 60 s by the clock', async () => {
     const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
     s.recover.mockImplementation(() => new Promise<ApplyResult>(() => undefined));
     await s.press(s.confirm());
@@ -170,7 +170,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(s.recover).toHaveBeenCalledTimes(calls);
   });
 
-  it('Close while checking stops polling and hands the operation id to the page (Task 9 I1)', async () => {
+  it('Close while checking stops polling and hands the operation id to the page', async () => {
     const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
     s.recover.mockRejectedValue(inProgress());
     await s.press(s.confirm());
@@ -192,7 +192,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(s.onUnresolved).toHaveBeenCalledWith(s.run.mock.calls[0]![0]);
   });
 
-  it('unmounting while checking stops polling (Task 9 M9)', async () => {
+  it('unmounting while checking stops polling', async () => {
     const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new NoAnswer())) });
     s.recover.mockRejectedValue(inProgress());
     await s.press(s.confirm());
@@ -202,7 +202,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(s.recover).toHaveBeenCalledTimes(calls);
   });
 
-  it('a second dialog gets a new operation id (Task 9 M9)', async () => {
+  it('a second dialog gets a new operation id', async () => {
     const first = setup();
     await first.press(first.confirm());
     cleanup();
@@ -212,7 +212,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(second.run.mock.calls[0]![0]).not.toBe(first.run.mock.calls[0]![0]);
   });
 
-  it('a 409 on the retry whose look-up is 404 is someone else\'s operation (Task 9 M9)', async () => {
+  it('a 409 on the retry whose look-up is 404 is someone else\'s operation', async () => {
     const s = setup();
     s.run.mockRejectedValueOnce(new NoAnswer()).mockRejectedValueOnce(inProgress());
     s.recover.mockRejectedValue(notKnown());
@@ -222,7 +222,7 @@ describe('ApplyDialog with a lost answer (contract §6)', () => {
     expect(s.onDone).not.toHaveBeenCalled();
   });
 
-  it('a JSON 5xx whose look-up is 404 shows that refusal, not the generic "no record" (Task 9 M1)', async () => {
+  it('a JSON 5xx whose look-up is 404 shows that refusal, not the generic "no record"', async () => {
     const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(500, 'brand_new_failure', 'x', {}))) });
     s.recover.mockRejectedValue(notKnown());
     await s.press(s.confirm());
@@ -301,14 +301,14 @@ describe('ApplyDialog refusals', () => {
     expect(s.run.mock.calls[1]![1]).toEqual({ acknowledgeRestart: true });
   });
 
-  it('a refusal moves focus to the alert, so keyboard users stay in the dialog (Task 9 M7)', async () => {
+  it('a refusal moves focus to the alert, so keyboard users stay in the dialog', async () => {
     const s = setup();
     s.run.mockRejectedValueOnce(new ApiError(412, 'version_conflict', 'x', {}));
     await s.press(s.confirm());
     expect(within(s.dialog).getByRole('alert')).toHaveFocus();
   });
 
-  it('a CONFIG_INVALID on Rollback says the revision, not the draft, is no longer valid (Task 9 M2)', async () => {
+  it('a CONFIG_INVALID on Rollback says the revision, not the draft, is no longer valid', async () => {
     const s = setup({ kind: 'rollback', confirmLabel: 'Roll back', title: 'Roll back the live gateway?' });
     s.run.mockRejectedValueOnce(new ApiError(422, 'CONFIG_INVALID', 'x', { errors: [] }));
     await s.press(s.confirm());
@@ -335,14 +335,14 @@ describe('ApplyDialog refusals', () => {
     expect(within(s.dialog).getByText('/spec/listeners/0/tls')).toBeInTheDocument();
   });
 
-  it('a validator timeout (504 gatewayd_timeout) is a refusal: its own copy, no polling (Task 5 C1)', async () => {
+  it('a validator timeout (504 gatewayd_timeout) is a refusal: its own copy, no polling', async () => {
     const s = setup({ run: vi.fn<Run>(async () => Promise.reject(new ApiError(504, 'gatewayd_timeout', 'x', {}))) });
     await s.press(s.confirm());
     expect(within(s.dialog).getByRole('alert')).toHaveTextContent('The validator (gatewayd check) did not answer in time. Nothing was written.');
     expect(s.recover).not.toHaveBeenCalled();
   });
 
-  it('lists invalid_request items without an empty code (Task 5 C4)', async () => {
+  it('lists invalid_request items without an empty code', async () => {
     const s = setup();
     s.run.mockRejectedValueOnce(new ApiError(400, 'invalid_request', 'x', { errors: [{ pointer: '/operation_id', message: 'bad id' }] }));
     await s.press(s.confirm());
@@ -434,7 +434,7 @@ describe('ApplyDialog focus', () => {
   });
 });
 
-describe('ApplyDialog when the session ends (final review I2)', () => {
+describe('ApplyDialog when the session ends', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(endFakeTimers);
 

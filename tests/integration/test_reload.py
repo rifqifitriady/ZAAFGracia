@@ -191,7 +191,7 @@ def test_requests_pinned_to_retired_generations_finish_and_the_oldest_starts_dra
     retained limit (3), so the oldest starts its drain. The body-filter check
     that ends such a request runs only after the 60 s grace period, so this test
     shows the state and that nothing is aborted before then; the real 60 s drain
-    is `test_drain.py` (Task 8)."""
+    is `test_drain.py`."""
     upstream = echo("echo-a", quiet=True)
     slow_ok = {"upstream_header_ms": 30000}  # also bounds the gap between body chunks
     gw = start_gateway(make_config(port, [backend("echo", upstream.address)], timeouts=slow_ok))

@@ -162,7 +162,7 @@ function ViewerBoundary({ session, children }: { session: ManagedSessionValue; c
 /**
  * Inside a set, the shell and its pages sit under the draft (editors) or the current revision (viewers), so the
  * editors, the header badges, Overview and the traffic map read one document. Outside a set it renders what it is given.
- * `holder` is filled while an editor's draft is mounted, for the sign-in redirect (Task 8).
+ * `holder` is filled while an editor's draft is mounted, for the sign-in redirect.
  */
 export function ManagedDraftBoundary({ session, holder, children }: { session: ManagedSessionValue; holder: Holder; children: ReactNode }) {
   if (!session.set) return <>{children}</>;
