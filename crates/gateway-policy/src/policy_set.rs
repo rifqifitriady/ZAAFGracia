@@ -414,6 +414,8 @@ impl PolicySet {
         let mut attempt: Option<Attempt> = None;
         let mut authenticators = 0;
         let mut drop_authorization = false;
+        let mut other_authenticator = false;
+        let mut unavailable: Option<Rejection> = None;
         for id in policy_ids {
             let Some(prepared) = self.by_id.get(id) else {
                 return Evaluation::refused(None, None, Rejection::InvalidToken);
@@ -440,12 +442,17 @@ impl PolicySet {
                 _ => continue,
             };
             authenticators += 1;
+            other_authenticator |= method != AuthMethod::ApiKey;
             let this = Attempt {
                 policy_id: id.clone(),
                 method,
             };
             match found {
                 Presented::Absent => {
+                    attempt.get_or_insert(this);
+                }
+                Presented::AbsentUnavailable(rejection) => {
+                    unavailable.get_or_insert(rejection);
                     attempt.get_or_insert(this);
                 }
                 Presented::Verified(found) => {
@@ -462,6 +469,11 @@ impl PolicySet {
             }
         }
         if authenticators > 0 && identity.is_none() {
+            // A route that binds only key policies and holds no usable key
+            // set answers that, not a challenge for a key nobody can check.
+            if let Some(rejection) = unavailable.filter(|_| !other_authenticator) {
+                return Evaluation::refused(None, attempt, rejection);
+            }
             return Evaluation::refused(None, attempt, Rejection::MissingToken);
         }
         for id in policy_ids {
@@ -544,15 +556,25 @@ impl PolicySet {
             .iter()
             .filter(|k| k.name.eq_ignore_ascii_case(header))
             .flat_map(|k| k.values.iter().copied());
-        let Some(value) = values.next() else {
-            return Presented::Absent;
-        };
-        if values.next().is_some() {
+        let first = values.next();
+        if first.is_some() && values.next().is_some() {
             // A duplicate is a refusal, never "first wins".
             return Presented::Failed(Rejection::InvalidKey(KeyReason::Malformed));
         }
         let posture = self.postures.get(set.id()).copied().unwrap_or_default();
         let availability = set.availability(&posture, now.monotonic);
+        let Some(value) = first else {
+            // Nothing presented. The set being unavailable is still reported,
+            // so a route that binds only key policies can answer 503 instead
+            // of a challenge no key could answer.
+            return match availability {
+                Availability::Pending => {
+                    Presented::AbsentUnavailable(Rejection::CredentialsUnavailable)
+                }
+                Availability::Stale => Presented::AbsentUnavailable(Rejection::CredentialsStale),
+                Availability::StaleAccepted | Availability::Fresh => Presented::Absent,
+            };
+        };
         match availability {
             Availability::Pending => return Presented::Failed(Rejection::CredentialsUnavailable),
             Availability::Stale => return Presented::Failed(Rejection::CredentialsStale),
@@ -706,6 +728,10 @@ pub struct CredentialStatus {
 enum Presented {
     /// Nothing of this method was presented.
     Absent,
+    /// Nothing was presented and the key set that could verify it is not
+    /// usable (pending, or stale and refusing). Only a route with no other
+    /// authenticator answers it; the others keep the presence rules.
+    AbsentUnavailable(Rejection),
     Verified(Box<Identity>),
     Failed(Rejection),
 }

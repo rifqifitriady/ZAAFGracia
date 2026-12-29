@@ -576,6 +576,24 @@ mod credential_tests {
     }
 
     #[test]
+    fn a_second_pass_over_the_same_request_does_not_repeat_the_forwarded_key() {
+        // A retry builds a fresh upstream request, but even if the same one
+        // went through the step twice, the key would stay a single line.
+        let mut r = request(&[("host", "a")]);
+        let forwarded = vec![("x-api-key".to_string(), vec![b"the-key".to_vec()])];
+        let names_bound = vec!["x-api-key".to_string()];
+        let plan = CredentialPlan {
+            remove_authorization: false,
+            key_names: &names_bound,
+            forwarded_keys: &forwarded,
+        };
+        for _ in 0..3 {
+            finish_upstream_request(&mut r, None, &plan, |_| Ok(())).unwrap();
+        }
+        assert_eq!(values(&r, "x-api-key"), ["the-key"]);
+    }
+
+    #[test]
     fn an_unforwarded_key_is_gone_whatever_the_shaping_added() {
         let mut r = request(&[("host", "a")]);
         let names_bound = vec!["x-api-key".to_string()];

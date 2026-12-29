@@ -10,7 +10,7 @@ use gateway_config::{
     BackendProtocol, PreflightDecision, RequestMeta, has_dot_segment, select_preflight,
     select_route_match, single_origin,
 };
-use gateway_policy::{Identity, Rejection};
+use gateway_policy::{AuthMethod, Identity, Rejection};
 use gateway_telemetry::{
     CorsOutcome, Observation, PluginError, PluginOutcome, PolicyOutcome, PythonCall,
     RewriteObservation, StreamGuard, access_line,
@@ -876,7 +876,7 @@ impl ProxyHttp for GatewayProxy {
             bytes_out: session.body_bytes_sent() as u64,
             stream: ctx.stream,
             deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
-            jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            jwt_policy: jwt_policy_id(ctx.identity.as_ref()),
             auth_method: ctx.identity.as_ref().map(|i| i.method.as_str()),
             auth_policy: ctx.auth_attempt.as_ref().map(|a| a.policy_id.as_str()),
             auth_attempt_method: ctx.auth_attempt.as_ref().map(|a| a.method.as_str()),
@@ -913,6 +913,14 @@ impl ProxyHttp for GatewayProxy {
             self.log.record(&line);
         }
     }
+}
+
+/// The id of the JWT policy that validated the request, for the access
+/// log. An identity from another method (an API key) names no JWT policy.
+fn jwt_policy_id(identity: Option<&Identity>) -> Option<&str> {
+    identity
+        .filter(|i| i.method == AuthMethod::Jwt)
+        .map(|i| i.policy_id.as_str())
 }
 
 /// Closed-set metric label for a V4 rejection.
@@ -2311,6 +2319,35 @@ mod tests {
         )
         .unwrap();
         upstream
+    }
+
+    #[test]
+    fn only_a_jwt_identity_fills_the_jwt_policy_log_field() {
+        use super::jwt_policy_id;
+        use gateway_policy::{AuthMethod, Identity};
+        let identity = |method| Identity {
+            policy_id: "the-policy".into(),
+            method,
+            subject: "alice".into(),
+            consumer: None,
+            tenant: "default".into(),
+            scopes: Vec::new().into(),
+            roles: Vec::new().into(),
+            claims: Vec::new().into(),
+            credential_id: None,
+            forward: false,
+            forward_credential: true,
+        };
+        assert_eq!(jwt_policy_id(None), None);
+        assert_eq!(
+            jwt_policy_id(Some(&identity(AuthMethod::ApiKey))),
+            None,
+            "a key policy is not a JWT policy"
+        );
+        assert_eq!(
+            jwt_policy_id(Some(&identity(AuthMethod::Jwt))),
+            Some("the-policy")
+        );
     }
 
     #[test]

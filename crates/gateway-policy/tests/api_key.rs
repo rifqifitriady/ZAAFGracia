@@ -289,10 +289,11 @@ fn no_set_yet_is_503_and_a_stale_set_follows_the_posture() {
         decide(&rejecting, &["key"], &[&key], &[], at(t, 1)).rejection,
         Some(Rejection::CredentialsUnavailable)
     );
-    // Without a key presented the route is simply unauthenticated.
+    // No key presented on a route that binds only the key set: the set is
+    // what is missing, so the answer is the 503, not a challenge.
     assert_eq!(
         decide(&rejecting, &["key"], &[], &[], at(t, 1)).rejection,
-        Some(Rejection::MissingToken)
+        Some(Rejection::CredentialsUnavailable)
     );
     install(&registry, NOW as i64 + 600, t);
     assert!(
@@ -303,6 +304,16 @@ fn no_set_yet_is_503_and_a_stale_set_follows_the_posture() {
     assert_eq!(
         decide(&rejecting, &["key"], &[&key], &[], at(t, 121)).rejection,
         Some(Rejection::CredentialsStale)
+    );
+    assert_eq!(
+        decide(&rejecting, &["key"], &[], &[], at(t, 121)).rejection,
+        Some(Rejection::CredentialsStale),
+        "no key on a stale, rejecting set"
+    );
+    // A fresh set with no key is the plain missing credential.
+    assert_eq!(
+        decide(&rejecting, &["key"], &[], &[], at(t, 100)).rejection,
+        Some(Rejection::MissingToken)
     );
     assert_eq!(
         (
@@ -360,6 +371,21 @@ fn every_presented_credential_must_verify() {
     // Nothing presented: one refusal, challenges for both methods.
     let eval = decide(&set, &["key", "jwt"], &[], &[], at(t, 1));
     assert_eq!(eval.rejection, Some(Rejection::MissingToken));
+}
+
+#[test]
+fn a_route_with_another_authenticator_keeps_the_presence_rules_while_the_set_is_pending() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    let set = jwt_ready_set(&registry, t);
+    // No set yet and nothing presented: the JWT method could still succeed,
+    // so the request is the plain missing credential with both challenges.
+    let eval = decide(&set, &["key", "jwt"], &[], &[], at(t, 1));
+    assert_eq!(eval.rejection, Some(Rejection::MissingToken));
+    // A key presented against the missing set is still the 503.
+    let key = key_text();
+    let eval = decide(&set, &["key", "jwt"], &[&key], &[], at(t, 1));
+    assert_eq!(eval.rejection, Some(Rejection::CredentialsUnavailable));
 }
 
 #[test]

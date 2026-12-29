@@ -105,8 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn a_route_with_a_key_policy_asks_for_a_key_when_none_is_sent() {
-        assert_eq!(refusal(&request(&[])), Some(Rejection::MissingToken));
+    fn a_route_with_only_a_key_policy_answers_503_while_no_set_was_received() {
+        // No key is sent and no set was received: the set is what is
+        // missing, so the answer is the 503 and not a challenge.
+        assert_eq!(
+            refusal(&request(&[])),
+            Some(Rejection::CredentialsUnavailable)
+        );
     }
 
     #[test]
