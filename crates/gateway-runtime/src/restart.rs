@@ -75,6 +75,12 @@ fn listener_changes(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<
                     "a listener's http2 setting",
                 );
             }
+            if client_auth_needs_restart(old, new) {
+                push(
+                    format!("/spec/listeners/{i}/client_auth"),
+                    "a listener's client_auth mode or chain depth, or adding or removing client_auth",
+                );
+            }
             if tls_needs_restart(old, new) {
                 push(
                     format!("/spec/listeners/{i}/tls"),
@@ -84,6 +90,19 @@ fn listener_changes(active: &CompiledConfig, candidate: &CompiledConfig) -> Vec<
         }
     }
     problems
+}
+
+/// The acceptor of a listener is built once, so whether it asks for a client
+/// certificate, how strictly, and how deep a chain it follows are fixed for
+/// the life of the process (E2 spec 8.5). What the trust bundle holds, and
+/// whether it comes from a file or a secret, is not: the bundle is read again
+/// on every reload and applies to the next handshake.
+fn client_auth_needs_restart(old: &CompiledListener, new: &CompiledListener) -> bool {
+    match (&old.client_auth, &new.client_auth) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.mode != b.mode || a.max_chain_depth != b.max_chain_depth,
+        _ => true,
+    }
 }
 
 /// Files to files with other paths, and any change of source kind, need a
@@ -229,6 +248,51 @@ mod tests {
         assert_eq!(
             pointers(&restart_required(&compile(&https_doc()), &active)),
             ["/spec/listeners/0/protocol", "/spec/listeners/0/tls"]
+        );
+    }
+
+    fn client_auth_doc(auth: Value) -> Value {
+        let mut doc = https_doc();
+        doc["spec"]["listeners"][0]["client_auth"] = auth;
+        doc
+    }
+
+    #[test]
+    fn the_client_ca_is_hot_but_the_mode_the_depth_and_the_presence_of_client_auth_are_not() {
+        let active = compile(&client_auth_doc(
+            json!({"ca_file": "/etc/gateway/a-ca.pem"}),
+        ));
+        // Another file, and a reference instead of a file: read again at the reload.
+        let other_file = client_auth_doc(json!({"ca_file": "/etc/gateway/b-ca.pem"}));
+        assert!(restart_required(&active, &compile(&other_file)).is_empty());
+        let by_reference = client_auth_doc(json!({"ca_ref": "client-ca"}));
+        assert!(restart_required(&active, &compile(&by_reference)).is_empty());
+        // The acceptor is built once.
+        for changed in [
+            json!({"ca_file": "/etc/gateway/a-ca.pem", "mode": "required"}),
+            json!({"ca_file": "/etc/gateway/a-ca.pem", "max_chain_depth": 5}),
+        ] {
+            assert_eq!(
+                pointers(&restart_required(
+                    &active,
+                    &compile(&client_auth_doc(changed))
+                )),
+                ["/spec/listeners/0/client_auth"]
+            );
+        }
+        // The defaults written out are no change.
+        let explicit = client_auth_doc(
+            json!({"ca_file": "/etc/gateway/a-ca.pem", "mode": "optional", "max_chain_depth": 3}),
+        );
+        assert!(restart_required(&active, &compile(&explicit)).is_empty());
+        // Adding and removing the block.
+        assert_eq!(
+            pointers(&restart_required(&compile(&https_doc()), &active)),
+            ["/spec/listeners/0/client_auth"]
+        );
+        assert_eq!(
+            pointers(&restart_required(&active, &compile(&https_doc()))),
+            ["/spec/listeners/0/client_auth"]
         );
     }
 

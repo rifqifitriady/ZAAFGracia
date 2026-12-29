@@ -68,6 +68,17 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
                     "secret references need a managed node; use certificate_file and private_key_file",
                 ));
             }
+            if listener
+                .client_auth
+                .as_ref()
+                .is_some_and(|a| matches!(a.ca, gateway_config::CaSourceOwned::Ref(_)))
+            {
+                problems.push(Problem::new(
+                    CAPABILITY_UNAVAILABLE,
+                    format!("/spec/listeners/{i}/client_auth/ca_ref"),
+                    "secret references need a managed node; use ca_file",
+                ));
+            }
         }
     }
     problems
@@ -312,6 +323,35 @@ fn plugin_server_warnings(config: &CompiledConfig) -> Vec<Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_client_ca(ca: serde_json::Value) -> CompiledConfig {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] = serde_json::json!({
+            "certificate_file": "/etc/gateway/a.pem", "private_key_file": "/etc/gateway/a.key"
+        });
+        doc["spec"]["listeners"][0]["client_auth"] = ca;
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    #[test]
+    fn a_ca_reference_needs_a_managed_node_and_a_ca_file_does_not() {
+        let by_reference = with_client_ca(serde_json::json!({"ca_ref": "client-ca"}));
+        let problems = unavailable_capabilities_in(&by_reference, Mode::Standalone);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].code, CAPABILITY_UNAVAILABLE);
+        assert_eq!(problems[0].pointer, "/spec/listeners/0/client_auth/ca_ref");
+        assert!(unavailable_capabilities_in(&by_reference, Mode::Managed).is_empty());
+        let by_file = with_client_ca(serde_json::json!({"ca_file": "/etc/gateway/ca.pem"}));
+        assert!(unavailable_capabilities_in(&by_file, Mode::Standalone).is_empty());
+    }
 
     #[test]
     fn only_non_loopback_metrics_addresses_are_exposed() {
