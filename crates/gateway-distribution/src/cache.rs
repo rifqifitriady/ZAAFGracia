@@ -15,6 +15,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gateway_config::Problem;
 use gateway_policy::api_key;
@@ -33,12 +34,17 @@ pub const SNAPSHOT_CAP: u64 = 6_291_456;
 pub const CONTACT_CAP: u64 = 4096;
 
 /// The credential fence: epochs, generations and revoked ids with their
-/// expiry. No verifier, key or consumer is ever written (credentials design
-/// §5.2). At 20,000 tombstones of about 40 bytes it stays under this cap.
+/// expiry. No verifier, key or consumer is ever written. The byte cap is the
+/// only bound, and it is sized for the most a node can hold. One tombstone is
+/// written as `["<16 characters>",<10 digits>],`: 32 bytes. A registry holds
+/// at most `MAX_KEY_SETS` (32) key sets, and a key set's fence at most 20,000
+/// tombstones (10,000 in the live set, the limit of spec section 4.3, and up
+/// to as many remembered ones). 32 x 20,000 x 32 bytes is 20,480,000 bytes,
+/// plus under 200 bytes of header and fence per key set: about 20.5 MB, under
+/// the 24 MiB (25,165,824 bytes) below. Even at the 10,000 per key set of the
+/// spec alone the file is about 10.3 MB.
 pub const CREDENTIALS_FILE: &str = "credentials.v1";
-pub const CREDENTIALS_CAP: u64 = 2_097_152;
-/// Most tombstones the file keeps; a node over it refuses further sets.
-pub const CREDENTIALS_MAX_TOMBSTONES: usize = 40_000;
+pub const CREDENTIALS_CAP: u64 = 25_165_824;
 pub const CACHE_DIRECTORY_INVALID: &str = "CACHE_DIRECTORY_INVALID";
 const POINTER: &str = "/cache/directory";
 const HEADER_PREFIX: &str = "zaaf-managed-cache 1 sha256=";
@@ -63,6 +69,8 @@ const REVISION_KEYS: [&str; 5] = [
     "payload_sha256",
 ];
 const CONTACT_KEYS: [&str; 4] = ["kind", "node_id", "source_id", "last_contact_at_ms"];
+
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const CREDENTIALS_KEYS: [&str; 3] = ["kind", "node_id", "key_sets"];
 
@@ -151,6 +159,23 @@ fn decode(bytes: &[u8]) -> Option<&[u8]> {
 fn exact<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Map<String, Value>> {
     let map = value.as_object()?;
     (map.len() == keys.len() && keys.iter().all(|k| map.contains_key(*k))).then_some(map)
+}
+
+fn parse_fence(entry: &Value) -> Option<Fence> {
+    let entry = exact(entry, &["epoch", "generation", "tombstones"])?;
+    let mut fence = Fence {
+        epoch: entry.get("epoch")?.as_u64()?,
+        generation: entry.get("generation")?.as_u64()?,
+        tombstones: BTreeMap::new(),
+    };
+    for pair in entry.get("tombstones")?.as_array()? {
+        let [lookup, until] = pair.as_array()?.as_slice() else {
+            return None;
+        };
+        let lookup = api_key::lookup_from_text(lookup.as_str()?)?;
+        fence.tombstones.insert(lookup, until.as_i64()?);
+    }
+    Some(fence)
 }
 
 fn sha_from_hex(text: &str) -> Option<[u8; 32]> {
@@ -271,7 +296,12 @@ impl Cache {
         if bytes.len() as u64 > cap {
             return Err(std::io::Error::from(ErrorKind::FileTooLarge));
         }
-        let temporary = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
+        // One name per write: an overlapping writer can neither collide with
+        // this temporary file nor delete it on its own error path.
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = self
+            .dir
+            .join(format!("{name}.tmp-{}-{sequence}", std::process::id()));
         let written = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -328,18 +358,12 @@ impl Cache {
         self.write_atomic(CONTACT_FILE, body.to_string().as_bytes(), CONTACT_CAP)
     }
 
-    /// Writes `credentials.v1` before a set or delta is acknowledged. More
-    /// tombstones than the file may hold is an error, so the write fails
-    /// (and the set is refused) instead of leaving a file the next start
-    /// would set aside.
+    /// Writes `credentials.v1` before a set or delta is acknowledged. Call it
+    /// only from the registry's persist callback, with `fences_with`: there
+    /// the persist gate and the apply lock are held, so no other write of
+    /// this file overlaps and none can land with an older fence. A file over
+    /// `CREDENTIALS_CAP` is an error and nothing is written.
     pub fn store_credentials(&self, fences: &BTreeMap<String, Fence>) -> std::io::Result<()> {
-        let total: usize = fences.values().map(|fence| fence.tombstones.len()).sum();
-        if total > CREDENTIALS_MAX_TOMBSTONES {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "too many credential tombstones",
-            ));
-        }
         let key_sets: Map<String, Value> = fences
             .iter()
             .map(|(id, fence)| {
@@ -371,7 +395,7 @@ impl Cache {
     }
 
     /// Reads `credentials.v1`. A file that is missing gives nothing; one that
-    /// fails a check (permissions, size, checksum, shape, another node) is
+    /// fails a check (permissions, size, checksum, format, another node) is
     /// set aside like the snapshot and gives nothing, so a bad file never
     /// stops a node from starting. Losing it loses the memory of revocations
     /// the control plane no longer lists, never a verifier.
@@ -385,46 +409,36 @@ impl Cache {
             }
         };
         match self.parse_credentials(&body) {
-            Some(fences) => fences,
-            None => {
-                self.reject(CREDENTIALS_FILE, "shape", true);
+            Ok(fences) => fences,
+            Err(reason) => {
+                self.reject(CREDENTIALS_FILE, reason, true);
                 BTreeMap::new()
             }
         }
     }
 
-    fn parse_credentials(&self, body: &[u8]) -> Option<BTreeMap<String, Fence>> {
-        let value: Value = serde_json::from_slice(body).ok()?;
-        let map = exact(&value, &CREDENTIALS_KEYS)?;
-        if map.get("kind")?.as_str()? != "credentials"
-            || map.get("node_id")?.as_str()? != self.node_id
-        {
-            return None;
+    fn parse_credentials(&self, body: &[u8]) -> Result<BTreeMap<String, Fence>, &'static str> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| "format")?;
+        let map = exact(&value, &CREDENTIALS_KEYS).ok_or("format")?;
+        if map.get("kind").and_then(Value::as_str) != Some("credentials") {
+            return Err("format");
         }
+        if map.get("node_id").and_then(Value::as_str) != Some(self.node_id.as_str()) {
+            return Err(if map.get("node_id").is_some_and(Value::is_string) {
+                "node_mismatch"
+            } else {
+                "format"
+            });
+        }
+        let key_sets = map
+            .get("key_sets")
+            .and_then(Value::as_object)
+            .ok_or("format")?;
         let mut out = BTreeMap::new();
-        let mut total = 0usize;
-        for (id, entry) in map.get("key_sets")?.as_object()? {
-            let entry = exact(entry, &["epoch", "generation", "tombstones"])?;
-            let mut fence = Fence {
-                epoch: entry.get("epoch")?.as_u64()?,
-                generation: entry.get("generation")?.as_u64()?,
-                tombstones: BTreeMap::new(),
-            };
-            for pair in entry.get("tombstones")?.as_array()? {
-                let pair = pair.as_array()?;
-                if pair.len() != 2 {
-                    return None;
-                }
-                let lookup = api_key::lookup_from_text(pair[0].as_str()?)?;
-                fence.tombstones.insert(lookup, pair[1].as_i64()?);
-                total += 1;
-                if total > CREDENTIALS_MAX_TOMBSTONES {
-                    return None;
-                }
-            }
-            out.insert(id.clone(), fence);
+        for (id, entry) in key_sets {
+            out.insert(id.clone(), parse_fence(entry).ok_or("format")?);
         }
-        Some(out)
+        Ok(out)
     }
 
     fn reject(&self, name: &str, reason: &'static str, rename: bool) {

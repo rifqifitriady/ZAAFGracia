@@ -2434,9 +2434,11 @@ mod tests {
         let mut cp = FakeCp::start(&ca).await;
         let mut node = start_full("cache-write-fails", &cp, ca, None, patient(), |dir| {
             let cache = cache_in(dir);
-            // The temporary file's name is taken (O_EXCL), even for root.
-            let taken = format!("{}.tmp-{}", cache::SNAPSHOT_FILE, std::process::id());
-            std::fs::create_dir(dir.join("cache").join(taken)).unwrap();
+            // The final name is a non-empty directory, so the rename fails,
+            // even for root.
+            let taken = dir.join("cache").join(cache::SNAPSHOT_FILE);
+            std::fs::create_dir(&taken).unwrap();
+            std::fs::write(taken.join("keep"), b"x").unwrap();
             (Some(cache), Startup::default())
         });
         node.status.configure(
