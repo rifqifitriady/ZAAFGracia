@@ -16,6 +16,7 @@ const CALLS: Array<[keyof ConsoleApi, (api: ConsoleApi) => Promise<unknown>]> = 
   ['getActivity', (api) => api.getActivity({ kind: 'apply' })],
   ['adoptLive', (api) => api.adoptLive(2, ID)],
   ['getTraffic', (api) => api.getTraffic('15m')],
+  ['getTrafficHistory', (api) => api.getTrafficHistory('orders')],
 ];
 
 describe('guardSession', () => {
