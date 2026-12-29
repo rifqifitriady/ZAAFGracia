@@ -1,7 +1,7 @@
 //! The subset checker: turns a schema document into an immutable `CompiledSchema`, or into the
 //! list of reasons it cannot (section 5.2 and 5.3 of the E5 design).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use serde_json::{Map, Value};
@@ -22,6 +22,9 @@ pub(crate) const T_OBJECT: u8 = 16;
 pub(crate) const T_ARRAY: u8 = 32;
 pub(crate) const T_NULL: u8 = 64;
 
+/// The target of a `Ref` node whose `$ref` has not been resolved yet.
+const UNRESOLVED: NodeId = NodeId::MAX;
+
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
 /// A value allowed in `enum` and `const`: scalars and `null` only. Numbers compare as 64-bit
@@ -40,6 +43,8 @@ pub(crate) enum Scalar {
 pub(crate) enum Node {
     /// The boolean schemas `true` and `false`.
     Bool(bool),
+    /// A `$ref` to a `$defs` entry. The target is evaluated in place of this node.
+    Ref(NodeId),
     Schema(Box<SchemaNode>),
 }
 
@@ -144,9 +149,15 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
         builder.problem(SchemaCode::LimitExceeded, Some("size"));
         return Err(builder.reject());
     };
+    if let Some(defs) = schema.get("$defs") {
+        builder.defs(defs);
+    }
     let root = builder.subschema(schema, 1, true);
+    builder.resolve();
+    builder.find_cycles(root);
     let metrics = if builder.problems.is_empty() {
-        let metrics = builder.metrics(root);
+        let mut memo = vec![None; builder.nodes.len()];
+        let metrics = builder.metrics(root, &mut memo);
         builder.check_expansion(&metrics);
         Some(metrics)
     } else {
@@ -159,7 +170,7 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
                 expanded_nodes: metrics.nodes,
                 depth: metrics.depth,
                 ref_chain: metrics.chain,
-                refs: 0,
+                refs: builder.refs,
                 patterns: 0,
                 ignored_annotations: builder.ignored,
             };
@@ -187,12 +198,23 @@ struct Metrics {
 struct Builder {
     nodes: Vec<Node>,
     problems: Vec<SchemaProblem>,
+    /// Problems found, also those past `limits::MAX_PROBLEMS` that were not kept.
+    seen: usize,
     truncated: bool,
     notes: Vec<Note>,
     dropped_notes: usize,
     formats_seen: BTreeSet<String>,
     annotations_seen: BTreeSet<&'static str>,
     ignored: usize,
+    /// `$defs` entries by name. Filled before the root is walked, so `$ref` can point forward.
+    defs: BTreeMap<String, NodeId>,
+    /// `Ref` nodes waiting for their target, with the def name they name.
+    pending: Vec<(NodeId, String)>,
+    /// Pointer of the `$ref` keyword of every pending or resolved `Ref` node, cut to
+    /// `limits::MAX_POINTER_BYTES`, for the cycle problems.
+    ref_sites: BTreeMap<NodeId, String>,
+    /// `$ref` occurrences.
+    refs: usize,
     /// Pointer of the keyword being processed.
     pointer: String,
 }
@@ -202,12 +224,17 @@ impl Builder {
         Self {
             nodes: Vec::new(),
             problems: Vec::new(),
+            seen: 0,
             truncated: false,
             notes: Vec::new(),
             dropped_notes: 0,
             formats_seen: BTreeSet::new(),
             annotations_seen: BTreeSet::new(),
             ignored: 0,
+            defs: BTreeMap::new(),
+            pending: Vec::new(),
+            ref_sites: BTreeMap::new(),
+            refs: 0,
             pointer: String::new(),
         }
     }
@@ -227,10 +254,12 @@ impl Builder {
     }
 
     fn problem_at(&mut self, code: SchemaCode, pointer: String, keyword: Option<&str>) {
+        self.seen += 1;
         if self.problems.len() >= limits::MAX_PROBLEMS {
             self.truncated = true;
             return;
         }
+        let pointer = cut_to_segments(&pointer, limits::MAX_POINTER_BYTES).to_owned();
         self.problems.push(SchemaProblem {
             code,
             pointer,
@@ -292,6 +321,9 @@ impl Builder {
     }
 
     fn object(&mut self, map: &Map<String, Value>, depth: usize, root: bool) -> NodeId {
+        if map.contains_key("$ref") {
+            return self.reference(map, depth, root);
+        }
         let mut node = SchemaNode::default();
         let mut keys: Vec<&String> = map.keys().collect();
         keys.sort();
@@ -391,6 +423,8 @@ impl Builder {
                 }
                 _ => self.problem(SchemaCode::Invalid, None),
             },
+            // The entries of the root's `$defs` were built before the root was walked.
+            "$defs" if root => {}
             "$schema" if root => {
                 if value.as_str() != Some(DIALECT) {
                     self.problem(SchemaCode::Invalid, None);
@@ -584,40 +618,204 @@ impl Builder {
         }
     }
 
-    /// Size of the expanded tree under `id`: nodes, depth and `$ref` chain. All arithmetic
-    /// saturates, so a hostile schema cannot overflow it.
-    fn metrics(&self, id: NodeId) -> Metrics {
+    /// The schemas a node leads to: its subschemas, or the target of a `$ref`.
+    fn children(&self, id: NodeId) -> Vec<NodeId> {
         match &self.nodes[id as usize] {
+            Node::Bool(_) => Vec::new(),
+            Node::Ref(target) if *target == UNRESOLVED => Vec::new(),
+            Node::Ref(target) => vec![*target],
+            Node::Schema(node) => node
+                .properties
+                .iter()
+                .map(|(_, id)| *id)
+                .chain(node.additional)
+                .chain(node.items)
+                .chain(node.all_of.iter().copied())
+                .chain(node.any_of.iter().copied())
+                .chain(node.one_of.iter().copied())
+                .collect(),
+        }
+    }
+
+    /// Builds the entries of the root's `$defs` (the pointer is still empty).
+    fn defs(&mut self, value: &Value) {
+        push_segment(&mut self.pointer, "$defs");
+        match value {
+            Value::Object(map) => {
+                let mut names: Vec<&String> = map.keys().collect();
+                names.sort();
+                for name in names {
+                    let mark = self.pointer.len();
+                    push_segment(&mut self.pointer, name);
+                    let id = self.subschema(&map[name.as_str()], 1, false);
+                    self.pointer.truncate(mark);
+                    self.defs.insert(name.clone(), id);
+                }
+            }
+            _ => self.problem(SchemaCode::Invalid, None),
+        }
+        self.pointer.clear();
+    }
+
+    /// A schema object with a `$ref`. The reference stands alone: annotations may sit next to
+    /// it, an assertion may not (the importer rewrites a 3.1 `$ref` with siblings into `allOf`).
+    fn reference(&mut self, map: &Map<String, Value>, depth: usize, root: bool) -> NodeId {
+        let mut ignored = SchemaNode::default();
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        let mut id = None;
+        for key in keys {
+            let mark = self.pointer.len();
+            push_segment(&mut self.pointer, key);
+            let value = &map[key.as_str()];
+            if key == "$ref" {
+                id = Some(self.reference_target(value));
+            } else if is_annotation_key(key) || (root && (key == "$defs" || key == "$schema")) {
+                self.keyword(&mut ignored, key, value, depth, root);
+            } else {
+                // A sibling that asserts is not allowed next to `$ref`. A keyword the subset does
+                // not know is reported as such by `keyword`; one it knows is `Invalid` here.
+                let before = self.seen;
+                self.keyword(&mut ignored, key, value, depth, root);
+                if self.seen == before {
+                    self.problem(SchemaCode::Invalid, Some(key));
+                }
+            }
+            self.pointer.truncate(mark);
+        }
+        id.unwrap_or_else(|| self.placeholder())
+    }
+
+    /// Handles the value of a `$ref` (the pointer is at the `$ref` keyword).
+    fn reference_target(&mut self, value: &Value) -> NodeId {
+        let Some(text) = value.as_str() else {
+            self.problem(SchemaCode::Invalid, None);
+            return self.placeholder();
+        };
+        self.refs = self.refs.saturating_add(1);
+        if self.refs > limits::MAX_REFS {
+            // Past the cap only the first excess reference is reported, and none is kept, so the
+            // memory a hostile schema can make us hold stays bounded.
+            if self.refs == limits::MAX_REFS + 1 {
+                self.problem(SchemaCode::LimitExceeded, Some("$ref"));
+            }
+            return self.placeholder();
+        }
+        if !text.starts_with('#') {
+            // Another file, a URL, a URN, an empty string: never followed, never opened.
+            self.problem(SchemaCode::RefExternal, Some("$ref"));
+            return self.placeholder();
+        }
+        let name = text
+            .strip_prefix("#/$defs/")
+            .filter(|name| !name.is_empty() && !name.contains('/'));
+        let Some(name) = name else {
+            self.problem(SchemaCode::RefUnresolved, Some("$ref"));
+            return self.placeholder();
+        };
+        let name = name.replace("~1", "/").replace("~0", "~");
+        let id = self.push(Node::Ref(UNRESOLVED));
+        let site = cut_to_segments(&self.pointer, limits::MAX_POINTER_BYTES).to_owned();
+        self.ref_sites.insert(id, site);
+        self.pending.push((id, name));
+        id
+    }
+
+    /// Points every `Ref` node at its def, or reports the name that has no def.
+    fn resolve(&mut self) {
+        for (id, name) in std::mem::take(&mut self.pending) {
+            match self.defs.get(&name) {
+                Some(target) => self.nodes[id as usize] = Node::Ref(*target),
+                None => {
+                    let pointer = self.ref_sites.remove(&id).unwrap_or_default();
+                    self.problem_at(SchemaCode::RefUnresolved, pointer, Some("$ref"));
+                }
+            }
+        }
+    }
+
+    /// Reports every `$ref` that leads back to a schema it is inside of. Starts at the root and
+    /// then at every def, so a cycle in a def that nothing uses is found too. Iterative: the
+    /// graph can be as long as the references allowed, and no recursion depth is assumed.
+    fn find_cycles(&mut self, root: NodeId) {
+        // 0 unseen, 1 on the current path, 2 done.
+        let mut state = vec![0u8; self.nodes.len()];
+        let mut closing = Vec::new();
+        let starts: Vec<NodeId> = std::iter::once(root)
+            .chain(self.defs.values().copied())
+            .collect();
+        for start in starts {
+            if state[start as usize] != 0 {
+                continue;
+            }
+            state[start as usize] = 1;
+            let mut path = vec![(start, self.children(start), 0usize)];
+            while let Some((id, children, next)) = path.last_mut() {
+                let Some(child) = children.get(*next).copied() else {
+                    state[*id as usize] = 2;
+                    path.pop();
+                    continue;
+                };
+                *next += 1;
+                match state[child as usize] {
+                    0 => {
+                        state[child as usize] = 1;
+                        let grandchildren = self.children(child);
+                        path.push((child, grandchildren, 0));
+                    }
+                    // An edge back to the path closes a cycle; only a `Ref` edge can do that,
+                    // because every other subschema has one parent.
+                    1 => closing.push(*id),
+                    _ => {}
+                }
+            }
+        }
+        for id in closing {
+            if let Some(pointer) = self.ref_sites.get(&id).cloned() {
+                self.problem_at(SchemaCode::RefCycle, pointer, Some("$ref"));
+            }
+        }
+    }
+
+    /// Size of the expanded tree under `id`: nodes, depth and `$ref` chain. Memoised, and all
+    /// arithmetic saturates, so a diamond of references is measured without being expanded.
+    /// Only called on a graph without cycles and with at most `limits::MAX_REFS` references, so
+    /// the recursion is bounded by the source depth times that count.
+    fn metrics(&self, id: NodeId, memo: &mut [Option<Metrics>]) -> Metrics {
+        if let Some(done) = memo[id as usize] {
+            return done;
+        }
+        let metrics = match &self.nodes[id as usize] {
             Node::Bool(_) => Metrics {
                 nodes: 1,
                 depth: 1,
                 chain: 0,
             },
-            Node::Schema(node) => {
+            Node::Ref(target) => {
+                let inner = self.metrics(*target, memo);
+                Metrics {
+                    chain: inner.chain.saturating_add(1),
+                    ..inner
+                }
+            }
+            Node::Schema(_) => {
                 let mut total = Metrics {
                     nodes: 1,
                     depth: 0,
                     chain: 0,
                 };
-                let children = node
-                    .properties
-                    .iter()
-                    .map(|(_, id)| *id)
-                    .chain(node.additional)
-                    .chain(node.items)
-                    .chain(node.all_of.iter().copied())
-                    .chain(node.any_of.iter().copied())
-                    .chain(node.one_of.iter().copied());
-                for child in children {
-                    let m = self.metrics(child);
-                    total.nodes = total.nodes.saturating_add(m.nodes);
-                    total.depth = total.depth.max(m.depth);
-                    total.chain = total.chain.max(m.chain);
+                for child in self.children(id) {
+                    let inner = self.metrics(child, memo);
+                    total.nodes = total.nodes.saturating_add(inner.nodes);
+                    total.depth = total.depth.max(inner.depth);
+                    total.chain = total.chain.max(inner.chain);
                 }
-                total.depth += 1;
+                total.depth = total.depth.saturating_add(1);
                 total
             }
-        }
+        };
+        memo[id as usize] = Some(metrics);
+        metrics
     }
 
     fn check_expansion(&mut self, metrics: &Metrics) {
@@ -632,6 +830,26 @@ impl Builder {
             self.problem(SchemaCode::LimitExceeded, Some("ref_chain"));
         }
     }
+}
+
+/// Keywords that never assert anything. They may sit next to a `$ref`.
+fn is_annotation_key(key: &str) -> bool {
+    matches!(
+        key,
+        "title"
+            | "description"
+            | "$comment"
+            | "deprecated"
+            | "contentMediaType"
+            | "contentEncoding"
+            | "default"
+            | "example"
+            | "examples"
+            | "format"
+            | "discriminator"
+            | "readOnly"
+            | "writeOnly"
+    ) || key.starts_with("x-")
 }
 
 /// True when some array or object in `root` is nested deeper than `max` (the root is level 1).

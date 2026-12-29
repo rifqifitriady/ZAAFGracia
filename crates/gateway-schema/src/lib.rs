@@ -21,9 +21,11 @@ pub mod limits;
 mod pointer;
 mod problem;
 mod text;
+mod totals;
 
 pub use compile::{Compiled, CompiledSchema, Rejected, Stats, compile};
 pub use keyword::Keyword;
 pub use limits::ValidateLimits;
 pub use problem::{Note, NoteCode, SchemaCode, SchemaProblem};
 pub use text::sanitize_text;
+pub use totals::{Total, check_totals};
