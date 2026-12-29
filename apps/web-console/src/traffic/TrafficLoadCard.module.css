@@ -1,0 +1,179 @@
+/* The weekday x hour traffic load card. Existing tokens only; colour steps are mixes of two of them. */
+.card {
+  margin-top: var(--space-5);
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+.head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+.title {
+  font-size: 18px;
+}
+.subtitle {
+  margin: var(--space-1) 0 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.routeField {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.routeField label {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.note,
+.unavailable {
+  margin: var(--space-4) 0 0;
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.unavailable {
+  padding: var(--space-4);
+  border-radius: var(--radius-tile);
+  background: var(--color-surface-subtle);
+  color: var(--color-ink);
+}
+
+/* The grid scrolls sideways on its own when the card is narrower than 24 cells. */
+.scroll {
+  margin-top: var(--space-4);
+  overflow-x: auto;
+  padding: var(--space-1);
+}
+.grid {
+  --accent: var(--color-primary);
+  display: grid;
+  gap: 3px;
+  min-width: calc(24 * 17px + 40px);
+}
+.grid[data-metric='errors'] {
+  --accent: var(--color-danger);
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.rowHeader {
+  flex: 0 0 37px;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.axis {
+  display: flex;
+  gap: 3px;
+  padding-left: 40px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.axis span {
+  flex: 1 0 14px;
+  min-width: 14px;
+  overflow: visible;
+  white-space: nowrap;
+}
+.cell,
+.swatch {
+  flex: 1 0 14px;
+  min-width: 14px;
+  aspect-ratio: 1;
+  border: 1px solid var(--color-border);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent) var(--mix, 0%), var(--color-surface-subtle));
+}
+.cell[data-step='1'],
+.swatch[data-step='1'] {
+  --mix: 0%;
+}
+.cell[data-step='2'],
+.swatch[data-step='2'] {
+  --mix: 25%;
+}
+.cell[data-step='3'],
+.swatch[data-step='3'] {
+  --mix: 50%;
+}
+.cell[data-step='4'],
+.swatch[data-step='4'] {
+  --mix: 75%;
+}
+.cell[data-step='5'],
+.swatch[data-step='5'] {
+  --mix: 100%;
+}
+/* No data is an empty outline, so it is never read as a quiet hour. */
+.cell[data-step='0'],
+.swatch[data-step='0'] {
+  background: transparent;
+  border: 1px dashed var(--color-control-border);
+}
+.cell {
+  cursor: default;
+}
+.cell:hover {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 1px;
+}
+.cell:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.readout {
+  min-height: 1.5em;
+  margin: var(--space-3) 0 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  border: 0;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.legend .swatch {
+  flex: 0 0 14px;
+}
+.legendRamp {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.skeleton .cell {
+  border-color: var(--color-border);
+  background: var(--color-surface-subtle);
+}
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
