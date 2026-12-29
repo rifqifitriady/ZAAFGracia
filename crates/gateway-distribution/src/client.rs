@@ -70,6 +70,14 @@ pub enum ApplyOutcome {
 /// The payload it gets is never larger than `MAX_PAYLOAD_BYTES` (4 MiB).
 pub trait Apply: Send + Sync + 'static {
     fn apply(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome;
+
+    /// A snapshot the node loaded from its own cache at start-up. It differs
+    /// from `apply` only where a snapshot sent on the stream may wait for
+    /// something the cache cannot supply (the key sets of a configuration
+    /// that declares any: the control plane sends those after it connects).
+    fn apply_cached(&self, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+        self.apply(snapshot)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +155,14 @@ impl Startup {
 }
 
 /// NACK codes the distributor retries (C2 D3); they keep the startup wait.
-pub const TEMPORARY: [&str; 3] = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"];
+/// `CREDENTIALS_PENDING`: a declared key set has not arrived yet; the
+/// distributor sends it on the same stream and offers the configuration again.
+pub const TEMPORARY: [&str; 4] = [
+    "RELOAD_BUSY",
+    "PREPARE_TIMEOUT",
+    "NOT_READY",
+    "CREDENTIALS_PENDING",
+];
 /// NACK codes of an envelope that never reached fencing: such a snapshot
 /// does not count as arrived (C3 spec §10.4 step 2).
 const ENVELOPE_CODES: [&str; 10] = [
@@ -377,8 +392,9 @@ impl Fencing {
                 supported_payload_formats: vec![PAYLOAD_FORMAT.to_string()],
                 capabilities: self.capabilities.clone(),
                 active_revision: self.active().map(RevisionKey::to_proto),
-                // Filled in once the node keeps credential sets.
-                credential_state: Vec::new(),
+                credential_state: crate::credentials::hello_state(
+                    gateway_policy::registry::credential_registry(),
+                ),
             })),
         }
     }
@@ -411,7 +427,7 @@ pub fn code_name(code: tonic::Code) -> &'static str {
 /// The apply thread's step for one snapshot: the 4 MiB cap is enforced
 /// here again, so `Apply::apply` (and `Reloader::apply_bytes` behind it)
 /// never sees a larger payload, and a panic becomes an `INTERNAL` NACK.
-fn run_apply(apply: &dyn Apply, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+fn run_apply(apply: &dyn Apply, snapshot: &VerifiedSnapshot, origin: Origin) -> ApplyOutcome {
     if snapshot.payload.len() > MAX_PAYLOAD_BYTES {
         return ApplyOutcome::Rejected(vec![ApplyFailure::new(
             envelope::PAYLOAD_TOO_LARGE,
@@ -419,7 +435,11 @@ fn run_apply(apply: &dyn Apply, snapshot: &VerifiedSnapshot) -> ApplyOutcome {
             "the payload is larger than 4194304 bytes",
         )]);
     }
-    catch_unwind(AssertUnwindSafe(|| apply.apply(snapshot))).unwrap_or_else(|_| {
+    catch_unwind(AssertUnwindSafe(|| match origin {
+        Origin::ControlPlane => apply.apply(snapshot),
+        Origin::Cache => apply.apply_cached(snapshot),
+    }))
+    .unwrap_or_else(|_| {
         ApplyOutcome::Rejected(vec![ApplyFailure::new(
             "INTERNAL",
             "",
@@ -567,7 +587,7 @@ pub(crate) fn spawn_with(
         .name(APPLY_THREAD.into())
         .spawn(move || {
             while let Ok((snapshot, origin, reply)) = jobs_rx.recv() {
-                let outcome = run_apply(apply.as_ref(), &snapshot);
+                let outcome = run_apply(apply.as_ref(), &snapshot, origin);
                 if let (ApplyOutcome::Applied, Origin::ControlPlane, Some(cache)) =
                     (&outcome, origin, &cache)
                 {
@@ -1172,6 +1192,20 @@ impl Client {
                                 self.handle(snapshot, &tx, stream_id)?;
                             }
                         }
+                        // The credential lane: sets and deltas are applied and
+                        // answered at once, and never wait for an apply of a
+                        // configuration snapshot.
+                        Ok(Some(proto::ControlMessage { payload: Some(control_message::Payload::CredentialSet(set)) })) => {
+                            let reply = self.credential_lane().on_set(&set, std::time::Instant::now());
+                            send(&tx, credential_message(reply))?;
+                        }
+                        Ok(Some(proto::ControlMessage { payload: Some(control_message::Payload::CredentialDelta(delta)) })) => {
+                            let reply = self.credential_lane().on_delta(&delta, std::time::Instant::now());
+                            send(&tx, credential_message(reply))?;
+                        }
+                        Ok(Some(proto::ControlMessage { payload: Some(control_message::Payload::CredentialStatus(status)) })) => {
+                            self.credential_lane().on_status(&status, std::time::Instant::now());
+                        }
                         Ok(Some(_)) => {}
                         Ok(None) => return Err(End::Closed("stream ended".into(), EventLevel::Warn)),
                         Err(status) => return Err(End::Closed(describe(&status), level_of(&status))),
@@ -1198,6 +1232,16 @@ impl Client {
                 }
                 command = commands.recv() => return Err(command_end(command)),
             }
+        }
+    }
+
+    /// The credential channel of this node (`credentials.rs`).
+    fn credential_lane(&self) -> crate::credentials::Lane<'_> {
+        crate::credentials::Lane {
+            node_id: &self.config.identity.node_id,
+            registry: gateway_policy::registry::credential_registry(),
+            cache: self.config.cache.as_ref(),
+            events: &self.events,
         }
     }
 
@@ -1423,6 +1467,12 @@ fn send(tx: &mpsc::Sender<proto::NodeMessage>, message: proto::NodeMessage) -> R
 fn apply_message(reply: proto::ApplyResult) -> proto::NodeMessage {
     proto::NodeMessage {
         payload: Some(node_message::Payload::ApplyResult(reply)),
+    }
+}
+
+fn credential_message(reply: proto::CredentialApplyResult) -> proto::NodeMessage {
+    proto::NodeMessage {
+        payload: Some(node_message::Payload::CredentialResult(reply)),
     }
 }
 
@@ -1863,6 +1913,32 @@ mod tests {
         ));
     }
 
+    /// Answers `apply` and `apply_cached` differently, to show which one a snapshot reaches.
+    struct Split;
+
+    impl Apply for Split {
+        fn apply(&self, _snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+            ApplyOutcome::Applied
+        }
+
+        fn apply_cached(&self, _snapshot: &VerifiedSnapshot) -> ApplyOutcome {
+            ApplyOutcome::Rejected(vec![ApplyFailure::new("FROM_CACHE", "", "cached")])
+        }
+    }
+
+    #[test]
+    fn a_snapshot_from_the_cache_is_applied_through_apply_cached() {
+        let v = verify_ok(b"{}");
+        assert_eq!(
+            run_apply(&Split, &v, Origin::ControlPlane),
+            ApplyOutcome::Applied
+        );
+        let ApplyOutcome::Rejected(errors) = run_apply(&Split, &v, Origin::Cache) else {
+            panic!("the cache origin must reach apply_cached");
+        };
+        assert_eq!(errors[0].code, "FROM_CACHE");
+    }
+
     struct Recorder(std::sync::Mutex<Vec<usize>>);
 
     impl Apply for Recorder {
@@ -1879,10 +1955,13 @@ mod tests {
     fn the_apply_thread_caps_the_payload_and_turns_a_panic_into_internal() {
         let recorder = Recorder(std::sync::Mutex::new(Vec::new()));
         let mut v = verify_ok(b"{}");
-        assert_eq!(run_apply(&recorder, &v), ApplyOutcome::Applied);
+        assert_eq!(
+            run_apply(&recorder, &v, Origin::ControlPlane),
+            ApplyOutcome::Applied
+        );
         // A VerifiedSnapshot built by hand past `envelope::verify`.
         v.payload = vec![b' '; MAX_PAYLOAD_BYTES + 1];
-        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v) else {
+        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v, Origin::ControlPlane) else {
             panic!("an oversized payload must be refused")
         };
         assert_eq!(
@@ -1890,7 +1969,7 @@ mod tests {
             (envelope::PAYLOAD_TOO_LARGE, "/runtime_config_json")
         );
         v.payload = b"panic".to_vec();
-        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v) else {
+        let ApplyOutcome::Rejected(errors) = run_apply(&recorder, &v, Origin::ControlPlane) else {
             panic!("a panic must be a NACK")
         };
         assert_eq!(errors[0].code, "INTERNAL");
@@ -2171,6 +2250,80 @@ mod tests {
 
     fn id(generation: u64) -> String {
         format!("{SET}/1/{generation}")
+    }
+
+    #[tokio::test]
+    async fn a_credential_set_is_answered_at_once_and_reported_in_the_next_hello() {
+        let ca = testpki::ca_named("loop CA 9");
+        let mut cp = FakeCp::start(&ca).await;
+        let node = start("client-credentials", &cp, ca);
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+        node.event("managed_connected", |_| true).await;
+
+        let set = proto::CredentialSet {
+            key_set_id: "stream-lane".into(),
+            kind: proto::CredentialKind::ApiKey as i32,
+            epoch: 4,
+            generation: 9,
+            issued_at_unix: 1_000,
+            content_sha256: gateway_policy::credential_set::SetData::default()
+                .digest()
+                .to_vec(),
+            ..Default::default()
+        };
+        cp.send(proto::ControlMessage {
+            payload: Some(control_message::Payload::CredentialSet(set)),
+        });
+        let answer = cp.credential_result(stream).await;
+        assert_eq!(
+            (
+                answer.node_id.as_str(),
+                answer.key_set_id.as_str(),
+                answer.epoch,
+                answer.generation,
+                answer.status
+            ),
+            ("edge-1", "stream-lane", 4, 9, ApplyStatus::Ack as i32)
+        );
+
+        // A beacon is not answered, and a delta that does not fit is NACKed.
+        cp.send(proto::ControlMessage {
+            payload: Some(control_message::Payload::CredentialStatus(
+                proto::CredentialSetStatus {
+                    key_set_id: "stream-lane".into(),
+                    epoch: 4,
+                    generation: 9,
+                },
+            )),
+        });
+        cp.send(proto::ControlMessage {
+            payload: Some(control_message::Payload::CredentialDelta(
+                proto::CredentialDelta {
+                    key_set_id: "stream-lane".into(),
+                    epoch: 4,
+                    base_generation: 3,
+                    generation: 10,
+                    result_sha256: vec![0; 32],
+                    ..Default::default()
+                },
+            )),
+        });
+        let refused = cp.credential_result(stream).await;
+        assert_eq!(refused.status, ApplyStatus::Nack as i32);
+        assert_eq!(refused.errors[0].code, "CREDENTIAL_BASE_MISMATCH");
+
+        // The next Hello reports what the node holds in memory.
+        cp.close(14, "shutting_down");
+        let (second, _) = cp.opened().await;
+        let hello = cp.hello(second).await;
+        let held = hello
+            .credential_state
+            .iter()
+            .find(|s| s.key_set_id == "stream-lane")
+            .expect("the held set is reported");
+        assert_eq!((held.epoch, held.generation), (4, 9));
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
     #[tokio::test]
@@ -3227,6 +3380,17 @@ mod tests {
                 let deadline = tokio::time::Instant::now() + WAIT;
                 loop {
                     if let node_message::Payload::ApplyResult(result) =
+                        self.payload_by(stream, deadline).await
+                    {
+                        return result;
+                    }
+                }
+            }
+
+            pub async fn credential_result(&mut self, stream: u64) -> proto::CredentialApplyResult {
+                let deadline = tokio::time::Instant::now() + WAIT;
+                loop {
+                    if let node_message::Payload::CredentialResult(result) =
                         self.payload_by(stream, deadline).await
                     {
                         return result;

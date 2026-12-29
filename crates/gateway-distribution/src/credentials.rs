@@ -1,0 +1,757 @@
+//! The node side of the credential channel (credentials design §5.2): the
+//! conversion of the wire messages to the model of `gateway-policy`, the
+//! answers, and the fence file.
+//!
+//! The sets themselves live in the process registry of `gateway-policy`; this
+//! module only translates and persists. No verifier key, MAC or consumer is
+//! ever put into an event or an error message.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gateway_policy::credential_set::{
+    ConsumerRecord, CredentialRecord, Delta, Digest, FullSet, Nack, SetData, VerifierKey,
+};
+use gateway_policy::registry::{CredentialRegistry, Fence, KeySetHandle};
+use prost::Message;
+use serde_json::json;
+
+use crate::cache::Cache;
+use crate::client::{EventLevel, Events};
+use crate::proto;
+
+/// The cap of one credential message (credentials design §5.2). The
+/// distributor refuses to build more than 1.8 MiB.
+pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fences of a previous run go back into the registry before the first
+/// message, so a restart does not forget what was revoked.
+pub fn restore_fences(cache: &Cache, registry: &CredentialRegistry) {
+    for (id, fence) in cache.load_credentials() {
+        // A file this node wrote names few key sets, all slugs; one that does
+        // not is not allowed to grow the registry.
+        if let Ok(handle) = registry.try_channel(&id) {
+            handle.restore(fence);
+        }
+    }
+}
+
+/// `restore_fences` for the registry of this process.
+pub fn restore_process_fences(cache: &Cache) {
+    restore_fences(cache, gateway_policy::registry::credential_registry());
+}
+
+/// `Hello.credential_state`: what is held in memory.
+pub fn hello_state(registry: &CredentialRegistry) -> Vec<proto::CredentialState> {
+    registry
+        .held()
+        .into_iter()
+        .map(|(key_set_id, epoch, generation)| proto::CredentialState {
+            key_set_id,
+            epoch,
+            generation,
+        })
+        .collect()
+}
+
+fn digest(bytes: &[u8]) -> Result<Digest, Nack> {
+    bytes
+        .try_into()
+        .map_err(|_| Nack::SetInvalid("a digest is not 32 bytes"))
+}
+
+fn consumer(c: &proto::CredentialConsumer) -> ConsumerRecord {
+    ConsumerRecord::new(&c.id, &c.tenant, c.scopes.clone(), c.roles.clone())
+}
+
+fn key(k: &proto::VerifierKey) -> Result<VerifierKey, Nack> {
+    if k.vk_version == 0 {
+        return Err(Nack::SetInvalid("a verifier key has no version"));
+    }
+    // `VerifierKey::new` refuses any length but 32 bytes, an empty key
+    // included, and clears the copy it is given.
+    VerifierKey::new(k.vk_version, k.key.clone())
+}
+
+fn credential(e: &proto::CredentialEntry, consumer: Arc<str>) -> Result<CredentialRecord, Nack> {
+    Ok(CredentialRecord {
+        lookup_id: e
+            .lookup_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| Nack::SetInvalid("a lookup id is not 10 bytes"))?,
+        vk_version: e.vk_version,
+        mac: e
+            .mac
+            .as_slice()
+            .try_into()
+            .map_err(|_| Nack::SetInvalid("a verifier is not 32 bytes"))?,
+        consumer,
+        expires_at: e.expires_at_unix,
+    })
+}
+
+fn revoked(r: &proto::CredentialRevoked) -> Result<([u8; 10], i64), Nack> {
+    let id = r
+        .lookup_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| Nack::SetInvalid("a lookup id is not 10 bytes"))?;
+    Ok((id, r.until_unix))
+}
+
+pub fn full_from_proto(set: &proto::CredentialSet) -> Result<FullSet, Nack> {
+    if set.encoded_len() > MAX_MESSAGE_BYTES {
+        return Err(Nack::TooLarge);
+    }
+    if set.kind != proto::CredentialKind::ApiKey as i32 {
+        // Client certificates arrive with E2d; until then a set of that kind
+        // is refused rather than ignored.
+        return Err(Nack::SetInvalid("the kind of the set is not supported"));
+    }
+    let mut data = SetData::default();
+    let mut order = Vec::with_capacity(set.consumers.len());
+    for c in &set.consumers {
+        let record = consumer(c);
+        order.push(Arc::clone(&record.id));
+        if data
+            .consumers
+            .insert(Arc::clone(&record.id), record)
+            .is_some()
+        {
+            return Err(Nack::SetInvalid("a consumer id is listed twice"));
+        }
+    }
+    for entry in &set.credentials {
+        let owner = order
+            .get(entry.consumer_index as usize)
+            .ok_or(Nack::SetInvalid("a consumer index is out of range"))?;
+        let record = credential(entry, Arc::clone(owner))?;
+        if data.credentials.insert(record.lookup_id, record).is_some() {
+            return Err(Nack::SetInvalid("a lookup id is listed twice"));
+        }
+    }
+    for r in &set.revoked {
+        let (id, until) = revoked(r)?;
+        if data.tombstones.insert(id, until).is_some() {
+            return Err(Nack::SetInvalid("a revoked id is listed twice"));
+        }
+    }
+    for k in &set.verifier_keys {
+        let k = key(k)?;
+        if data.keys.insert(k.version, k).is_some() {
+            return Err(Nack::SetInvalid("a verifier key version is listed twice"));
+        }
+    }
+    Ok(FullSet {
+        epoch: set.epoch,
+        generation: set.generation,
+        issued_at: set.issued_at_unix,
+        data,
+        content_sha256: digest(&set.content_sha256)?,
+    })
+}
+
+pub fn delta_from_proto(delta: &proto::CredentialDelta) -> Result<Delta, Nack> {
+    if delta.encoded_len() > MAX_MESSAGE_BYTES {
+        return Err(Nack::TooLarge);
+    }
+    let mut upsert_credentials = Vec::new();
+    for entry in &delta.upserted_credentials {
+        upsert_credentials.push(credential(entry, Arc::from(entry.consumer_id.as_str()))?);
+    }
+    let mut remove_credentials = Vec::new();
+    for id in &delta.removed_lookup_ids {
+        remove_credentials.push(
+            id.as_slice()
+                .try_into()
+                .map_err(|_| Nack::SetInvalid("a lookup id is not 10 bytes"))?,
+        );
+    }
+    Ok(Delta {
+        epoch: delta.epoch,
+        base_generation: delta.base_generation,
+        generation: delta.generation,
+        issued_at: delta.issued_at_unix,
+        upsert_consumers: delta.upserted_consumers.iter().map(consumer).collect(),
+        remove_consumers: delta
+            .removed_consumer_ids
+            .iter()
+            .map(|id| Arc::from(id.as_str()))
+            .collect(),
+        upsert_credentials,
+        remove_credentials,
+        revoked: delta
+            .revoked
+            .iter()
+            .map(revoked)
+            .collect::<Result<_, _>>()?,
+        add_keys: delta
+            .added_verifier_keys
+            .iter()
+            .map(key)
+            .collect::<Result<_, _>>()?,
+        retire_keys: delta.retired_vk_versions.clone(),
+        result_sha256: digest(&delta.result_sha256)?,
+    })
+}
+
+/// What a lane needs to apply messages: the registry, the file and the sink
+/// for events.
+pub struct Lane<'a> {
+    pub node_id: &'a str,
+    pub registry: &'a CredentialRegistry,
+    pub cache: Option<&'a Arc<Cache>>,
+    pub events: &'a Events,
+}
+
+impl Lane<'_> {
+    fn persist(&self, id: &str) -> impl FnMut(&Fence) -> bool + '_ {
+        let id = id.to_string();
+        move |fence: &Fence| match self.cache {
+            // With `cache.enabled: false` there is no file: the fence lives
+            // in memory for this process only.
+            None => true,
+            Some(cache) => cache
+                .store_credentials(&self.registry.fences_with(&id, fence))
+                .is_ok(),
+        }
+    }
+
+    fn result(
+        &self,
+        key_set: &str,
+        epoch: u64,
+        generation: u64,
+        outcome: Result<(), Nack>,
+    ) -> proto::CredentialApplyResult {
+        let (status, errors) = match outcome {
+            Ok(()) => (proto::ApplyStatus::Ack, Vec::new()),
+            Err(nack) => (
+                proto::ApplyStatus::Nack,
+                vec![proto::ApplyError {
+                    code: nack.code().to_string(),
+                    pointer: String::new(),
+                    message: nack.detail().to_string(),
+                }],
+            ),
+        };
+        proto::CredentialApplyResult {
+            node_id: self.node_id.to_string(),
+            key_set_id: key_set.to_string(),
+            epoch,
+            generation,
+            status: status as i32,
+            errors,
+        }
+    }
+
+    fn report(
+        &self,
+        handle: &KeySetHandle,
+        outcome: &Result<gateway_policy::registry::Applied, Nack>,
+    ) {
+        match outcome {
+            Ok(applied) => {
+                if !applied.unchanged {
+                    (self.events)(
+                        EventLevel::Info,
+                        "credential_set_applied",
+                        json!({
+                            "key_set": handle.id(),
+                            "epoch": applied.epoch,
+                            "generation": applied.generation,
+                            "entries": applied.entries,
+                        }),
+                    );
+                }
+                if applied.resurrected > 0 {
+                    (self.events)(
+                        EventLevel::Error,
+                        "credential_resurrected",
+                        json!({ "key_set": handle.id(), "count": applied.resurrected }),
+                    );
+                }
+            }
+            Err(nack) => (self.events)(
+                EventLevel::Warn,
+                "credential_set_rejected",
+                json!({ "key_set": handle.id(), "code": nack.code() }),
+            ),
+        }
+    }
+
+    /// A message for a key set id the registry will not hold (not a slug, or
+    /// one too many). The event names the code only: the id is not trusted
+    /// text.
+    fn refuse_unknown_set(
+        &self,
+        key_set: &str,
+        epoch: u64,
+        generation: u64,
+        nack: Nack,
+    ) -> proto::CredentialApplyResult {
+        (self.events)(
+            EventLevel::Warn,
+            "credential_set_rejected",
+            json!({ "code": nack.code() }),
+        );
+        self.result(key_set, epoch, generation, Err(nack))
+    }
+
+    pub fn on_set(&self, set: &proto::CredentialSet, now: Instant) -> proto::CredentialApplyResult {
+        let handle = match self.registry.try_channel(&set.key_set_id) {
+            Ok(handle) => handle,
+            Err(nack) => {
+                return self.refuse_unknown_set(&set.key_set_id, set.epoch, set.generation, nack);
+            }
+        };
+        let outcome = full_from_proto(set)
+            .and_then(|full| handle.apply_full(full, &mut self.persist(&set.key_set_id), now));
+        self.report(&handle, &outcome);
+        self.result(
+            &set.key_set_id,
+            set.epoch,
+            set.generation,
+            outcome.map(|_| ()),
+        )
+    }
+
+    pub fn on_delta(
+        &self,
+        delta: &proto::CredentialDelta,
+        now: Instant,
+    ) -> proto::CredentialApplyResult {
+        let handle = match self.registry.try_channel(&delta.key_set_id) {
+            Ok(handle) => handle,
+            Err(nack) => {
+                return self.refuse_unknown_set(
+                    &delta.key_set_id,
+                    delta.epoch,
+                    delta.generation,
+                    nack,
+                );
+            }
+        };
+        let outcome = delta_from_proto(delta)
+            .and_then(|d| handle.apply_delta(d, &mut self.persist(&delta.key_set_id), now));
+        self.report(&handle, &outcome);
+        self.result(
+            &delta.key_set_id,
+            delta.epoch,
+            delta.generation,
+            outcome.map(|_| ()),
+        )
+    }
+
+    /// A beacon renews freshness when it matches what is held. One that does
+    /// not match is ignored: the distributor resynchronises through the
+    /// next set or delta.
+    pub fn on_status(&self, status: &proto::CredentialSetStatus, now: Instant) -> bool {
+        // A beacon never creates a handle: it can only renew a set held.
+        let held = self
+            .registry
+            .held()
+            .into_iter()
+            .any(|(id, epoch, generation)| {
+                id == status.key_set_id && epoch == status.epoch && generation == status.generation
+            });
+        held && self.registry.channel(&status.key_set_id).beacon(
+            status.epoch,
+            status.generation,
+            now,
+        )
+    }
+}
+
+/// The key sets a configuration declares (`spec.credential_sets`) of which
+/// `registry` holds no copy yet. A payload that does not parse, or declares
+/// none, gives an empty list: the configuration's own checks refuse the
+/// first, and the second has nothing to wait for.
+///
+/// The node answers a configuration that declares a missing set with the
+/// temporary `CREDENTIALS_PENDING`, so a revision never goes live on a node
+/// where every route that binds a key could only answer 503. Only the stream
+/// asks: a configuration restored from the cache at start-up is applied
+/// whatever the sets, because the node must come up and serve what it can
+/// while the control plane is away. The answer carries ids only.
+pub fn pending_sets(payload: &[u8], registry: &CredentialRegistry) -> Vec<String> {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return Vec::new();
+    };
+    let held: std::collections::HashSet<String> =
+        registry.held().into_iter().map(|(id, _, _)| id).collect();
+    document
+        .pointer("/spec/credential_sets")
+        .and_then(|sets| sets.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|set| set.get("id")?.as_str())
+        .filter(|id| !held.contains(*id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `pending_sets` against the registry of this process.
+pub fn pending_process_sets(payload: &[u8]) -> Vec<String> {
+    pending_sets(payload, gateway_policy::registry::credential_registry())
+}
+
+/// The fence of every key set that has one, as a copy, for tests and status.
+/// It reads the handles one by one and never persists, so it is safe anywhere.
+pub fn fence_map(registry: &CredentialRegistry) -> BTreeMap<String, Fence> {
+    registry
+        .statuses(Instant::now())
+        .into_iter()
+        .map(|status| {
+            let fence = registry.channel(&status.key_set).fence();
+            (status.key_set, fence)
+        })
+        .filter(|(_, fence)| fence.generation > 0 || !fence.tombstones.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{Clock, TestClock};
+    use gateway_policy::api_key::mac;
+    use gateway_policy::registry::{Availability, Posture};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Mutex;
+
+    const VERIFIER: [u8; 32] = [7; 32];
+
+    fn sink() -> (Events, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        (
+            Arc::new(move |_, name, fields| s.lock().unwrap().push(format!("{name} {fields}"))),
+            seen,
+        )
+    }
+
+    fn consumer_msg(id: &str) -> proto::CredentialConsumer {
+        proto::CredentialConsumer {
+            id: id.into(),
+            tenant: "default".into(),
+            scopes: vec!["orders:read".into()],
+            roles: vec![],
+        }
+    }
+
+    fn entry(n: u8, expires: i64) -> proto::CredentialEntry {
+        proto::CredentialEntry {
+            lookup_id: vec![n; 10],
+            vk_version: 1,
+            mac: mac(&VERIFIER, &[n; 10], &[5; 32]).to_vec(),
+            consumer_index: 0,
+            expires_at_unix: expires,
+            consumer_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_declared_set_that_has_not_arrived_is_pending() {
+        let registry = CredentialRegistry::new();
+        let (events, _) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let payload = br#"{"spec": {"credential_sets": [
+            {"id": "partners", "kind": "api_key"}, {"id": "later", "kind": "api_key"}]}}"#;
+        assert_eq!(pending_sets(payload, &registry), ["partners", "later"]);
+        let result = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(result.status, proto::ApplyStatus::Ack as i32, "{result:?}");
+        assert_eq!(pending_sets(payload, &registry), ["later"]);
+        // Nothing declared, or not a document: nothing to wait for.
+        assert!(pending_sets(br#"{"spec": {}}"#, &registry).is_empty());
+        assert!(pending_sets(b"not json", &registry).is_empty());
+    }
+
+    fn full_set(generation: u64) -> proto::CredentialSet {
+        let mut set = proto::CredentialSet {
+            key_set_id: "partners".into(),
+            kind: proto::CredentialKind::ApiKey as i32,
+            epoch: 1,
+            generation,
+            issued_at_unix: 1_000,
+            consumers: vec![consumer_msg("acme")],
+            credentials: vec![entry(1, 5_000), entry(2, 5_000)],
+            revoked: vec![proto::CredentialRevoked {
+                lookup_id: vec![9; 10],
+                until_unix: 6_000,
+            }],
+            verifier_keys: vec![proto::VerifierKey {
+                vk_version: 1,
+                key: VERIFIER.to_vec(),
+            }],
+            content_sha256: vec![0; 32],
+        };
+        set.content_sha256 = full_from_proto(&set).unwrap().data.digest().to_vec();
+        set
+    }
+
+    #[test]
+    fn a_full_set_is_applied_acknowledged_and_reported_in_the_hello() {
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let result = lane.on_set(&full_set(3), Instant::now());
+        assert_eq!(result.status, proto::ApplyStatus::Ack as i32, "{result:?}");
+        assert_eq!((result.epoch, result.generation), (1, 3));
+        let state = hello_state(&registry);
+        assert_eq!(state.len(), 1);
+        assert_eq!((state[0].epoch, state[0].generation), (1, 3));
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("credential_set_applied"))
+        );
+        let handle = registry.channel("partners");
+        assert_eq!(
+            handle.availability(&Posture::default(), Instant::now()),
+            Availability::Fresh
+        );
+    }
+
+    #[test]
+    fn bad_messages_are_nacked_with_a_code_and_no_value() {
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let mut bad_digest = full_set(1);
+        bad_digest.content_sha256[0] ^= 1;
+        let nack = lane.on_set(&bad_digest, Instant::now());
+        assert_eq!(nack.status, proto::ApplyStatus::Nack as i32);
+        assert_eq!(nack.errors[0].code, "CREDENTIAL_SET_INVALID");
+        let mut cert = full_set(1);
+        cert.kind = proto::CredentialKind::ClientCert as i32;
+        assert_eq!(
+            lane.on_set(&cert, Instant::now()).errors[0].code,
+            "CREDENTIAL_SET_INVALID"
+        );
+        let mut index = full_set(1);
+        index.credentials[0].consumer_index = 4;
+        assert_eq!(
+            lane.on_set(&index, Instant::now()).errors[0].code,
+            "CREDENTIAL_SET_INVALID"
+        );
+        let delta = proto::CredentialDelta {
+            key_set_id: "partners".into(),
+            epoch: 1,
+            base_generation: 1,
+            generation: 2,
+            result_sha256: vec![0; 32],
+            ..Default::default()
+        };
+        assert_eq!(
+            lane.on_delta(&delta, Instant::now()).errors[0].code,
+            "CREDENTIAL_BASE_MISMATCH"
+        );
+        let text = seen.lock().unwrap().join("\n");
+        assert!(text.contains("credential_set_rejected"));
+        assert!(!text.contains("0707"), "{text}");
+    }
+
+    #[test]
+    fn a_message_for_an_id_that_is_not_a_slug_is_refused_and_not_logged() {
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let mut odd = full_set(1);
+        odd.key_set_id = "Not A Slug \u{1b}[31m".into();
+        let answer = lane.on_set(&odd, Instant::now());
+        assert_eq!(answer.errors[0].code, "CREDENTIAL_SET_INVALID");
+        assert!(registry.held().is_empty());
+        let text = seen.lock().unwrap().join("\n");
+        assert!(text.contains("credential_set_rejected"), "{text}");
+        assert!(!text.contains("Slug"), "{text}");
+    }
+
+    #[test]
+    fn a_delta_applies_on_its_base_and_the_beacon_renews() {
+        let registry = CredentialRegistry::new();
+        let (events, _) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let now = Instant::now();
+        assert_eq!(
+            lane.on_set(&full_set(3), now).status,
+            proto::ApplyStatus::Ack as i32
+        );
+        // The delta adds credential 3; its digest comes from the set it makes.
+        let mut next = full_set(4);
+        next.credentials.push(entry(3, 5_000));
+        next.content_sha256 = full_from_proto(&next).unwrap().data.digest().to_vec();
+        let delta = proto::CredentialDelta {
+            key_set_id: "partners".into(),
+            epoch: 1,
+            base_generation: 3,
+            generation: 4,
+            issued_at_unix: 1_000,
+            upserted_credentials: vec![proto::CredentialEntry {
+                consumer_id: "acme".into(),
+                consumer_index: 0,
+                ..entry(3, 5_000)
+            }],
+            result_sha256: next.content_sha256.clone(),
+            ..Default::default()
+        };
+        let result = lane.on_delta(&delta, now);
+        assert_eq!(result.status, proto::ApplyStatus::Ack as i32, "{result:?}");
+        assert_eq!(registry.statuses(now)[0].entries, 3);
+        let beacon = proto::CredentialSetStatus {
+            key_set_id: "partners".into(),
+            epoch: 1,
+            generation: 4,
+        };
+        assert!(lane.on_status(&beacon, now));
+        let stale = proto::CredentialSetStatus {
+            generation: 9,
+            ..beacon
+        };
+        assert!(!lane.on_status(&stale, now));
+    }
+
+    #[test]
+    fn a_message_over_the_cap_is_refused() {
+        let mut set = full_set(1);
+        set.credentials = (0..40_000u32)
+            .map(|i| {
+                let mut e = entry(1, 5_000);
+                e.lookup_id = [i.to_be_bytes().as_slice(), &[0; 6]].concat();
+                e.mac = vec![0xAB; 32];
+                e
+            })
+            .collect();
+        assert_eq!(full_from_proto(&set).unwrap_err(), Nack::TooLarge);
+    }
+
+    #[test]
+    fn a_verifier_key_of_the_wrong_length_is_nacked_not_a_panic() {
+        let registry = CredentialRegistry::new();
+        let (events, _) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        for bad in [Vec::new(), vec![7; 31], vec![7; 33]] {
+            let mut set = full_set(1);
+            set.verifier_keys[0].key = bad;
+            let answer = lane.on_set(&set, Instant::now());
+            assert_eq!(answer.errors[0].code, "CREDENTIAL_SET_INVALID");
+            assert_eq!(answer.errors[0].message, "a verifier key is not 32 bytes");
+        }
+        let mut no_version = full_set(1);
+        no_version.verifier_keys[0].vk_version = 0;
+        assert_eq!(
+            lane.on_set(&no_version, Instant::now()).errors[0].code,
+            "CREDENTIAL_SET_INVALID"
+        );
+        let delta = proto::CredentialDelta {
+            key_set_id: "partners".into(),
+            epoch: 1,
+            base_generation: 1,
+            generation: 2,
+            added_verifier_keys: vec![proto::VerifierKey {
+                vk_version: 2,
+                key: Vec::new(),
+            }],
+            result_sha256: vec![0; 32],
+            ..Default::default()
+        };
+        assert_eq!(
+            delta_from_proto(&delta).unwrap_err(),
+            Nack::SetInvalid("a verifier key is not 32 bytes")
+        );
+        assert!(hello_state(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_beacon_renews_only_a_set_held_and_creates_no_handle() {
+        let registry = CredentialRegistry::new();
+        let (events, _) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let beacon = proto::CredentialSetStatus {
+            key_set_id: "stranger".into(),
+            epoch: 1,
+            generation: 1,
+        };
+        assert!(!lane.on_status(&beacon, Instant::now()));
+        assert!(registry.statuses(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn the_fence_is_written_before_the_ack_and_restored_without_claiming_the_set() {
+        let dir = std::env::temp_dir().join(format!("zaaf-lane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let (quiet, _) = sink();
+        let cache = Arc::new(
+            Cache::open(
+                &dir,
+                "edge-1",
+                "0.2.0",
+                vec!["credential_sets".into()],
+                TestClock::new(1_000) as Arc<dyn Clock>,
+                quiet,
+            )
+            .unwrap(),
+        );
+        let (events, _) = sink();
+        let first = CredentialRegistry::new();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &first,
+            cache: Some(&cache),
+            events: &events,
+        };
+        assert_eq!(
+            lane.on_set(&full_set(3), Instant::now()).status,
+            proto::ApplyStatus::Ack as i32
+        );
+        let written = fence_map(&first);
+        assert_eq!(written["partners"].generation, 3);
+        assert!(written["partners"].tombstones.contains_key(&[9; 10]));
+        assert_eq!(cache.load_credentials(), written);
+
+        // A restart: the fence comes back, but the Hello does not claim a set.
+        let second = CredentialRegistry::new();
+        restore_fences(&cache, &second);
+        assert_eq!(fence_map(&second), written);
+        assert!(hello_state(&second).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
