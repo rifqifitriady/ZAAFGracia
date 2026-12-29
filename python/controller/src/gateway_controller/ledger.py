@@ -153,7 +153,7 @@ class Entry:
                 and all(isinstance(h, str) and HEX64_RE.fullmatch(h) for h in (entry.content_sha256, entry.secrets_sha256))
                 and (entry.retired_at is None or (isinstance(entry.retired_at, str) and len(entry.retired_at) <= 64))
             )
-        except (TypeError, KeyError, ValueError, AttributeError):
+        except (TypeError, KeyError, ValueError, AttributeError, RecursionError):  # RecursionError: a value nested too deep to read
             valid = False
         if not valid:
             raise LedgerCorrupt("a ledger entry does not parse")
@@ -283,7 +283,7 @@ class Ledger:
         async with self._lock:
             reread = False
             for _ in range(MAX_ATTEMPTS):
-                self._require_leader()
+                await self._ready()
                 entry = self._entries.get(set_id)
                 if set_id in self._corrupt:
                     raise LedgerCorrupt("the entry of this set does not parse; use fence")
@@ -363,6 +363,14 @@ class Ledger:
 
     # -- writing ---------------------------------------------------------------------------------
 
+    async def _ready(self) -> None:
+        """The Lease check, and a new read when an earlier read failed after the ledger had been read once, so a
+        passing error on the reread does not leave the ledger unusable until a caller happens to `load`. A ledger
+        that was never read still raises `LedgerUnavailable` from `_require_leader`."""
+        if not self.loaded and self._object is not None and self._may_write():
+            await self.load()
+        self._require_leader()
+
     def _require_leader(self) -> None:
         if not self._may_write():
             raise NotLeader("this replica does not hold the Lease")
@@ -418,7 +426,7 @@ class Ledger:
         leader writes the next allocation on top of it after its next conflict."""
         async with self._lock:
             for _ in range(MAX_ATTEMPTS):
-                self._require_leader()
+                await self._ready()
                 old = self._entries.get(set_id)
                 if old is not None and epoch <= old.epoch:
                     raise ValueError("the epoch must be above the current one")
@@ -441,7 +449,7 @@ class Ledger:
             for set_id, entry in sorted(self._entries.items(), key=lambda item: str(item[0])):
                 if set_id in keep or entry.installation != self._installation or entry.cluster_id != self._cluster_id:
                     continue  # a set that is served, or an entry that another installation owns, is not touched
-                self._require_leader()
+                await self._ready()
                 if entry.retired_at is None:
                     if await self._write(set_id, replace(entry, retired_at=_iso(now), updated_at=_iso(now))):
                         log("ledger_entry_retired", set_id=set_id)

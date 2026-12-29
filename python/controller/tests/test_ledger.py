@@ -372,6 +372,27 @@ def test_an_entry_that_is_not_version_one_is_corrupt(change: dict[str, Any]) -> 
         Entry.parse(None)
 
 
+@pytest.mark.parametrize("text", ["[" * 200_000, '{"gateway":' * 100_000, "[" * 50_000 + "]" * 50_000])
+def test_a_value_nested_too_deep_is_a_corrupt_entry(text: str) -> None:
+    with pytest.raises(LedgerCorrupt):
+        Entry.parse(text)
+
+
+def test_a_too_deep_value_under_one_key_blocks_that_set_only_and_the_ledger_still_loads(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            rig.put_entry(OTHER)
+            obj = rig.fake.get_object(CONFIG_MAPS, NS, NAME)
+            obj["data"][str(PUBLIC)] = "[" * 200_000
+            rig.fake.apply(CONFIG_MAPS, obj)
+            ledger = await rig.ledger()
+            assert ledger.corrupt(PUBLIC) and not ledger.corrupt(OTHER) and ledger.entry(OTHER) is not None
+            with pytest.raises(LedgerCorrupt):
+                await ledger.allocate(PUBLIC, want())
+
+    run(scenario())
+
+
 def test_an_entry_of_another_installation_is_refused(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with Rig(tmp_path) as rig:
@@ -379,6 +400,46 @@ def test_an_entry_of_another_installation_is_refused(tmp_path: Path) -> None:
             ledger = await rig.ledger()
             with pytest.raises(ForeignEntry):
                 await ledger.allocate(PUBLIC, want())
+
+    run(scenario())
+
+
+def test_a_failed_reread_after_a_conflict_is_retried_by_the_next_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            one, two = await rig.ledger(), await rig.ledger()
+            await one.allocate(PUBLIC, want())
+            await two.load()
+            await one.allocate(PUBLIC, want(content=HASH_B))  # generation 2; two still holds generation 1
+            rig.fake.fail("GET", PUT, 500, "InternalError", count=8)  # the reread after the conflict fails
+            with pytest.raises(LedgerUnavailable):
+                await two.allocate(PUBLIC, want(content=b"d".hex() * 32))
+            assert not two.loaded
+            rig.fake.injections.clear()
+            entry = await two.allocate(PUBLIC, want(content=b"d".hex() * 32))
+            assert two.loaded and entry.generation == 3 and rig.data()[str(PUBLIC)]["generation"] == 3
+
+    run(scenario())
+
+
+def test_a_ledger_that_was_never_read_still_says_so_and_a_deposed_leader_does_not_read(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            fresh = await rig.ledger(load=False)
+            gets = len(rig.fake.seen("GET"))
+            with pytest.raises(LedgerUnavailable, match="has not been read"):
+                await fresh.allocate(PUBLIC, want())
+            assert len(rig.fake.seen("GET")) == gets
+            ledger = await rig.ledger()
+            rig.fake.fail("GET", PUT, 500, "InternalError", count=8)
+            with pytest.raises(LedgerUnavailable):
+                await ledger.load()
+            rig.fake.injections.clear()
+            rig.leader = False
+            gets = len(rig.fake.seen("GET"))
+            with pytest.raises(NotLeader):
+                await ledger.allocate(PUBLIC, want())
+            assert len(rig.fake.seen("GET")) == gets and not ledger.loaded
 
     run(scenario())
 
