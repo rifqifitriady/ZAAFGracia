@@ -183,7 +183,7 @@ APPLY_CODES = (
     "OTHER",
 )
 STATUS_KINDS = ("GatewayClass", "Gateway")
-STATUS_RESULTS = ("written", "unchanged", "conflict", "error")
+STATUS_RESULTS = ("written", "unchanged", "skipped", "conflict", "error")
 
 
 class ControllerMetrics:

@@ -29,6 +29,7 @@ class Request:
     query: dict[str, str]
     accept: str
     authorization: str
+    body: bytes = b""
 
 
 @dataclass
@@ -198,7 +199,7 @@ class FakeKube:
             body = await reader.readexactly(int(headers.get("content-length", "0")))
             split = urlsplit(target)
             query = {k: v[0] for k, v in parse_qs(split.query).items()}
-            self.requests.append(Request(method, split.path, query, headers.get("accept", ""), headers.get("authorization", "")))
+            self.requests.append(Request(method, split.path, query, headers.get("accept", ""), headers.get("authorization", ""), body))
             self.token_seen.add(headers.get("authorization", ""))
             await self._route(writer, method, split.path, query, headers, body)
         except (asyncio.IncompleteReadError, ConnectionError):
