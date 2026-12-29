@@ -1,11 +1,16 @@
 /* The weekday x hour traffic load card. Existing tokens only; colour steps are mixes of two of them. */
 .card {
+  /* One accent for the grid and the legend, which sit side by side in the card. */
+  --accent: var(--color-primary);
   margin-top: var(--space-5);
   padding: var(--space-6);
   border-radius: var(--radius-card);
   background: var(--color-surface);
   box-shadow: var(--shadow-card);
   min-width: 0;
+}
+.card[data-metric='errors'] {
+  --accent: var(--color-danger);
 }
 .head {
   display: flex;
@@ -57,13 +62,9 @@
   padding: var(--space-1);
 }
 .grid {
-  --accent: var(--color-primary);
   display: grid;
   gap: 3px;
   min-width: calc(24 * 17px + 40px);
-}
-.grid[data-metric='errors'] {
-  --accent: var(--color-danger);
 }
 .row {
   display: flex;
@@ -173,7 +174,11 @@
   position: absolute;
   width: 1px;
   height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
   overflow: hidden;
+  clip: rect(0, 0, 0, 0);
   clip-path: inset(50%);
   white-space: nowrap;
 }

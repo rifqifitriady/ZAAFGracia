@@ -13,8 +13,11 @@ const whole = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const tenth = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 /** 1,240 for a busy cell, 0.4 for a nearly idle one. */
 const formatPerHour = (value: number) => (value >= 10 ? whole.format(value) : tenth.format(value));
-/** 0.42 % is written `0.42`, a round 8 % as `8`. */
-const formatPercent = (rate: number) => String(Number((rate * 100).toFixed(2)));
+/** 0.42 % is written `0.42`, a round 8 % as `8`; a rate that rounds to nothing is not written as 0. */
+function formatPercent(rate: number): string {
+  const rounded = Number((rate * 100).toFixed(2));
+  return rate > 0 && rounded === 0 ? '< 0.01' : String(rounded);
+}
 
 /** The text of a cell: its aria-label, its readout and (in parts) the hidden table. */
 function cellText(cell: HeatCell, metric: Metric, weeks: number): string {
@@ -113,6 +116,9 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
     cells.current[next.weekday * 24 + next.hour]?.focus();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Browser and system shortcuts (Alt+Left, Cmd+Right, Shift+arrows) are not ours; Ctrl only extends Home and End.
+    if (event.altKey || event.metaKey || event.shiftKey) return;
+    if (event.ctrlKey && event.key !== 'Home' && event.key !== 'End') return;
     const target = nextCell(event.key, event.ctrlKey, active);
     if (!target) return;
     event.preventDefault();
@@ -123,7 +129,7 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
   const legendSteps = [1, 2, 3, 4, 5] as const;
 
   return (
-    <section className={styles.card} aria-labelledby={titleId} aria-busy={history === null ? 'true' : undefined}>
+    <section className={styles.card} aria-labelledby={titleId} aria-busy={history === null ? 'true' : undefined} data-metric={metric}>
       <div className={styles.head}>
         <div>
           <h2 id={titleId} className={styles.title}>
@@ -171,7 +177,10 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
         </div>
       )}
 
-      {history !== null && !history.available && <p className={styles.unavailable}>{reasonText(history.reason)}</p>}
+      {/* Stays in the page, empty while there are numbers, so a later change of state is announced. */}
+      <p role="status" className={history !== null && !history.available ? styles.unavailable : styles.visuallyHidden}>
+        {history !== null && !history.available ? reasonText(history.reason) : ''}
+      </p>
 
       {available && heat && (
         <>
@@ -186,8 +195,7 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
               role="grid"
               aria-label={loadChart.grid}
               aria-rowcount={7}
-              aria-colcount={24}
-              data-metric={metric}
+              aria-colcount={25}
               onKeyDown={onKeyDown}
             >
               {heat.cells.map((row, weekday) => (
@@ -251,26 +259,28 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
           </fieldset>
           {heat.coveredDays < 7 && <p className={styles.note}>{loadChart.fewDays(days)}</p>}
           <p className={styles.note}>{loadChart.zone(timeZone)}</p>
-          <table className={styles.visuallyHidden} aria-label={loadChart.numbers}>
-            <thead>
-              <tr>
-                <th scope="col">{loadChart.weekday}</th>
-                {Array.from({ length: 24 }, (_, hour) => (
-                  <th key={hour} scope="col">{`${pad(hour)}:00`}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {heat.cells.map((row, weekday) => (
-                <tr key={WEEKDAYS[weekday]}>
-                  <th scope="row">{WEEKDAYS[weekday]}</th>
-                  {row.map((cell) => (
-                    <td key={cell.hour}>{tableText(cell, metric)}</td>
+          <div className={styles.visuallyHidden}>
+            <table aria-label={loadChart.numbers}>
+              <thead>
+                <tr>
+                  <th scope="col">{loadChart.weekday}</th>
+                  {Array.from({ length: 24 }, (_, hour) => (
+                    <th key={hour} scope="col">{`${pad(hour)}:00`}</th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {heat.cells.map((row, weekday) => (
+                  <tr key={WEEKDAYS[weekday]}>
+                    <th scope="row">{WEEKDAYS[weekday]}</th>
+                    {row.map((cell) => (
+                      <td key={cell.hour}>{tableText(cell, metric)}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </>
       )}
     </section>

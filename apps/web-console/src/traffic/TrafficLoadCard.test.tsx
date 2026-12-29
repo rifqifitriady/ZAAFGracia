@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { TrafficHistoryHour, TrafficHistoryResponse } from '../api/types';
@@ -145,6 +145,78 @@ describe('TrafficLoadCard', () => {
     expect(within(within(table).getAllByRole('row')[2]!).getAllByRole('cell')[10]).toHaveTextContent('0.42 %');
   });
 
+  it('writes a non-zero error rate below 0.005 % as "< 0.01 %", and keeps "0 %" for exactly zero errors', async () => {
+    const tiny = history([
+      { t_ms: monday9, requests: 100_000, r4xx: 0, r5xx: 1, covered_s: 3600 },
+      { t_ms: tuesday10, requests: 100_000, r4xx: 0, r5xx: 0, covered_s: 3600 },
+    ]);
+    const { user } = show(tiny);
+    await user.click(screen.getByRole('radio', { name: 'Error rate' }));
+    const monday = screen.getByRole('gridcell', { name: 'Mon 09:00–10:00 · < 0.01 % errors (1 of 100,000) · 1 of 5 days' });
+    expect(monday).toHaveAttribute('data-step', '2');
+    expect(screen.getByRole('gridcell', { name: 'Tue 10:00–11:00 · 0 % errors (0 of 100,000) · 1 of 5 days' })).toHaveAttribute('data-step', '1');
+    const table = screen.getByRole('table', { name: 'Traffic load, numbers' });
+    const rows = within(table).getAllByRole('row');
+    expect(within(rows[1]!).getAllByRole('cell')[9]).toHaveTextContent('< 0.01 %');
+    expect(within(rows[2]!).getAllByRole('cell')[10]).toHaveTextContent(/^0 %$/);
+  });
+
+  it('leaves browser shortcuts alone: Alt, Meta and Shift with an arrow or Home/End neither move focus nor are prevented', () => {
+    show(FULL);
+    const first = cell('Mon 00:00–01:00 · no data');
+    act(() => first.focus());
+    for (const init of [
+      { key: 'ArrowLeft', altKey: true },
+      { key: 'ArrowRight', metaKey: true },
+      { key: 'ArrowRight', shiftKey: true },
+      { key: 'ArrowDown', altKey: true },
+      { key: 'Home', metaKey: true },
+      { key: 'End', altKey: true },
+      { key: 'ArrowRight', ctrlKey: true },
+    ]) {
+      const notPrevented = fireEvent.keyDown(first, init);
+      expect(notPrevented, JSON.stringify(init)).toBe(true);
+      expect(document.activeElement).toBe(first);
+    }
+    expect(fireEvent.keyDown(first, { key: 'ArrowRight' })).toBe(false);
+    expect(document.activeElement).toHaveAttribute('aria-label', expect.stringMatching(/^Mon 01:00/));
+  });
+
+  it('counts 25 columns, the row header and the 24 hours, in every row', () => {
+    show(FULL);
+    const grid = screen.getByRole('grid');
+    expect(grid).toHaveAttribute('aria-colcount', '25');
+    expect(grid).toHaveAttribute('aria-rowcount', '7');
+    for (const row of within(grid).getAllByRole('row')) {
+      expect(row.querySelectorAll('[role="rowheader"], [role="gridcell"]')).toHaveLength(25);
+    }
+  });
+
+  it('carries the metric on the card, so the grid and the legend share one accent', async () => {
+    const { user } = show(FULL);
+    const card = screen.getByRole('region', { name: 'Traffic load' });
+    expect(card).toHaveAttribute('data-metric', 'requests');
+    await user.click(screen.getByRole('radio', { name: 'Error rate' }));
+    expect(card).toHaveAttribute('data-metric', 'errors');
+  });
+
+  it('wraps the numbers table in a visually hidden block, so the table itself cannot widen the page', () => {
+    show(FULL);
+    const table = screen.getByRole('table', { name: 'Traffic load, numbers' });
+    expect(table.parentElement?.className).toMatch(/visuallyHidden/);
+    expect(table.className).not.toMatch(/visuallyHidden/);
+  });
+
+  it('keeps the reason a polite status region that is in the page and empty while there are numbers', () => {
+    const { unmount } = render(
+      <TrafficLoadCard history={{ available: false, reason: 'telemetry_disabled' }} draftRoutes={[]} route={undefined} onRouteChange={() => undefined} timeZone="UTC" />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('The traffic load needs telemetry.metrics_address in the configuration the gateway runs.');
+    unmount();
+    show(FULL);
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+  });
+
   it('shows a skeleton while the first answer is on its way, with no grid to read', () => {
     show(null);
     expect(screen.getByText('Loading the traffic load…')).toBeInTheDocument();
@@ -227,6 +299,35 @@ describe('TrafficLoadCard styles', () => {
   it('hides the numbers table visually without taking it out of the accessibility tree', () => {
     expect(css).toMatch(/\.visuallyHidden\s*\{[^}]*clip-path:\s*inset\(50%\)/);
     expect(css).not.toMatch(/\.visuallyHidden\s*\{[^}]*display:\s*none/);
+  });
+
+  it('declares the accent on the card for both metrics, not only on the grid, so the legend swatches get a fill', () => {
+    const rule = (selector: string) => {
+      const escaped = selector.replace(/[.[\]'=()]/g, '\\$&');
+      return new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css)?.[1] ?? '';
+    };
+    expect(rule('.card')).toMatch(/--accent:\s*var\(--color-primary\)/);
+    expect(rule(".card[data-metric='errors']")).toMatch(/--accent:\s*var\(--color-danger\)/);
+    expect(rule('.grid')).not.toContain('--accent');
+    expect(css).not.toMatch(/\.grid\[data-metric/);
+  });
+
+  it('hides with the standard visually hidden rule', () => {
+    const body = /\.visuallyHidden\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    for (const declaration of [
+      /position:\s*absolute/,
+      /width:\s*1px/,
+      /height:\s*1px/,
+      /overflow:\s*hidden/,
+      /clip:\s*rect\(0,\s*0,\s*0,\s*0\)/,
+      /clip-path:\s*inset\(50%\)/,
+      /white-space:\s*nowrap/,
+      /margin:\s*-1px/,
+      /border:\s*0/,
+      /padding:\s*0/,
+    ]) {
+      expect(body).toMatch(declaration);
+    }
   });
 
   it('draws the five steps and the empty step, keeps cells at least 14 px with a 3 px gap, and scrolls sideways', () => {
