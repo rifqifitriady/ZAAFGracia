@@ -82,6 +82,11 @@
       },
       "required": ["address"],
       "additionalProperties": false
+    },
+    "source": {
+      "enum": ["control-plane", "kubernetes"],
+      "default": "control-plane",
+      "description": "Who may publish to this node. A node accepts only snapshots whose revision.source_id starts with this value, on the stream and from its disk cache; any other snapshot is refused with SOURCE_KIND_MISMATCH. It is fixed for the life of the process. Use kubernetes for a node behind the Kubernetes controller."
     }
   },
   "required": ["apiVersion", "kind", "control_plane", "identity", "admin", "telemetry"],

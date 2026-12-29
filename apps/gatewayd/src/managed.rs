@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem, SecretBundle};
+use gateway_config::{CompileContext, CompiledConfig, Problem, SecretBundle};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
 use gateway_distribution::cache::{self, Cache};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
@@ -27,7 +27,8 @@ use gateway_distribution::paths::PathPolicy;
 use gateway_distribution::staleness::{MONITOR_TICK, Monitor, Persist, Persisted, Staleness};
 use gateway_distribution::status::Settings;
 use gateway_distribution::{
-    Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
+    Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, SourceKind,
+    VerifiedSnapshot,
 };
 use gateway_runtime::{
     AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
@@ -170,7 +171,7 @@ fn open_cache(bootstrap: &Bootstrap, node_id: &str) -> Result<Option<Arc<Cache>>
         SystemClock::shared(),
         events(),
     )
-    .map(|cache| Some(Arc::new(cache)))
+    .map(|cache| Some(Arc::new(cache.with_source(bootstrap.source))))
 }
 
 /// C3 spec §10.4 step 1: what the cache gives startup. The persisted last
@@ -354,7 +355,12 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
 /// values are ignored, with one `managed_field_ignored` warning each (C2
 /// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
-    let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
+    let context = match bootstrap.source {
+        SourceKind::ControlPlane => CompileContext::managed(),
+        SourceKind::Kubernetes => CompileContext::kubernetes(),
+    };
+    let (config, sha256) =
+        config_file::compile_bytes_in(bytes, &context).map_err(|error| error.problems)?;
     // First, cached or later: every snapshot comes through here, so the plugin
     // server sockets are confined for all of them (C4 spec §12, D9).
     let refused =
@@ -818,6 +824,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         },
         Arc::clone(&staleness),
     );
+    status.set_source_kind(bootstrap.source);
     register_metrics(telemetry.metrics(), &status);
     let admin = Arc::new(admin::AdminState::new(
         capability_names(),
@@ -1060,6 +1067,34 @@ mod tests {
         assert_eq!(loaded.config.listeners.len(), 1);
         assert_eq!(loaded.sha256.len(), 64);
         assert!(load_snapshot(&bootstrap(), b"{ nope").is_err());
+    }
+
+    #[test]
+    fn a_managed_node_lists_each_capability_once_and_both_managed_only_names() {
+        let mut names = capability_names();
+        for name in ["secret_bundle", "kubernetes_source"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let listed = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), listed, "a capability is listed twice");
+    }
+
+    #[test]
+    fn only_a_kubernetes_node_compiles_an_empty_route_table() {
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["backends"] = json!([]);
+        doc["spec"]["routes"] = json!([]);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(load_snapshot(&bootstrap(), &bytes).is_err());
+        let mut kubernetes = bootstrap_document();
+        kubernetes["source"] = json!("kubernetes");
+        let loaded = load_snapshot(&parse_bootstrap(kubernetes), &bytes).unwrap();
+        assert!(loaded.config.routes.is_empty());
     }
 
     #[test]

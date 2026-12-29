@@ -220,6 +220,39 @@ fn check_managed_validates_the_bootstrap_and_loads_the_identity() {
 }
 
 #[test]
+fn check_managed_accepts_a_known_source_and_names_the_pointer_of_an_unknown_one() {
+    for source in ["control-plane", "kubernetes"] {
+        let node = Node::new("source-ok", &["zaaf://node/edge-1"], 0o600, (0, 1));
+        node.edit(|doc| doc["source"] = json!(source));
+        let (code, body) = check_json(&node);
+        assert_eq!(code, Some(0), "{source}: {body}");
+    }
+    let node = Node::new("source-bad", &["zaaf://node/edge-1"], 0o600, (0, 1));
+    node.edit(|doc| doc["source"] = json!("cluster"));
+    let (code, body) = check_json(&node);
+    assert_eq!(code, Some(1), "{body}");
+    assert!(body.to_string().contains("/source"), "{body}");
+}
+
+#[test]
+fn a_node_with_the_kubernetes_source_says_so_in_its_status() {
+    let node = Node::new("kube", &["zaaf://node/edge-1"], 0o600, (0, 1));
+    node.edit(|doc| doc["source"] = json!("kubernetes"));
+    let notify_path = node.dir.join("notify.sock");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let _managed = start(&node, Some(&notify_path));
+    let mut buf = [0u8; 16];
+    let n = notify.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READY=1");
+    let (_, status) = request(&node.socket(), "GET", "/v1/status").unwrap();
+    assert_eq!(status["managed"]["source"], "kubernetes");
+    assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
+}
+
+#[test]
 fn bootstrap_problems_exit_3_when_unreadable_and_1_when_invalid() {
     let node = Node::new("boot", &["zaaf://node/edge-1"], 0o600, (0, 1));
     let missing = gatewayd(&[
@@ -361,11 +394,28 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
     assert_eq!(status["managed"]["state"], "waiting_for_snapshot");
     assert_eq!(status["managed"]["node_id"], "edge-1");
     assert_eq!(status["managed"]["identity"]["serial"], "7");
+    let mut names: Vec<String> = status["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap().to_string())
+        .collect();
+    let listed = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), listed, "a capability is listed twice");
+    assert_eq!(status["managed"]["source"], "control-plane");
     assert!(
         status["capabilities"]
             .as_array()
             .unwrap()
             .contains(&json!("secret_bundle"))
+    );
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("kubernetes_source"))
     );
     assert!(
         status["capabilities"]

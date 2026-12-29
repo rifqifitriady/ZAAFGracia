@@ -13,6 +13,7 @@ pub mod fence;
 pub mod identity;
 pub mod paths;
 mod redact;
+pub mod source;
 pub mod staleness;
 pub mod status;
 
@@ -25,4 +26,5 @@ pub mod proto {
 
 pub use client::{Apply, ApplyOutcome, ClientConfig, ClientHandle, EventLevel, Events};
 pub use envelope::{ApplyFailure, RevisionKey, VerifiedSnapshot};
+pub use source::SourceKind;
 pub use status::ManagedStatus;

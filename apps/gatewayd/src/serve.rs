@@ -59,7 +59,7 @@ pub(crate) const CAPABILITIES: [&str; 22] = [
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
 /// them.
-pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 2] = ["secret_bundle", "kubernetes_source"];
 
 /// Access log queue length; entries beyond it are dropped and counted.
 pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -1175,7 +1175,14 @@ mod tests {
         for name in MANAGED_ONLY_CAPABILITIES {
             assert!(!CAPABILITIES.contains(&name), "{name}");
         }
-        assert_eq!(MANAGED_ONLY_CAPABILITIES, ["secret_bundle"]);
+        for name in ["secret_bundle", "kubernetes_source"] {
+            assert!(MANAGED_ONLY_CAPABILITIES.contains(&name), "{name}");
+        }
+        let mut names = MANAGED_ONLY_CAPABILITIES.to_vec();
+        let listed = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), listed, "a capability is listed twice");
     }
 
     #[test]

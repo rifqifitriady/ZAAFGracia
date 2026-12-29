@@ -32,6 +32,7 @@ use crate::fence::{self, Fence, GENERATION_CONFLICT};
 use crate::identity::{self, Identity, now_ms};
 use crate::proto::configuration_service_client::ConfigurationServiceClient;
 use crate::proto::{self, ApplyStatus, control_message, node_message};
+use crate::source::SourceKind;
 use crate::staleness::Staleness;
 use crate::status::ManagedStatus;
 
@@ -179,6 +180,8 @@ pub struct Fencing {
     node_id: String,
     capabilities: Vec<String>,
     runtime_version: String,
+    /// Which source this node takes its configuration from.
+    source: SourceKind,
     floor: Option<RevisionKey>,
     serving: bool,
 }
@@ -243,9 +246,16 @@ impl Fencing {
             node_id: node_id.to_string(),
             capabilities,
             runtime_version: runtime_version.to_string(),
+            source: SourceKind::default(),
             floor: None,
             serving: false,
         }
+    }
+
+    /// The source the node is configured for (default: the control plane).
+    pub fn with_source(mut self, source: SourceKind) -> Self {
+        self.source = source;
+        self
     }
 
     /// Starts from the intact cache's revision (C3 spec §10.4 step 1): it
@@ -277,7 +287,7 @@ impl Fencing {
             .as_ref()
             .map(|r| r.snapshot_id.clone())
             .unwrap_or_default();
-        let verified = match envelope::verify(snapshot, &self.runtime_version) {
+        let verified = match envelope::verify_for(snapshot, &self.runtime_version, self.source) {
             Ok(verified) => verified,
             Err(errors) => {
                 return Step::Reply(result(
@@ -590,6 +600,7 @@ pub(crate) fn spawn_with(
                     config.capabilities.clone(),
                     &config.runtime_version,
                 )
+                .with_source(config.bootstrap.source)
                 .with_floor(startup.floor),
                 fallback: match startup.cached {
                     Some(snapshot) => Fallback::Waiting {
@@ -1676,6 +1687,28 @@ mod tests {
         assert_eq!(hello.active_revision.unwrap().epoch, "4");
     }
 
+    #[test]
+    fn a_node_nacks_a_snapshot_of_another_source_kind_and_applies_its_own() {
+        let (events, _) = events();
+        let kube = fencing().with_source(SourceKind::Kubernetes);
+        let nack = reply(kube.on_snapshot(snapshot(1, 1, b"{}"), &events));
+        assert_eq!(nack.status, ApplyStatus::Nack as i32);
+        assert_eq!(nack.errors[0].code, envelope::SOURCE_KIND_MISMATCH);
+        assert_eq!(nack.errors[0].pointer, "/revision/source_id");
+        assert!(kube.active().is_none() && kube.floor().is_none());
+        let mut own = snapshot(1, 1, b"{}");
+        own.revision.as_mut().unwrap().source_id = format!("kubernetes:{}", own.deployment_set_id);
+        let v = verified(kube.on_snapshot(own.clone(), &events));
+        assert_eq!(v.revision.source_id, own.revision.unwrap().source_id);
+        // A control-plane node refuses the same snapshot.
+        let cp = fencing();
+        let mut refused = snapshot(1, 1, b"{}");
+        refused.revision.as_mut().unwrap().source_id =
+            format!("kubernetes:{}", refused.deployment_set_id);
+        let nack = reply(cp.on_snapshot(refused, &events));
+        assert_eq!(nack.errors[0].code, envelope::SOURCE_KIND_MISMATCH);
+    }
+
     fn key_of(epoch: u64, generation: u64, payload: &[u8]) -> RevisionKey {
         verify_ok_at(epoch, generation, payload).revision
     }
@@ -1946,6 +1979,7 @@ mod tests {
             },
             allowed_roots: vec![],
             health_address: None,
+            source: SourceKind::default(),
         }
     }
 
