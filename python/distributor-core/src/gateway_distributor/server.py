@@ -351,9 +351,19 @@ async def _next(messages: AsyncIterator[pb.NodeMessage]) -> pb.NodeMessage:
     return await anext(messages)
 
 
+def _check_gate(d: DistributorCore) -> None:
+    """Raises `Close` when the host's gate is closed: a standby or an unhealthy source writes nothing, whether
+    the message is a heartbeat, a snapshot just offered, the one that waited for an answer, or a retry."""
+    if not d.gate.serving():
+        raise Close(grpc.StatusCode.UNAVAILABLE, "not_leader")
+    if not d.gate.healthy():
+        raise Close(grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
+
+
 async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
     """Sends `snapshot` now (returns its apply deadline), keeps it as the waiting one, or drops it
     for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
+    _check_gate(d)
     if not session.is_new(snapshot):
         await _release(d, session, snapshot)
         return None
@@ -441,6 +451,7 @@ async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot) -> 
 
 async def _send(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
     """Writes `snapshot` and returns its apply deadline; None when it was held back or cannot be built."""
+    _check_gate(d)
     if await _held(d, session, snapshot):
         return None
     failed: tuple[str, int] | None = None
@@ -537,11 +548,7 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
             if now >= idle_deadline:
                 raise Close(grpc.StatusCode.UNAVAILABLE, "heartbeat_timeout")
             if now >= next_beat:
-                # The gate is read at every heartbeat tick: a standby or an unhealthy source sends nothing.
-                if not d.gate.serving():
-                    raise Close(grpc.StatusCode.UNAVAILABLE, "not_leader")
-                if not d.gate.healthy():
-                    raise Close(grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
+                _check_gate(d)  # also read before every offer and every send, so a closed gate stops them at once
                 sequence += 1
                 await _write(context, pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence)))
                 next_beat = now + sessions.HEARTBEAT_SECONDS

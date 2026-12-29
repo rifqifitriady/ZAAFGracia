@@ -8,10 +8,11 @@ from collections.abc import Awaitable, Callable
 
 import grpc
 import pytest
-from support import SET_A, Node, hello, make_core
+from support import SET_A, Node, apply_result, eventually, hello, make_core
 
 from gateway_distributor import sessions
-from gateway_distributor.testing import ToggleGate
+from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
+from gateway_distributor.testing import MemoryView, ToggleGate, snapshot_of
 
 UNAVAILABLE = grpc.StatusCode.UNAVAILABLE
 
@@ -93,5 +94,70 @@ def test_the_first_heartbeat_comes_at_once_only_when_the_host_asks(monkeypatch: 
         node.send(hello("edge-1"))
         assert (await node.next(1.0)).heartbeat.sequence == 1
         await node.close()
+
+    run(scenario)
+
+
+def written_snapshots(node: Node) -> list[pb.Snapshot]:
+    """The snapshots the core wrote to the node so far."""
+    found: list[pb.Snapshot] = []
+    while not node.context.written.empty():
+        message = node.context.written.get_nowait()
+        if message.WhichOneof("payload") == "snapshot":
+            found.append(message.snapshot)
+    return found
+
+
+def test_an_offer_made_after_the_gate_closed_is_not_written() -> None:
+    async def scenario() -> None:
+        gate = ToggleGate()
+        core, _, registry, status = make_core(gate=gate)
+        registry.nodes["edge-1"] = SET_A
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        await eventually(lambda: "accepted" in status.names())
+        gate.set(healthy=False)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 1)))
+        assert await node.ended() == (UNAVAILABLE, "source_unhealthy")
+        assert written_snapshots(node) == []
+
+    run(scenario)
+
+
+def test_a_retry_after_the_gate_closed_is_not_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.1)
+
+    async def scenario() -> None:
+        gate = ToggleGate()
+        core, source, registry, status = make_core(gate=gate)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = MemoryView(SET_A, default=snapshot_of(SET_A, 1))
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        first = await node.next_snapshot()
+        node.send(apply_result(first, ack=False, codes=("RELOAD_BUSY",)))
+        await eventually(lambda: "result" in status.names())
+        gate.set(serving=False)  # the retry is due 0.1 s after the answer
+        assert await node.ended() == (UNAVAILABLE, "not_leader")
+        assert written_snapshots(node) == []
+
+    run(scenario)
+
+
+def test_the_snapshot_that_waited_for_an_answer_is_not_written_after_the_gate_closed() -> None:
+    async def scenario() -> None:
+        gate = ToggleGate()
+        core, source, registry, status = make_core(gate=gate)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = MemoryView(SET_A, default=snapshot_of(SET_A, 1))
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        first = await node.next_snapshot()
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))  # the first is in flight: this waits
+        await eventually(lambda: core.sessions.by_node["edge-1"].waiting is not None)
+        gate.set(healthy=False)
+        node.send(apply_result(first))
+        assert await node.ended() == (UNAVAILABLE, "source_unhealthy")
+        assert written_snapshots(node) == []
 
     run(scenario)
