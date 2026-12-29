@@ -305,6 +305,17 @@ impl<'a, C: FnMut() -> Duration> Run<'a, C> {
                 return Err(self.fail(Keyword::MaxLength));
             }
         }
+        if let Some(pattern) = &node.pattern {
+            // A string past the cap is a violation and is not searched: the cost of a search
+            // is bounded by the cap, and charged before it runs.
+            if text.len() > limits::MAX_PATTERN_INPUT_BYTES {
+                return Err(self.fail(Keyword::Pattern));
+            }
+            self.charge(1 + text.len() as u64 / 64)?;
+            if !pattern.is_match(text) {
+                return Err(self.fail(Keyword::Pattern));
+            }
+        }
         Ok(())
     }
 

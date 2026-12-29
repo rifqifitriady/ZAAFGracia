@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
 use crate::limits;
+use crate::pattern;
 use crate::pointer::{cut_to_segments, push_index, push_segment};
 use crate::problem::{Note, NoteCode, SchemaCode, SchemaProblem};
 use crate::text::sanitize_text;
@@ -54,6 +56,8 @@ pub(crate) struct SchemaNode {
     pub const_value: Option<Scalar>,
     pub min_length: Option<u64>,
     pub max_length: Option<u64>,
+    /// Compiled once, when the schema is. Matching is an unanchored search.
+    pub pattern: Option<Regex>,
     pub minimum: Option<f64>,
     pub maximum: Option<f64>,
     pub exclusive_minimum: Option<f64>,
@@ -179,7 +183,7 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
                 depth: metrics.depth,
                 ref_chain: metrics.chain,
                 refs: builder.refs,
-                patterns: 0,
+                patterns: builder.patterns,
                 ignored_annotations: builder.ignored,
             };
             let schema = CompiledSchema {
@@ -225,6 +229,8 @@ struct Builder {
     ref_sites: BTreeMap<NodeId, String>,
     /// `$ref` occurrences.
     refs: usize,
+    /// `pattern` keywords seen, compiled or not.
+    patterns: usize,
     /// Pointer of the keyword being processed.
     pointer: String,
 }
@@ -245,6 +251,7 @@ impl Builder {
             pending: Vec::new(),
             ref_sites: BTreeMap::new(),
             refs: 0,
+            patterns: 0,
             pointer: String::new(),
         }
     }
@@ -395,6 +402,7 @@ impl Builder {
             "const" => node.const_value = self.scalar(value),
             "minLength" => node.min_length = self.count(value),
             "maxLength" => node.max_length = self.count(value),
+            "pattern" => node.pattern = self.pattern(value),
             "minItems" => node.min_items = self.count(value),
             "maxItems" => node.max_items = self.count(value),
             "minProperties" => node.min_properties = self.count(value),
@@ -514,6 +522,47 @@ impl Builder {
             self.pointer.truncate(mark);
         }
         Some(out)
+    }
+
+    /// Compiles one `pattern` with the linear-time engine under the size limits. Look-around
+    /// and back-references do not exist in that engine and are reported as invalid patterns.
+    fn pattern(&mut self, value: &Value) -> Option<Regex> {
+        let Some(text) = value.as_str() else {
+            self.problem(SchemaCode::Invalid, None);
+            return None;
+        };
+        if text.len() > limits::MAX_PATTERN_BYTES {
+            self.problem(SchemaCode::LimitExceeded, Some("pattern"));
+            return None;
+        }
+        self.patterns += 1;
+        if self.patterns > limits::MAX_PATTERNS_PER_SCHEMA {
+            if self.patterns == limits::MAX_PATTERNS_PER_SCHEMA + 1 {
+                self.problem(SchemaCode::LimitExceeded, Some("patterns"));
+            }
+            return None;
+        }
+        let prepared = pattern::prepare(text);
+        let built = RegexBuilder::new(&prepared.text)
+            .size_limit(limits::REGEX_SIZE_LIMIT)
+            .dfa_size_limit(limits::REGEX_DFA_SIZE_LIMIT)
+            .build();
+        match built {
+            Ok(regex) => {
+                if prepared.unicode_wide {
+                    self.note(NoteCode::PatternUnicodeClass, "pattern", None);
+                }
+                Some(regex)
+            }
+            Err(regex::Error::CompiledTooBig(_)) => {
+                self.problem(SchemaCode::LimitExceeded, Some("pattern_size"));
+                None
+            }
+            Err(_) => {
+                self.problem(SchemaCode::PatternInvalid, Some("pattern"));
+                None
+            }
+        }
     }
 
     /// A non-negative integer (`5` or `5.0`).

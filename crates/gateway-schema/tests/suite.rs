@@ -17,8 +17,8 @@ use gateway_schema::{ValidateLimits, Verdict, compile};
 const KNOWN_DIFFERENCES: &[(&str, &str, &str, &str)] = &[];
 
 /// The run must not quietly shrink to nothing: how many groups and tests were really run.
-const MIN_GROUPS_RUN: usize = 115;
-const MIN_TESTS_RUN: usize = 374;
+const MIN_GROUPS_RUN: usize = 118;
+const MIN_TESTS_RUN: usize = 386;
 
 #[test]
 fn the_suite_agrees_with_the_validator_on_every_group_in_the_subset() {

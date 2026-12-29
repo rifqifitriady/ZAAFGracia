@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 /// The corpus must not shrink by accident. Raise it when cases are added.
-pub const MIN_CASES: usize = 133;
+pub const MIN_CASES: usize = 154;
 
 #[derive(Debug)]
 pub struct Group {

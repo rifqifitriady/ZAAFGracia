@@ -85,3 +85,17 @@ impl Default for ValidateLimits {
         }
     }
 }
+
+/// An upper estimate, in bytes, of the memory the compiled patterns of one configuration can
+/// hold when every pattern is at the size limit: per pattern, a forward and a reverse program of
+/// at most `REGEX_SIZE_LIMIT` each, and per thread that matches, a forward and a reverse lazy
+/// DFA cache of at most `REGEX_DFA_SIZE_LIMIT` each. It comes from the engine's documented
+/// limits, not from a measurement. Real patterns are far smaller (the usual e-mail pattern
+/// needs under 1 KiB), and two snapshots overlap while a reload is applied, so a caller that
+/// wants a bound for the process doubles the program part.
+pub const fn regex_memory_bound(patterns: usize, threads: usize) -> usize {
+    let per_thread = REGEX_DFA_SIZE_LIMIT
+        .saturating_mul(2)
+        .saturating_mul(threads);
+    patterns.saturating_mul((REGEX_SIZE_LIMIT * 2).saturating_add(per_thread))
+}

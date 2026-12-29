@@ -44,7 +44,10 @@ fn generated_schemas_against_hostile_instances_stay_inside_the_budget() {
     for seed in 0..600u64 {
         let mut rng = Rng::new(seed ^ 0xABCD);
         let schema = document(&mut rng);
-        let compiled = compile(&schema).unwrap();
+        // a random schema can pass a cap (more than 16 patterns); it is simply not a case here
+        let Ok(compiled) = compile(&schema) else {
+            continue;
+        };
         let hostile = [
             nested_arrays(150),
             nested_objects(150),

@@ -16,7 +16,7 @@
 # into failing by its own expectation. The sources are changed in place and restored from a copy
 # on exit, also on failure and on Ctrl-C; no git command is used. A test run that fails to
 # compile is reported as BROKEN, not as killed. It builds the crate once per mutation, so it takes
-# minutes; it is run by hand at the end of a slice and is not part of CI.
+# minutes; it is run by hand after a change to the crate and is not part of CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -90,8 +90,7 @@ limits=(
 )
 # Not mutated here: REGEX_DFA_SIZE_LIMIT only caps the memory of the lazy search cache, so no
 # test can observe it; tests/constants.rs pins its value. The defaults of ValidateLimits are
-# pinned by validate_budget.rs. A limit that no code uses yet (the pattern limits until `pattern`
-# is supported) is skipped.
+# pinned by validate_budget.rs. A limit that no code uses is skipped.
 for name in "${limits[@]}"; do
   reset_sources
   rewrite_limit "$name" '(usize::MAX / 2)'
@@ -145,6 +144,13 @@ mutations=(
   "compile.rs~~if l > u || (l == u && (*lower_exclusive || *upper_exclusive))~~if l > u || (l == u && false)"
   "compile.rs~~total.nodes = total.nodes.saturating_add(inner.nodes);~~total.nodes = total.nodes.max(inner.nodes);"
   "compile.rs~~chain: inner.chain.saturating_add(1),~~chain: inner.chain,"
+  "validate.rs~~self.charge(1 + text.len() as u64 / 64)?;~~self.charge(1)?;"
+  "validate.rs~~if !pattern.is_match(text) {~~if pattern.is_match(text) {"
+  "compile.rs~~Err(regex::Error::CompiledTooBig(_)) => {~~Err(regex::Error::CompiledTooBig(_)) if false => {"
+  "pattern.rs~~('d', _) => text.push_str(\"[0-9]\"),~~('d', _) => text.push_str(\"[0-8]\"),"
+  "pattern.rs~~('w', _) => text.push_str(\"[0-9A-Za-z_]\"),~~('w', _) => text.push_str(\"[0-9A-Za-z]\"),"
+  "pattern.rs~~('b', false) => text.push_str(~~('c', false) => text.push_str("
+  "pattern.rs~~'.' if !inside => {\n                unicode_wide = true;~~'.' if !inside => {\n                unicode_wide = false;"
 )
 for entry in "${mutations[@]}"; do
   file="${entry%%~~*}"

@@ -67,9 +67,6 @@ fn the_corpus_expects_every_keyword_at_least_once() {
         }
     }
     for keyword in Keyword::ALL {
-        if keyword == Keyword::Pattern {
-            continue; // `pattern` is not compiled yet; its cases arrive with it
-        }
         assert!(
             seen.contains(keyword.as_str()),
             "no case expects {keyword:?}"
@@ -113,6 +110,7 @@ fn the_corpus_uses_every_supported_keyword_in_some_schema() {
         "maximum",
         "exclusiveMinimum",
         "exclusiveMaximum",
+        "pattern",
         "allOf",
         "anyOf",
         "oneOf",

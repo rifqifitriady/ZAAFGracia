@@ -38,6 +38,10 @@ impl Rng {
 
 const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 const STRINGS: [&str; 8] = ["", "a", "b", "ab", "abc", "abcd", "é€", "\u{1F600}x"];
+/// Patterns whose meaning is the same in the `regex` crate and in ECMA 262.
+const PATTERNS: [&str; 9] = [
+    "^a", "b$", "^[ab]*$", "a.c", "^$", "\u{e9}", "^.$", "c|d", "^(ab)+$",
+];
 const TYPES: [&str; 7] = [
     "string", "number", "integer", "boolean", "object", "array", "null",
 ];
@@ -104,6 +108,9 @@ pub fn schema(rng: &mut Rng, depth: usize, defs: usize, first_def: usize) -> Val
     }
     if rng.chance(10) {
         map.insert("const".into(), scalar(rng));
+    }
+    if rng.chance(8) {
+        map.insert("pattern".into(), json!(rng.pick(&PATTERNS)));
     }
     for (key, one_in) in [
         ("minLength", 6),

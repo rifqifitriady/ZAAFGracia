@@ -18,6 +18,7 @@
 mod compile;
 mod keyword;
 pub mod limits;
+mod pattern;
 mod pointer;
 mod problem;
 mod text;
