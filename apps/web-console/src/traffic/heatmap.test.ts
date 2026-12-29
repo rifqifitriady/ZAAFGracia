@@ -109,6 +109,48 @@ describe('foldHeatmap', () => {
   it('uses `days` for the number of matching weeks', () => {
     expect(foldHeatmap([], 'UTC', 28).weeks).toBe(4);
   });
+
+  it('averages over exactly the last 35 days: the hour 35 days before the newest one is dropped', () => {
+    // The server window holds the hour 35 days back and the current hour, so one weekday-hour cell sees six Mondays.
+    const heat = foldHeatmap(
+      [
+        hour('2026-11-23T10:00:00Z', 1000, 50),
+        hour('2026-11-30T10:00:00Z', 100),
+        hour('2026-12-07T10:00:00Z', 100),
+        hour('2026-12-14T10:00:00Z', 100),
+        hour('2026-12-21T10:00:00Z', 100),
+        hour('2026-12-28T10:00:00Z', 100),
+      ],
+      'UTC',
+    );
+    expect(cell(heat, 0, 10)).toMatchObject({ days: 5, requests: 500, r5xx: 0, coveredSeconds: 5 * 3600, perHour: 100, errorRate: 0 });
+    expect(heat.weeks).toBe(5);
+    expect(heat.coveredDays).toBe(5);
+  });
+
+  it('keeps an hour that is just inside the 35 day window', () => {
+    const heat = foldHeatmap([hour('2026-11-23T11:00:00Z', 40), hour('2026-12-28T10:00:00Z', 60)], 'UTC');
+    expect(cell(heat, 0, 11)).toMatchObject({ days: 1, requests: 40 });
+    expect(cell(heat, 0, 10)).toMatchObject({ days: 1, requests: 60 });
+  });
+
+  it('never reports more matching days than weeks, even when a DST change fits six matching dates in the window', () => {
+    // Berlin springs forward on 2026-03-29, so Monday 10:00 local is 09:00Z on 23 March and 08:00Z on 27 April:
+    // 839 hours apart, which is inside the 840 hour window, and six Mondays share the cell.
+    const heat = foldHeatmap(
+      [
+        hour('2026-03-23T09:00:00Z', 10),
+        hour('2026-03-30T08:00:00Z', 10),
+        hour('2026-04-06T08:00:00Z', 10),
+        hour('2026-04-13T08:00:00Z', 10),
+        hour('2026-04-20T08:00:00Z', 10),
+        hour('2026-04-27T08:00:00Z', 10),
+      ],
+      'Europe/Berlin',
+    );
+    expect(cell(heat, 0, 10).days).toBeLessThanOrEqual(heat.weeks);
+    expect(cell(heat, 0, 10).days).toBe(5);
+  });
 });
 
 describe('colour steps', () => {

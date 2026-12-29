@@ -70,12 +70,17 @@ export interface Heatmap {
 /**
  * Folds the server's hours into 7 x 24 cells in the browser's time zone. Partial hours count for what they
  * covered, an hour without coverage counts for nothing (it is not a zero), and an empty cell is "no data".
+ * Only the newest `days` days count: the server's window also holds the hour `days` days back, which would put a
+ * sixth matching date in one cell.
  */
 export function foldHeatmap(hours: readonly TrafficHistoryHour[], timeZone: string, days = 35): Heatmap {
   const sums = Array.from({ length: 7 * 24 }, () => ({ requests: 0, r5xx: 0, covered: 0, dates: new Set<string>() }));
   const covered = new Set<string>();
+  let newest = -Infinity;
+  for (const entry of hours) if (entry.t_ms > newest) newest = entry.t_ms;
+  const oldestExcluded = newest - days * 86_400_000;
   for (const entry of hours) {
-    if (!(entry.covered_s > 0)) continue;
+    if (!(entry.covered_s > 0) || entry.t_ms <= oldestExcluded) continue;
     const parts = localParts(entry.t_ms, timeZone);
     const sum = sums[parts.weekday * 24 + parts.hour]!;
     sum.requests += entry.requests;
@@ -84,6 +89,7 @@ export function foldHeatmap(hours: readonly TrafficHistoryHour[], timeZone: stri
     sum.dates.add(parts.date);
     covered.add(parts.date);
   }
+  const weeks = days / 7;
   let maxPerHour = 0;
   const cells = WEEKDAYS.map((_, weekday) =>
     Array.from({ length: 24 }, (_unused, hour): HeatCell => {
@@ -96,13 +102,14 @@ export function foldHeatmap(hours: readonly TrafficHistoryHour[], timeZone: stri
         requests: sum.requests,
         r5xx: sum.r5xx,
         coveredSeconds: sum.covered,
-        days: sum.dates.size,
+        // A DST change can still fit one more matching date into the window; a cell never holds more than `weeks`.
+        days: Math.min(sum.dates.size, weeks),
         perHour,
         errorRate: sum.covered > 0 && sum.requests > 0 ? sum.r5xx / sum.requests : null,
       };
     }),
   );
-  return { cells, maxPerHour, coveredDays: covered.size, weeks: days / 7 };
+  return { cells, maxPerHour, coveredDays: covered.size, weeks };
 }
 
 export type Step = 0 | 1 | 2 | 3 | 4 | 5;
