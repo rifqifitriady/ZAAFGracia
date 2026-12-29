@@ -7,5 +7,6 @@ from __future__ import annotations
 # the same stream. They are gatewayd's managed apply outcomes `Busy`, `Timeout` and `NotReady`
 # (`apps/gatewayd/src/managed.rs`); every other code is permanent, `INTERNAL` and `SHUTTING_DOWN`
 # included. The control plane's `plan.classify` imports this set for its "do not halt" rule, so there
-# is one definition.
-TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"})
+# is one definition. `CREDENTIALS_PENDING` is the node's answer to a configuration that declares a key set it
+# does not hold yet: the host's lane sends the set, and the configuration is offered again.
+TEMPORARY_NACK_CODES = frozenset({"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "CREDENTIALS_PENDING"})

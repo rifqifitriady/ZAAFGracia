@@ -128,6 +128,17 @@ class Session:
     # The stream's handler task, and the status it is ending with once it ends (None while it runs).
     task: asyncio.Task[Any] | None = None
     closing: Close | None = None
+    # The host's lanes (`interfaces.LaneHost`): their per-stream state, which the core never reads, the snapshot
+    # that waits for them, and whether a ("lane", None) event is already queued.
+    lane_state: Any = None
+    deferred: SetSnapshot | None = None
+    lane_poked: bool = False
+
+    def poke_lane(self) -> None:
+        """Asks the stream's loop for a turn: a host's lane has something to do. Coalesces."""
+        if not self.lane_poked:
+            self.lane_poked = True
+            self.events.put_nowait(("lane", None))
 
     def reset_retry(self) -> None:
         """An ACK, a newer revision: no pending retry, and the next one waits the first delay again."""
@@ -139,6 +150,8 @@ class Session:
         revision is never sent again. A newer `current` reaches the stream as an offer."""
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
+        if self.deferred is not None and (current is None or self.deferred.key != current.key):
+            self.deferred = None  # a snapshot that waited for a host's lane is not the node's desired one any more
 
     def schedule_retry(self, snapshot: SetSnapshot, now: float) -> None:
         delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS

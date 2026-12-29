@@ -38,9 +38,9 @@ def test_what_a_node_lacks_is_its_missing_capabilities_or_the_format() -> None:
     assert sessions.missing_for(snapshot_of(SET, 1, required=()), pb.Hello()) == ["payload_format"]
 
 
-def test_the_temporary_codes_are_the_three_the_node_reports_for_a_busy_reload() -> None:
+def test_the_temporary_codes_are_those_the_node_reports_for_a_busy_reload_or_a_key_set_on_its_way() -> None:
     assert sessions.TEMPORARY_NACK_CODES is codes.TEMPORARY_NACK_CODES
-    assert codes.TEMPORARY_NACK_CODES == {"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"}
+    assert codes.TEMPORARY_NACK_CODES == {"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "CREDENTIALS_PENDING"}
 
 
 def test_the_retry_delay_doubles_to_a_ceiling_and_a_newer_snapshot_resets_it() -> None:

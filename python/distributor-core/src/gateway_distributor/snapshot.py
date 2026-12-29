@@ -66,6 +66,9 @@ class SetSnapshot:
     max_stale_seconds: int | None = None
     pins: Sequence[PinnedSecret] = ()
     source_prefix: str = DEFAULT_SOURCE_PREFIX
+    # Names of things a host's lanes must have delivered before this snapshot is sent (the control plane:
+    # the key sets the document declares). Opaque to the core, which only hands them to `LaneHost`.
+    needs: tuple[str, ...] = ()
 
     @property
     def snapshot_id(self) -> str:

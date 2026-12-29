@@ -12,7 +12,7 @@ from uuid import UUID
 import grpc
 from certs import node_certificate_pem
 
-from gateway_distributor.interfaces import AlwaysServing, SourceGate
+from gateway_distributor.interfaces import AlwaysServing, LaneHost, SourceGate
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.server import DistributorCore, ListenConfig, _connect
 from gateway_distributor.testing import MemoryRegistry, MemorySecrets, MemorySource, RecordingStatus
@@ -117,6 +117,7 @@ def make_core(
     status: RecordingStatus | None = None,
     gate: SourceGate | None = None,
     secrets: MemorySecrets | None = None,
+    lanes: LaneHost | None = None,
     immediate_heartbeat: bool = False,
 ) -> tuple[DistributorCore, MemorySource, MemoryRegistry, RecordingStatus]:
     source = source if source is not None else MemorySource()
@@ -130,6 +131,7 @@ def make_core(
         status=status,
         gate=gate if gate is not None else AlwaysServing(),
         secrets=secrets,
+        lanes=lanes,
         immediate_heartbeat=immediate_heartbeat,
     )
     return core, source, registry, status
