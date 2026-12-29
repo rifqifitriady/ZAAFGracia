@@ -3,6 +3,8 @@
 //! count implies, and zero spare bits in the last character, so one byte
 //! string has one spelling.
 
+use zeroize::Zeroizing;
+
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 /// Characters that encode `bytes` bytes.
@@ -35,7 +37,10 @@ pub fn decode(text: &str, len: usize) -> Option<Vec<u8>> {
     if text.len() != encoded_len(len) {
         return None;
     }
-    let mut out = Vec::with_capacity(len);
+    // The decoded bytes can be a secret. They are cleared when this function
+    // leaves by any path, so a refusal halfway through leaves no copy of a
+    // near-miss key; on success they move out, and the caller owns them.
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
     for &c in text.as_bytes() {
@@ -57,7 +62,7 @@ pub fn decode(text: &str, len: usize) -> Option<Vec<u8>> {
         return None;
     }
     debug_assert_eq!(out.len(), len);
-    Some(out)
+    Some(std::mem::take(&mut *out))
 }
 
 #[cfg(test)]

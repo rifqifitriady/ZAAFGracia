@@ -21,6 +21,8 @@ pub const MAX_KEY_VERSIONS: usize = 8;
 pub const MAX_CREDENTIALS_PER_CONSUMER: usize = 10;
 pub const MAX_SCOPES: usize = 8;
 pub const MAX_VALUE_BYTES: usize = 32;
+/// A verifier key is 32 random bytes.
+pub const VERIFIER_KEY_BYTES: usize = 32;
 pub const MAX_CLAIM_BYTES: usize = 512;
 /// The digest of a set, a corruption check and not an authenticator.
 pub type Digest = [u8; 32];
@@ -139,13 +141,17 @@ pub struct VerifierKey {
 }
 
 impl VerifierKey {
-    /// Consumes the raw key bytes: they are cleared before this returns. An
-    /// empty key is refused, on every path.
+    /// Consumes the raw key bytes: they are cleared before this returns, on
+    /// every path. Any length other than 32 bytes is refused.
     pub fn new(version: u32, mut raw: Vec<u8>) -> Result<Self, Nack> {
+        if raw.len() != VERIFIER_KEY_BYTES {
+            raw.zeroize();
+            return Err(Nack::SetInvalid("a verifier key is not 32 bytes"));
+        }
         let key = hmac_key(&raw);
         let sha256 = hash_of(&raw);
         raw.zeroize();
-        let pkey = key.ok_or(Nack::SetInvalid("a verifier key is empty"))?;
+        let pkey = key.ok_or(Nack::SetInvalid("a verifier key is unusable"))?;
         Ok(Self {
             version,
             pkey,
@@ -617,7 +623,7 @@ pub(crate) mod tests {
         // Nothing of the key, in any form, is in the printed key.
         let shown = format!(
             "{:?}",
-            VerifierKey::new(3, b"canary-verifier-key".to_vec()).unwrap()
+            VerifierKey::new(3, vec![0xC4; VERIFIER_KEY_BYTES]).unwrap()
         );
         assert_eq!(shown, "VerifierKey { version: 3, .. }");
     }
@@ -635,10 +641,15 @@ pub(crate) mod tests {
             crate::api_key::mac_with(a.hmac(), &id, &secret),
             crate::api_key::mac(&[7u8; 32], &id, &secret)
         );
-        // An empty key is refused, not a panic on a request.
-        assert!(matches!(
-            VerifierKey::new(1, Vec::new()),
-            Err(Nack::SetInvalid(_))
-        ));
+        // Only 32 bytes make a key: an empty, short or long one is refused.
+        for len in [0, 1, 31, 33, 64] {
+            assert!(
+                matches!(
+                    VerifierKey::new(1, vec![7u8; len]),
+                    Err(Nack::SetInvalid(_))
+                ),
+                "{len} bytes"
+            );
+        }
     }
 }

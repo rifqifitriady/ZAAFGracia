@@ -126,10 +126,14 @@ pub struct KeySetHandle {
     held: ArcSwapOption<Held>,
     /// Serialises the messages applied to this set. It is held across the
     /// `persist` callback, so it is the one lock of a set that may be held
-    /// while another lock is taken: the order is always `apply`, then the
-    /// registry map, then another set's `fence`. Nothing takes `apply` while
-    /// holding either of the others.
+    /// while another lock is taken: the order is always `apply`, then
+    /// `persist_gate`, then the registry map, then another set's `fence`.
+    /// Nothing takes `apply` while holding any of the others.
     apply: Mutex<()>,
+    /// Shared by every set of one registry. Held from just before `persist`
+    /// until the new fence is stored, so the fences a persist snapshots are
+    /// the latest of every set and the writes land in snapshot order.
+    persist_gate: Arc<Mutex<()>>,
     /// The last persisted fence. Locked only for a copy or a store, never
     /// across a call out, so any thread may take it under any other lock.
     fence: Mutex<Fence>,
@@ -152,11 +156,17 @@ impl std::fmt::Debug for KeySetHandle {
 }
 
 impl KeySetHandle {
+    #[cfg(test)]
     fn new(id: &str) -> Self {
+        Self::with_gate(id, Arc::default())
+    }
+
+    fn with_gate(id: &str, persist_gate: Arc<Mutex<()>>) -> Self {
         Self {
             id: id.to_string(),
             held: ArcSwapOption::empty(),
             apply: Mutex::new(()),
+            persist_gate,
             fence: Mutex::new(Fence::default()),
             fresh: AtomicU64::new(0),
             attached: AtomicBool::new(false),
@@ -258,7 +268,7 @@ impl KeySetHandle {
             (Some(c), Some(v)) => (v.hmac(), c.mac),
             _ => (dummy_key(), [0u8; 32]),
         };
-        let computed = api_key::mac_with(verifier_key, &key.lookup_id, &key.secret);
+        let computed = api_key::mac_with(verifier_key, &key.lookup_id, key.secret());
         let matches = memcmp::eq(&computed, &expected);
         let Some(credential) = credential.filter(|_| matches && verifier.is_some()) else {
             return Err(self.why_not(held, &key.lookup_id));
@@ -444,6 +454,10 @@ impl KeySetHandle {
         if next.tombstones.len() > 2 * crate::credential_set::MAX_CREDENTIALS {
             return Err(Nack::TooLarge);
         }
+        // The gate covers the write and the store of this set's fence: a
+        // persist of another set cannot snapshot the old fence of this one
+        // and land after it.
+        let gate = self.persist_gate.lock().unwrap_or_else(|e| e.into_inner());
         if !persist(&next) {
             return Err(Nack::NotReady);
         }
@@ -462,6 +476,7 @@ impl KeySetHandle {
         };
         let result = applied(&held, resurrected, false);
         *self.fence.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        drop(gate);
         self.held.store(Some(Arc::new(held)));
         self.touch(now);
         Ok(result)
@@ -481,6 +496,8 @@ fn applied(held: &Held, resurrected: usize, unchanged: bool) -> Applied {
 #[derive(Debug, Default)]
 pub struct CredentialRegistry {
     sets: Mutex<HashMap<String, Arc<KeySetHandle>>>,
+    /// The `persist_gate` of every handle.
+    persist_gate: Arc<Mutex<()>>,
 }
 
 impl CredentialRegistry {
@@ -490,9 +507,9 @@ impl CredentialRegistry {
 
     fn handle_inner(&self, id: &str, attach: bool) -> Arc<KeySetHandle> {
         let mut sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = sets
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(KeySetHandle::new(id)));
+        let handle = sets.entry(id.to_string()).or_insert_with(|| {
+            Arc::new(KeySetHandle::with_gate(id, Arc::clone(&self.persist_gate)))
+        });
         if attach {
             handle.attached.store(true, Ordering::Release);
         }
@@ -549,10 +566,12 @@ impl CredentialRegistry {
     }
 
     /// The fence of every key set, with `replacement` standing in for set
-    /// `id`. It is called from inside `persist`, with `id`'s apply lock held.
-    /// It reads the other sets' last persisted fences, which are never locked
-    /// across a call out, and never takes another set's apply lock, so two
-    /// sets persisting at once cannot wait for each other.
+    /// `id`. It is called from inside `persist`, with `id`'s apply lock and
+    /// the persist gate held (it takes neither). The gate makes the other
+    /// sets' last persisted fences the latest ones: no other set is between
+    /// its write and its store. They are never locked across a call out, and
+    /// no other set's apply lock is taken, so two sets persisting at once
+    /// cannot wait for each other.
     pub fn fences_with(&self, id: &str, replacement: &Fence) -> BTreeMap<String, Fence> {
         let sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         let unix = std::time::SystemTime::now()
@@ -956,6 +975,57 @@ mod tests {
         for _ in 0..2 {
             rx.recv_timeout(Duration::from_secs(20))
                 .expect("both sets finished: no lock-order deadlock");
+        }
+    }
+
+    /// What a persisted file holds after two sets were applied at once: the
+    /// last write must carry the latest fence of both, whatever the order the
+    /// two persists ran in.
+    #[test]
+    fn the_last_persisted_file_holds_the_latest_fence_of_every_set() {
+        const ROUNDS: u64 = 60;
+        let registry = Arc::new(CredentialRegistry::new());
+        let file: Arc<Mutex<BTreeMap<String, Fence>>> = Arc::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = ["alpha", "beta"]
+            .into_iter()
+            .map(|own| (own, registry.channel(own)))
+            .collect();
+        for (own, handle) in handles.clone() {
+            let registry = Arc::clone(&registry);
+            let file = Arc::clone(&file);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let now = Instant::now();
+                for generation in 1..=ROUNDS {
+                    let mut persist = |f: &Fence| {
+                        let all = registry.fences_with(own, f);
+                        // The write takes a moment, as a file write does.
+                        std::thread::sleep(Duration::from_micros(300));
+                        *file.lock().unwrap() = all;
+                        true
+                    };
+                    handle
+                        .apply_full(full(1, generation, live_set()), &mut persist, now)
+                        .unwrap();
+                }
+                tx.send(own).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("both sets finished");
+        }
+        let file = file.lock().unwrap();
+        for (own, handle) in &handles {
+            let held = handle.fence();
+            let written = file.get(*own).expect("the set is in the file");
+            assert_eq!(
+                (written.epoch, written.generation),
+                (held.epoch, held.generation),
+                "the file carries the latest fence of {own}"
+            );
+            assert_eq!(held.generation, ROUNDS);
         }
     }
 

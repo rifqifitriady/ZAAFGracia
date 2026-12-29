@@ -11,7 +11,7 @@ use std::fmt;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{PKey, Private};
 use openssl::sign::Signer;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::base32;
 
@@ -26,22 +26,19 @@ pub const LABEL: &[u8] = b"zaaf-api-key-v1";
 
 pub type LookupId = [u8; LOOKUP_BYTES];
 
-/// A key that passed the strict grammar. The secret is never printed and is
-/// cleared when the value is dropped.
+/// A key that passed the strict grammar. The secret is never printed, is
+/// reached only by reference, and is cleared when the value is dropped. A
+/// copy of it that a caller makes from the reference is the caller's to
+/// clear. Clearing is best effort: the compiler may leave a copy on the stack
+/// of `parse`, and OpenSSL keeps its own copy of a key it was given.
 pub struct ParsedKey {
     pub lookup_id: LookupId,
-    pub secret: [u8; SECRET_BYTES],
+    secret: Zeroizing<[u8; SECRET_BYTES]>,
 }
 
 impl ParsedKey {
-    fn clear(&mut self) {
-        self.secret.zeroize();
-    }
-}
-
-impl Drop for ParsedKey {
-    fn drop(&mut self) {
-        self.clear();
+    pub fn secret(&self) -> &[u8; SECRET_BYTES] {
+        &self.secret
     }
 }
 
@@ -70,7 +67,7 @@ pub fn parse(text: &str) -> Option<ParsedKey> {
     if decoded.len() != SECRET_BYTES {
         return None;
     }
-    let mut secret = [0u8; SECRET_BYTES];
+    let mut secret = Zeroizing::new([0u8; SECRET_BYTES]);
     secret.copy_from_slice(&decoded);
     Some(ParsedKey {
         lookup_id: id.try_into().ok()?,
@@ -144,7 +141,7 @@ pub(crate) mod tests {
         assert_eq!(text.len(), 73);
         let parsed = parse(&text).unwrap();
         assert_eq!(parsed.lookup_id, ID);
-        assert_eq!(parsed.secret, secret());
+        assert_eq!(parsed.secret(), &secret());
         assert_eq!(lookup_from_text(&lookup_text(&ID)).unwrap(), ID);
     }
 
@@ -203,7 +200,8 @@ pub(crate) mod tests {
                 "{name}"
             );
             let parsed = parse(case["key"].as_str().unwrap()).expect(name);
-            assert_eq!((parsed.lookup_id, parsed.secret), (id, secret), "{name}");
+            assert_eq!(parsed.lookup_id, id, "{name}");
+            assert_eq!(parsed.secret(), &secret, "{name}");
             assert_eq!(
                 mac(&key, &id, &secret).to_vec(),
                 unhex(case["mac_hex"].as_str().unwrap()),
@@ -239,13 +237,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn clearing_a_parsed_key_zeroes_its_secret_and_keeps_the_id() {
-        // `Drop` calls `clear`.
-        let mut key = parse(&format_key(&ID, &secret())).unwrap();
-        assert_eq!(key.secret, secret());
-        key.clear();
-        assert_eq!(key.secret, [0u8; SECRET_BYTES]);
-        assert_eq!(key.lookup_id, ID);
+    fn the_secret_is_reached_by_reference() {
+        let key = parse(&format_key(&ID, &secret())).unwrap();
+        let by_reference: &[u8; SECRET_BYTES] = key.secret();
+        assert_eq!(by_reference, &secret());
     }
 
     #[test]
