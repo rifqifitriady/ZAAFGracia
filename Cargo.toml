@@ -10,6 +10,8 @@ members = [
     "crates/gateway-telemetry",
     "tools/proto-gen",
 ]
+# A test tool with its own workspace and Cargo.lock; see its Cargo.toml.
+exclude = ["tools/schema-oracle"]
 resolver = "3"
 
 [workspace.package]

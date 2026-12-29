@@ -1,6 +1,6 @@
 //! A small deterministic generator of schemas and instances inside the subset, for the
-//! differential test and the hostile-input tests. No `rand` crate: a fixed seed must give the
-//! same cases on every machine and every run.
+//! differential test of `tools/schema-oracle` and the hostile-input tests. No `rand` crate: a
+//! fixed seed must give the same cases on every machine and every run.
 #![allow(dead_code)]
 
 use serde_json::{Map, Value, json};

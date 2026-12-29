@@ -1,4 +1,5 @@
-//! Loading of the corpus files, shared by the test files that run the corpus.
+//! Loading of the corpus files, shared by `corpus.rs` and `suite.rs` here and by the oracle crate
+//! (`tools/schema-oracle/tests/differential.rs`), which includes this file by path.
 #![allow(dead_code)]
 
 use std::fs;
@@ -48,11 +49,20 @@ fn expect(value: &Value) -> Expect {
     }
 }
 
+/// The `tests/corpus` folder of `gateway-schema`. The oracle crate includes this file by path
+/// and has no corpus of its own, so there it is found two folders up.
+fn corpus_root() -> PathBuf {
+    let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+    if own.is_dir() {
+        own
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/gateway-schema/tests/corpus")
+    }
+}
+
 /// Every `*.json` file of `tests/corpus/<dir>`, in file name order.
 pub fn load_groups(dir: &str) -> Vec<Group> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/corpus")
-        .join(dir);
+    let root = corpus_root().join(dir);
     let mut files: Vec<PathBuf> = fs::read_dir(&root)
         .unwrap_or_else(|e| panic!("{}: {e}", root.display()))
         .map(|entry| entry.unwrap().path())
@@ -144,7 +154,7 @@ fn json_files(dir: &PathBuf) -> Vec<PathBuf> {
 /// applies to draft 2020-12, and how many were left out because they are for other drafts. The
 /// file of an optional group is named `optional/<name>.json`.
 pub fn load_suite() -> (Vec<SuiteGroup>, usize) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/suite");
+    let root = corpus_root().join("suite");
     let files = json_files(&root)
         .into_iter()
         .map(|path| (String::new(), path))

@@ -8,7 +8,9 @@
 //!              { "description": "...", "instance": ..., "expect": { "keyword": "type", "pointer": "/a" } } ] }
 //! ```
 //!
-//! Every group must compile; every expectation must hold exactly.
+//! The same files feed the differential test against the reference library, which lives in a
+//! crate of its own (`tools/schema-oracle`). Every group must compile; every expectation must
+//! hold exactly.
 
 mod corpus_support;
 

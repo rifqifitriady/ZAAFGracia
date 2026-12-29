@@ -13,7 +13,7 @@ These files are unmodified copies of files from the JSON Schema Test Suite
   because they assume ECMA 262 regular expressions, which is what `pattern` follows here.
 - Use: `tests/suite.rs` runs every test case that applies to draft 2020-12 (the suite's
   `compatibility` field) and whose schema compiles in the subset; the others are skipped, and
-  the test prints how many were skipped and why. `tests/differential.rs` runs the same cases
+  the test prints how many were skipped and why. `tools/schema-oracle` runs the same cases
   against the reference library.
 - To update: fetch the same file names at a new commit, replace the files, change the commit
   above, and run the suite test; every disagreement is either a bug or goes into
