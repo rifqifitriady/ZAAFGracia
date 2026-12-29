@@ -120,7 +120,7 @@ describe('runtime provider', () => {
     expect(api.getRuntime).toHaveBeenCalledTimes(2);
   });
 
-  it('a fresh refresh waits for the request in flight and then asks again (Task 8 I1)', async () => {
+  it('a fresh refresh waits for the request in flight and then asks again', async () => {
     let release: (value: RuntimeResponse) => void = () => undefined;
     const api = fakeApi();
     const before = runtimeResponse({ flags: { ...runtimeResponse().runtime!.flags, drift: true } });
@@ -155,7 +155,7 @@ describe('runtime provider', () => {
     expect(current?.stale).toBe(true);
   });
 
-  it('turns stale exactly 15 s after the answer, not up to 5 s later (Task 8 M1)', async () => {
+  it('turns stale exactly 15 s after the answer, not up to 5 s later', async () => {
     const api = fakeApi();
     api.getRuntime.mockResolvedValue(runtimeResponse());
     const { wait } = setup(api);
@@ -166,7 +166,7 @@ describe('runtime provider', () => {
     expect(current?.stale).toBe(true);
   });
 
-  it('keeps the same answer object when a poll brings the same answer (Task 8 M4)', async () => {
+  it('keeps the same answer object when a poll brings the same answer', async () => {
     const api = fakeApi();
     api.getRuntime.mockImplementation(async () => runtimeResponse());
     const { wait } = setup(api);
@@ -177,7 +177,7 @@ describe('runtime provider', () => {
     expect(current).toBe(first);
   });
 
-  it('leaves no timer or listener behind when the provider unmounts (Task 8 M7)', async () => {
+  it('leaves no timer or listener behind when the provider unmounts', async () => {
     const api = fakeApi();
     api.getRuntime.mockResolvedValue(runtimeResponse({ restarted: true }));
     const removed = vi.spyOn(document, 'removeEventListener');
@@ -207,7 +207,7 @@ describe('runtime provider', () => {
     expect(current?.response).not.toBeNull();
   });
 
-  it('keeps a reported gatewayd restart for 15 s, then drops it (Task 5 D4)', async () => {
+  it('keeps a reported gatewayd restart for 15 s, then drops it', async () => {
     const api = fakeApi();
     api.getRuntime.mockResolvedValueOnce(runtimeResponse({ restarted: true })).mockResolvedValue(runtimeResponse());
     const { wait } = setup(api);
@@ -220,7 +220,7 @@ describe('runtime provider', () => {
     expect(current?.restarted).toBe(false);
   });
 
-  describe('when the applied revision moves outside this tab (final review I3)', () => {
+  describe('when the applied revision moves outside this tab', () => {
     const applied = (seq: number, sha = String(seq).repeat(64).slice(0, 64)) =>
       runtimeResponse({ applied: { seq, sha256: sha, status: 'ok', applied_at_ms: 1, history_id: null } });
 

@@ -140,7 +140,7 @@ fn read_pair(
     }
 }
 
-/// C3 (review L4): the certificate and CA files must have no group or
+/// The certificate and CA files must have no group or
 /// world write bit, checked on the open descriptor like the key's mode.
 fn not_writable_by_others(file: &File, pointer: &str) -> Result<(), IdentityError> {
     let mode = file

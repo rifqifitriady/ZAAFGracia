@@ -214,7 +214,7 @@ def test_one_global_and_one_set_override_per_subject(database: str) -> None:
                 conn.execute(insert, (scope,))
 
 
-# --- hardening that cannot be added after release (M5) -------------------------------------------
+# --- hardening that cannot be added after release -------------------------------------------
 
 
 def test_a_set_cannot_be_renamed_or_re_keyed(database: str) -> None:
@@ -243,7 +243,7 @@ def test_a_revision_sha_must_be_the_sha256_of_its_document(database: str) -> Non
         assert stored == (True,)
 
 
-# --- the test cluster (M6) -----------------------------------------------------------------------
+# --- the test cluster -----------------------------------------------------------------------
 
 
 def test_the_cluster_the_tests_start_has_no_tcp_listener(pg: PgServer) -> None:
@@ -259,7 +259,7 @@ def test_the_cluster_the_tests_start_has_no_tcp_listener(pg: PgServer) -> None:
     assert pg.admin_dsn.startswith("host=/")
 
 
-# --- constraints Tasks 5-8 rely on (M6) ----------------------------------------------------------
+# --- constraints on validations and the outbox ---------------------------------------------------
 
 
 def test_a_validation_is_per_set_sha_and_gatewayd_version(database: str) -> None:

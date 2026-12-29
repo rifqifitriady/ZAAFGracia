@@ -182,7 +182,7 @@ describe('console API client', () => {
     expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: OP4 });
   });
 
-  it('builds the activity query without URLSearchParams.size, which older browsers lack (Task 7 M4)', async () => {
+  it('builds the activity query without URLSearchParams.size, which older browsers lack', async () => {
     const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
     Object.defineProperty(URLSearchParams.prototype, 'size', { configurable: true, get: () => undefined });
     try {
@@ -210,7 +210,7 @@ describe('console API client', () => {
     expect(endsSession(new ApiError(401, 'unauthenticated', 'x', {}))).toBe(true);
   });
 
-  describe('request deadlines (Task 8 M2)', () => {
+  describe('request deadlines', () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
 
@@ -236,7 +236,7 @@ describe('console API client', () => {
       expect(signals[0]!.aborted).toBe(true);
     });
 
-    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome, Task 9 I1)', async () => {
+    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome)', async () => {
       const { fetchMock, signals } = hanging();
       const api = createHttpConsoleApi(fetchMock);
       const apply = api.apply(1, OP1).catch((e: unknown) => e);

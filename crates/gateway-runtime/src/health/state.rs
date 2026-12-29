@@ -167,7 +167,7 @@ pub struct EndpointState {
     health: CompiledHealth,
     version: AtomicU64,
     /// Mirror of the passive epoch, written under `inner` at each change,
-    /// so the request path reads it without the mutex (review m2).
+    /// so the request path reads it without the mutex.
     epoch: AtomicU64,
     inner: Mutex<Inner>,
     /// Closed when this state is dropped; the probe task waits on the

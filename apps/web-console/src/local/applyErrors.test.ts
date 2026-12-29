@@ -13,17 +13,17 @@ describe('applyErrorMessage', () => {
   it('names an unknown refusal code and that nothing was written', () => {
     expect(applyErrorMessage(api(409, 'something_new'))).toBe('The console refused the request (something_new). Nothing was written.');
   });
-  it('never says "Apply failed." when the outcome is unknown (Task 7 I1)', () => {
+  it('never says "Apply failed." when the outcome is unknown', () => {
     for (const error of [new NoAnswer(), api(504, 'http_error'), api(500, 'internal_error'), new Error('boom')]) {
       expect(applyErrorMessage(error)).toBe(strings.apply.outcomeUnknown);
     }
     expect(strings.apply.outcomeUnknown).not.toMatch(/failed/i);
   });
-  it('shows the wait of a password lockout and the bind-mount refusal (Task 7 I2)', () => {
+  it('shows the wait of a password lockout and the bind-mount refusal', () => {
     expect(applyErrorMessage(new ApiError(429, 'login_locked', 'x', {}, 30))).toBe('Too many failed attempts. Try again in 30 seconds.');
     expect(applyErrorMessage(api(409, 'live_file_bind_mounted'))).toBe(strings.apply.errors.live_file_bind_mounted);
   });
-  it('does not read codes off the object prototype (Task 7 M3)', () => {
+  it('does not read codes off the object prototype', () => {
     expect(applyErrorMessage(api(409, 'constructor'))).toBe('The console refused the request (constructor). Nothing was written.');
     expect(applyErrorMessage(api(409, 'toString'))).toBe('The console refused the request (toString). Nothing was written.');
   });
@@ -33,7 +33,7 @@ describe('applyErrorMessage', () => {
 });
 
 describe('adoptErrorMessage', () => {
-  it('reports a lost answer as an unknown outcome, not a refusal (Task 7 I1)', () => {
+  it('reports a lost answer as an unknown outcome, not a refusal', () => {
     expect(adoptErrorMessage(new NoAnswer())).toBe(strings.apply.outcomeUnknown);
     expect(adoptErrorMessage(api(502, 'http_error'))).toBe(strings.apply.outcomeUnknown);
   });

@@ -44,7 +44,7 @@ export function runtimeResponse(
   };
 }
 
-/** The real response shape (Task 11 report, fix wave): backends carry a separate `ratio_error`. */
+/** The real response shape: backends carry a separate `ratio_error`. */
 export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
   return {
     available: true,

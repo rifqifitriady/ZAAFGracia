@@ -116,7 +116,7 @@ Contrast of white text on each KPI fill, computed from the token values (WCAG re
 - **Validate and Explain in example mode** share one visible reason, "Requires local console (U2)", which is each button's accessible description. Apply keeps its own, "Requires runtime apply (U3)".
 - **Find in draft** is new. It searches IDs, hostnames, paths, endpoint addresses and policy kinds in the draft and opens the route, upstream or policy. It reads only the draft that is already loaded.
 
-## 8. Verification (13 December 2026, after the review fixes and the follow-up)
+## 8. Verification (13 December 2026, after the late fixes and the follow-up)
 
 Checked here, on the final commit:
 
@@ -129,7 +129,7 @@ Checked here, on the final commit:
 - Contrast: computed from the token values, listed in §2. White text on the inverted method chip: 4.70:1. Traffic map nodes: white on `sidebar-bottom` 14.27:1, `sidebar-muted` on it 8.95:1; edges and edge labels in `muted` on white 6.32:1.
 - DT Flow is the computed UI font when installed (existing font test).
 
-Review fixes folded in (final review of `a6f7630`): the draft bar wraps by its own width; KPI cards lay out by their own width (container query, stacked below 200 px); the overflow clip is gone; control boundaries use `control-border`; the overview panels and list filters have tests. Backlog items done: Find in draft is lazy-loaded; the routes table region is "API Routes table"; dead styles and strings removed; masks use `black`; ExplainPage re-indented; filters render no empty list.
+Late fixes folded in (on top of `a6f7630`): the draft bar wraps by its own width; KPI cards lay out by their own width (container query, stacked below 200 px); the overflow clip is gone; control boundaries use `control-border`; the overview panels and list filters have tests. Backlog items done: Find in draft is lazy-loaded; the routes table region is "API Routes table"; dead styles and strings removed; masks use `black`; ExplainPage re-indented; filters render no empty list.
 
 Not verified here: Safari and Firefox (`mask`, `:has()`, container queries, SVG `paint-order`), a physical phone, real screen readers, Windows scrollbars (a classic scrollbar in a long sidebar can leave a small gap by the active tab), print.
 

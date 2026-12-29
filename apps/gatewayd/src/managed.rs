@@ -495,7 +495,7 @@ struct FirstSnapshot {
 /// Compiles snapshot bytes (`load_snapshot`; a stand-in in tests).
 type Load = fn(&Bootstrap, &[u8]) -> Result<Loaded, Vec<Problem>>;
 
-/// The thread that prepares a first snapshot (C3 spec §10.5, review N-2).
+/// The thread that prepares a first snapshot (C3 spec §10.5).
 pub(crate) const FIRST_PREPARE_THREAD: &str = "first-prepare";
 
 struct ManagedApply {
@@ -1651,7 +1651,7 @@ mod tests {
         Staleness::new(SystemClock::shared(), Box::new(|_| {}))
     }
 
-    /// Task 8's three-valued `Persist`: nothing to write is `Skipped` (the
+    /// The three-valued `Persist`: nothing to write is `Skipped` (the
     /// next tick tries again), never `Failed` (which would hold the first
     /// write after serving starts off for 60 s, C3 spec §10.2).
     #[test]
@@ -2044,7 +2044,7 @@ mod tests {
     /// waits for the `acked` signal (fired by hand here), and a stop that
     /// races the hand-over is a NACK. The readiness thread firing `acked`
     /// and `early_stop` reaching `run_args` need a real control plane and
-    /// are covered by the Task 12 end-to-end tests.
+    /// are covered by the end-to-end tests.
     #[test]
     fn the_first_snapshot_is_handed_over_and_its_ack_waits_for_the_signal() {
         let out = run_child("managed::tests::hand_over_child");
