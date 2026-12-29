@@ -69,9 +69,10 @@ pub struct Snapshot {
     pub deployment_set_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub revision: ::core::option::Option<Revision>,
-    /// gateway.example.org/v1alpha1+json: native canonical configuration bytes
-    /// (used since C2). gateway.runtime/v1alpha1+json stays reserved for the
-    /// runtime IR (K1).
+    /// gateway.example.org/v1alpha1+json: native canonical configuration bytes,
+    /// sent by the control plane (since C2) and by the Kubernetes controller.
+    /// gateway.runtime/v1alpha1+json stays reserved for the runtime IR, which a
+    /// later Kubernetes slice may adopt.
     #[prost(string, tag = "3")]
     pub payload_format: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "4")]
@@ -86,9 +87,11 @@ pub struct Snapshot {
     pub secrets: ::prost::alloc::vec::Vec<SecretMaterial>,
     /// Staleness limit of this revision, stored with it at publish time and
     /// outside payload_sha256. 0 (the default): no limit, a disconnected node
-    /// keeps serving its active config. N > 0 (at least 1800): N seconds after
-    /// the last message the node received from the control plane, it answers
-    /// 503 config_stale and reports not ready, until a message arrives.
+    /// keeps serving its active config. N > 0: N seconds after the last message
+    /// the node received from its source, it answers 503 config_stale and
+    /// reports not ready, until a message arrives. The control plane sends at
+    /// least 1800; the Kubernetes controller sends 30 to 3600 (its source lease).
+    /// The node accepts any N > 0.
     #[prost(uint64, tag = "7")]
     pub max_stale_seconds: u64,
     #[prost(string, tag = "8")]

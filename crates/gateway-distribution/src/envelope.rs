@@ -884,6 +884,18 @@ pub(crate) mod tests {
         );
     }
 
+    /// The Kubernetes controller sends 30 to 3600 seconds; only the control
+    /// plane keeps a floor of 1800, and that floor is its own, not the node's.
+    #[test]
+    fn a_short_staleness_limit_is_accepted_by_the_node() {
+        for seconds in [1, 30, 3600] {
+            let mut s = kubernetes_snapshot(1, 1);
+            s.max_stale_seconds = seconds;
+            let verified = verify_for(s, "0.2.0", SourceKind::Kubernetes).unwrap();
+            assert_eq!(verified.max_stale_seconds, seconds);
+        }
+    }
+
     #[test]
     fn minimum_runtime_version_compares_numerically() {
         let mut s = snapshot(1, 1, b"{}");

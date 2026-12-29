@@ -51,9 +51,10 @@ message Revision {
 message Snapshot {
   string deployment_set_id = 1;
   Revision revision = 2;
-  // gateway.example.org/v1alpha1+json: native canonical configuration bytes
-  // (used since C2). gateway.runtime/v1alpha1+json stays reserved for the
-  // runtime IR (K1).
+  // gateway.example.org/v1alpha1+json: native canonical configuration bytes,
+  // sent by the control plane (since C2) and by the Kubernetes controller.
+  // gateway.runtime/v1alpha1+json stays reserved for the runtime IR, which a
+  // later Kubernetes slice may adopt.
   string payload_format = 3;
   bytes runtime_config_json = 4;
   repeated string required_capabilities = 5;
@@ -64,9 +65,11 @@ message Snapshot {
   repeated SecretMaterial secrets = 6;
   // Staleness limit of this revision, stored with it at publish time and
   // outside payload_sha256. 0 (the default): no limit, a disconnected node
-  // keeps serving its active config. N > 0 (at least 1800): N seconds after
-  // the last message the node received from the control plane, it answers
-  // 503 config_stale and reports not ready, until a message arrives.
+  // keeps serving its active config. N > 0: N seconds after the last message
+  // the node received from its source, it answers 503 config_stale and
+  // reports not ready, until a message arrives. The control plane sends at
+  // least 1800; the Kubernetes controller sends 30 to 3600 (its source lease).
+  // The node accepts any N > 0.
   uint64 max_stale_seconds = 7;
   string minimum_runtime_version = 8;
   // SHA-256 over the lines "<secret_id> <version> <sha256 hex>\n" of the
