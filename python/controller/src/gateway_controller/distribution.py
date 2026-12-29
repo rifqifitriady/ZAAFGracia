@@ -12,6 +12,10 @@ Two rules in this file are about what a node must never receive:
   synchronous step that closes the streams. The core re-reads its gate only at accept time and at
   each heartbeat tick, so without `halt` a snapshot offered between two ticks would still go out
   from a replica that no longer leads.
+* A view belongs to the leader term in which it was installed. `install` refuses to store while the
+  replica does not serve, and a reconcile pass that started in an earlier term (it read `term` before
+  its first await) is refused when it finishes, so a late pass can never put an old term's snapshot
+  where the next term would serve it. `forget_view` ends the term.
 * The ACK state is only what nodes reported: `Programmed` is never derived from a snapshot having
   been built or sent.
 """
@@ -39,6 +43,7 @@ from gateway_controller.metrics import APPLY_CODES, ControllerMetrics
 from gateway_controller.ownership import Overflow, PodAuthorization
 from gateway_controller.settings import Settings
 from gateway_controller.tls_secrets import HeldPin
+from gateway_controller.validate import CODE_RE, MAX_ERRORS
 
 SOURCE_PREFIX = "kubernetes"
 LEASE_FRESH_SECONDS = 15.0  # design 11.3: the Lease was renewed within this
@@ -46,6 +51,8 @@ INFORMER_GRACE_SECONDS = 15.0  # an informer may be unsynced this long (a quick 
 ACK_GRACE_SECONDS = 30.0  # design 12: after a leader change the conditions are left alone while nodes report
 STALE_CODES = frozenset({"EPOCH_STALE", "GENERATION_STALE", "GENERATION_CONFLICT"})
 RESTART_REQUIRED = "RESTART_REQUIRED"
+MAX_NACK_CODES = MAX_ERRORS  # distinct codes kept from one NACK; the same bound as the node check's findings
+UNKNOWN_CODE = "UNKNOWN"  # what a code outside `validate.CODE_RE` (or one dropped by the count cap) becomes
 
 
 # -- source health ------------------------------------------------------------------------------------
@@ -102,6 +109,23 @@ class Nack:
     @property
     def restart_required(self) -> bool:
         return RESTART_REQUIRED in self.codes
+
+
+def bounded_codes(codes: Iterable[str]) -> tuple[str, ...]:
+    """The error codes of a node's NACK, bounded before they are stored or reach a status message. A node
+    chooses these strings, so each must match `validate.CODE_RE` (an upper-case word of at most 64
+    characters) or it becomes `UNKNOWN`; duplicates are merged; at most `MAX_NACK_CODES` are kept, and a
+    NACK with more distinct codes ends in `UNKNOWN`, so the dropped codes are never taken for temporary."""
+    kept: list[str] = []
+    for raw in codes:
+        code = raw if CODE_RE.fullmatch(raw) else UNKNOWN_CODE
+        if code in kept:
+            continue
+        if len(kept) == MAX_NACK_CODES:
+            kept[-1] = UNKNOWN_CODE  # no scan of the rest: one more distinct code is all it takes
+            break
+        kept.append(code)
+    return tuple(dict.fromkeys(kept))
 
 
 @dataclass
@@ -168,6 +192,13 @@ class Distribution:
         self._views: dict[UUID, ServedView] = {}
         self._nodes: dict[str, NodeState] = {}
         self._led_since: float | None = None
+        self._term = 0
+
+    @property
+    def term(self) -> int:
+        """The leader term; `forget_view` ends it. A reconcile pass reads it before its first await and
+        hands it to `install`, which refuses a snapshot built in an earlier term."""
+        return self._term
 
     # -- SourceGate -----------------------------------------------------------------------------------------
 
@@ -194,9 +225,18 @@ class Distribution:
 
     # -- what the controller does with the core --------------------------------------------------------------------------
 
-    def install(self, snapshot: SetSnapshot) -> bool:
+    def install(self, snapshot: SetSnapshot, *, term: int | None = None) -> bool:
         """Makes `snapshot` the set's current one and offers it to the open streams. Nothing is offered
-        unless this replica leads and the source is healthy; returns whether it was offered."""
+        unless this replica leads and the source is healthy; returns whether it was offered.
+
+        A view is kept only by a replica that serves, and only in the term it was built in: while the
+        Lease is not held or the ledger is not loaded, and when `term` (as read before the pass began)
+        is no longer the current term, the snapshot is refused and not stored, so the next term never
+        starts from an old one. An unhealthy source still stores it (the same term, taken from the
+        informers again when it recovers) but offers nothing."""
+        if not self.serving() or (term is not None and term != self._term):
+            log("snapshot_refused", level="warn", set_id=snapshot.set_id, epoch=snapshot.epoch, generation=snapshot.generation)
+            return False
         previous = self._views.get(snapshot.set_id)
         view = ServedView(snapshot.set_id, snapshot)
         self._views[snapshot.set_id] = view
@@ -229,8 +269,10 @@ class Distribution:
         self.sessions.close_all(grpc.StatusCode.UNAVAILABLE, code)
 
     def forget_view(self) -> None:
-        """A replica that stops leading drops its views: a later leader term rebuilds them from the
-        informers and the ledger."""
+        """A replica that stops leading drops its views and ends the term: a later leader term rebuilds
+        them from the informers and the ledger, and a pass of this term that is still running is refused
+        by `install`. Call `halt` first, so no open stream outlives the views."""
+        self._term += 1
         self._views.clear()
         self._nodes.clear()
         self._led_since = None
@@ -302,7 +344,7 @@ class Distribution:
         state = self._state_of(session)
         if state is None:
             return
-        codes = tuple(error.code for error in result.errors)
+        codes = bounded_codes(error.code for error in result.errors)
         ack = result.status == pb.APPLY_STATUS_ACK
         first = codes[0] if codes else "none"
         self._metrics.apply_results.inc(status="ack" if ack else "nack", code=first if first in APPLY_CODES else "OTHER")

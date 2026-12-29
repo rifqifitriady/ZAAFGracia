@@ -14,6 +14,7 @@ import grpc
 import pytest
 from gateway_distributor import PAYLOAD_FORMAT
 from gateway_distributor.digest import secrets_sha256
+from gateway_distributor.errors import SourceError
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 from gateway_distributor.snapshot import SecretOpenError, SetSnapshot
@@ -22,8 +23,11 @@ from test_ledger import HASH_A, NS, Rig as LedgerRig
 
 from gateway_controller.distribution import (
     ACK_GRACE_SECONDS,
+    MAX_NACK_CODES,
+    UNKNOWN_CODE,
     Distribution,
     Nack,
+    bounded_codes,
     make_core,
     source_reasons,
 )
@@ -31,6 +35,7 @@ from gateway_controller.ledger import Revision, Want
 from gateway_controller.ownership import PodAuthorization, PodLookup, set_id_for
 from gateway_controller.settings import parse_settings
 from gateway_controller.tls_secrets import HeldPin, HeldRef
+from gateway_controller.validate import CODE_RE
 
 LABELS = {"app": "public-dp"}
 SET = set_id_for("test-eu1", NS, "public")
@@ -528,6 +533,293 @@ def test_the_ack_grace_is_thirty_seconds_after_the_replica_started_leading(tmp_p
             assert not h.dist.in_grace()
             h.dist.forget_view()
             assert not h.dist.in_grace()
+
+    run(scenario())
+
+
+async def nothing_arrives(node: Node, seconds: float = 0.4) -> None:
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(node.snapshot(), seconds)
+
+
+def test_a_snapshot_installed_after_the_lease_was_lost_is_not_served_in_the_next_term(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            assert h.dist.install(snapshot(1))
+            h.leader = False
+            h.dist.halt("not_leader")
+            h.dist.forget_view()
+            assert not h.dist.install(snapshot(2))  # a reconcile pass that finishes after the Lease is gone
+            assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
+            h.leader = True  # the same replica leads again
+            h.dist.start_leading()
+            assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
+            node = h.node("public-dp-0")
+            node.hello()
+            await nothing_arrives(node)  # no old snapshot is served before the new term builds its own
+            await node.close()
+
+    run(scenario())
+
+
+def test_a_snapshot_installed_while_the_ledger_is_not_loaded_is_not_stored(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.ledger.loaded = False
+            assert not h.dist.install(snapshot(1))
+            h.ledger.loaded = True
+            assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
+
+    run(scenario())
+
+
+def test_a_pass_that_began_in_an_earlier_term_is_refused_even_when_the_lease_is_back(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            began = h.dist.term
+            h.dist.halt("not_leader")
+            h.dist.forget_view()  # the term ends; the Lease is regained before the pass finishes
+            assert h.dist.term != began
+            assert not h.dist.install(snapshot(1), term=began)
+            assert h.dist.installed(SET) is None
+            assert h.dist.install(snapshot(1), term=h.dist.term)  # a pass of the new term is accepted
+            assert h.dist.installed(SET) is not None
+
+    run(scenario())
+
+
+def test_a_reconcile_pass_in_flight_while_the_lease_is_lost_and_regained_leaves_no_view(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            resume = asyncio.Event()
+            started = asyncio.Event()
+            outcome: list[bool] = []
+
+            async def reconcile_pass() -> None:
+                began = h.dist.term  # read before the first await, as the service does
+                started.set()
+                await resume.wait()  # the ledger allocation or a Secret read
+                outcome.append(h.dist.install(snapshot(7), term=began))
+
+            task = asyncio.create_task(reconcile_pass())
+            await started.wait()
+            h.leader = False  # the Lease is lost while the pass waits
+            h.dist.halt("not_leader")
+            h.dist.forget_view()
+            await asyncio.sleep(0)
+            h.leader = True  # and regained before the pass resumes
+            h.dist.start_leading()
+            resume.set()
+            await task
+            assert outcome == [False]
+            assert h.dist.installed(SET) is None and await h.dist.current(SET) is None
+            node = h.node("public-dp-0")
+            node.hello()
+            await nothing_arrives(node)
+            await node.close()
+
+    run(scenario())
+
+
+def test_a_reconcile_pass_in_flight_while_the_lease_is_lost_is_refused_without_a_term(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            resume = asyncio.Event()
+            outcome: list[bool] = []
+
+            async def reconcile_pass() -> None:
+                await resume.wait()
+                outcome.append(h.dist.install(snapshot(7)))
+
+            task = asyncio.create_task(reconcile_pass())
+            await asyncio.sleep(0)
+            h.leader = False
+            h.dist.halt("not_leader")
+            h.dist.forget_view()
+            resume.set()
+            await task
+            assert outcome == [False] and h.dist.installed(SET) is None
+            h.leader = True
+            assert await h.dist.current(SET) is None
+
+    run(scenario())
+
+
+def test_a_halt_while_a_pass_is_in_flight_does_not_make_the_pass_send_to_the_closed_streams(tmp_path: Path) -> None:
+    """A halt or a gate change inside one term: the pass still stores its view (the term is the same), but a
+    stream that `halt` closed is not offered anything, and the next stream gets the view only through the gate."""
+
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            h.dist.install(snapshot(1))
+            node = h.node("public-dp-0")
+            node.hello()
+            first = await node.snapshot()
+            node.ack(first)
+            await eventually(lambda: h.dist.report(SET).current == 1)
+            resume = asyncio.Event()
+            outcome: list[bool] = []
+
+            async def reconcile_pass() -> None:
+                began = h.dist.term
+                await resume.wait()
+                outcome.append(h.dist.install(snapshot(2), term=began))
+
+            task = asyncio.create_task(reconcile_pass())
+            await asyncio.sleep(0)
+            h.reasons = ["ledger_unavailable"]  # the source turns unhealthy while the pass waits
+            h.dist.halt("source_unhealthy")
+            resume.set()
+            await task
+            assert outcome == [False]  # stored for this term but not offered
+            seen, ended = await node.until_end()
+            assert seen == [] and ended == (grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
+            h.reasons = []
+            assert (await h.dist.current(SET)) is not None  # the healthy source serves it again
+            await node.close()
+
+    run(scenario())
+
+
+# -- what a node's NACK may put into memory and into status text --------------------------------------------------
+
+
+def nack_errors(*codes: str) -> list[Any]:
+    return [SimpleNamespace(code=code) for code in codes]
+
+
+def test_bounded_codes_keep_known_codes_in_order_and_merge_duplicates() -> None:
+    assert bounded_codes(["TLS_INVALID", "RELOAD_BUSY", "TLS_INVALID"]) == ("TLS_INVALID", "RELOAD_BUSY")
+    assert bounded_codes([]) == ()
+
+
+def test_too_many_distinct_codes_are_cut_and_the_cut_is_not_taken_for_temporary() -> None:
+    many = [f"CODE_{i}" for i in range(1000)]
+    kept = bounded_codes(many)
+    assert len(kept) == MAX_NACK_CODES and kept[-1] == UNKNOWN_CODE and kept[0] == "CODE_0"
+    # temporary codes first and a permanent one behind a flood of them: the result still counts as permanent
+    flood = ["RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY"] + [f"T_{i}" for i in range(50)] + ["TLS_INVALID"]
+    assert Nack(1, 1, bounded_codes(flood)).permanent
+    assert len(bounded_codes(["RELOAD_BUSY"] * 100_000)) == 1
+
+
+def test_an_over_long_code_and_unsafe_characters_become_unknown() -> None:
+    assert bounded_codes(["A" * 64]) == ("A" * 64,)
+    assert bounded_codes(["A" * 65]) == (UNKNOWN_CODE,)
+    assert bounded_codes(["A" * 200_000]) == (UNKNOWN_CODE,)
+    unsafe = ["tls_invalid", "TLS INVALID", "TLS_INVALID\n", "\nTLS_INVALID", "TLS\x1b[31m", "TLS\x00", "TLS\u202e", "{{secret}}", "", "1ABC", "ÄBC", "A\r\nB: injected"]
+    for code in unsafe:
+        assert bounded_codes([code]) == (UNKNOWN_CODE,), repr(code)
+    assert all(CODE_RE.fullmatch(code) for code in bounded_codes(unsafe + ["RELOAD_BUSY"]))
+
+
+def test_a_node_that_floods_nack_codes_leaves_only_a_few_safe_ones_in_the_report_and_the_metrics(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            entry = await h.ledger.allocate(SET, Want(NS, "public", "u", HASH_A, "", 60))
+            h.dist.install(snapshot(1, epoch=entry.epoch))
+            node = h.node("public-dp-0")
+            node.hello()
+            received = await node.snapshot()
+            hostile = [f"CODE_{i}" for i in range(2000)] + ["X" * 100_000, "bad\ncode\x1b[0m", "\ufffd"]
+            node.nack(received, *hostile)
+            await eventually(lambda: h.dist.report(SET).nack is not None)
+            nack = h.dist.report(SET).nack
+            assert nack is not None and len(nack.codes) <= MAX_NACK_CODES
+            assert all(CODE_RE.fullmatch(code) for code in nack.codes) and nack.permanent
+            text = h.metrics.render()
+            assert "bad" not in text and "XXXX" not in text and "\x1b" not in text
+            await node.close()
+
+    run(scenario())
+
+
+# -- the gate, as seen by the host interfaces ---------------------------------------------------------------------
+
+
+def stub_session(node_id: str = "public-dp-0") -> Any:
+    return SimpleNamespace(node_id=node_id, set_id=SET)
+
+
+async def refusal_code(call: Any) -> str:
+    with pytest.raises(SourceError) as caught:
+        await call
+    return caught.value.code
+
+
+def test_accepted_and_result_refuse_with_the_code_that_says_why(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            session = stub_session()
+            ack = pb.ApplyResult(status=pb.APPLY_STATUS_ACK)
+            # a standby
+            h.leader = False
+            assert await refusal_code(h.dist.accepted(session)) == "not_leader"
+            assert await refusal_code(h.dist.result(session, snapshot(1), ack)) == "not_leader"
+            # the Lease is held and the source is unhealthy
+            h.leader = True
+            h.reasons = ["lease_stale"]
+            assert await refusal_code(h.dist.accepted(session)) == "source_unhealthy"
+            assert await refusal_code(h.dist.result(session, snapshot(1), ack)) == "source_unhealthy"
+            # not leading wins over unhealthy: the code names the first thing that is wrong
+            h.leader = False
+            assert await refusal_code(h.dist.accepted(session)) == "not_leader"
+            assert await refusal_code(h.dist.result(session, snapshot(1), ack)) == "not_leader"
+
+    run(scenario())
+
+
+def test_a_ledger_that_is_not_loaded_closes_the_gate_as_not_leader(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            assert h.leader and h.ledger.loaded and h.dist.serving()
+            h.ledger.loaded = False
+            assert not h.dist.serving()  # the Lease is held, the ledger is not loaded
+            assert await refusal_code(h.dist.accepted(stub_session())) == "not_leader"
+            assert await refusal_code(h.dist.result(stub_session(), snapshot(1), pb.ApplyResult())) == "not_leader"
+            h.ledger.loaded = True
+            h.leader = False
+            assert not h.dist.serving()
+            h.leader = True
+            assert h.dist.serving()
+
+    run(scenario())
+
+
+def test_a_pod_informer_in_overflow_refuses_accept_and_registration_with_source_unhealthy(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            assert await h.dist.registered_set("public-dp-0") == SET
+            h.pods.overflow = True
+            assert await refusal_code(h.dist.registered_set("public-dp-0")) == "source_unhealthy"
+            assert await refusal_code(h.dist.accepted(stub_session())) == "source_unhealthy"
+
+    run(scenario())
+
+
+def test_a_pod_informer_in_overflow_revokes_no_open_stream_and_the_next_check_after_recovery_does(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            node = h.node("public-dp-0")
+            node.hello()
+            await node.read()
+            await eventually(lambda: h.dist.report(SET).connected == 1)
+            h.pods.overflow = True
+            del h.pods.pods["public-dp-0"]  # the pod is gone, but the informer cannot be trusted
+            h.dist.recheck_nodes(h.core)
+            await asyncio.sleep(0.3)  # long enough for a revocation to have closed the stream
+            assert "public-dp-0" in h.dist.sessions.by_node and h.dist.report(SET).connected == 1  # still open
+            h.pods.overflow = False  # the informer is trustworthy again
+            h.dist.recheck_nodes(h.core)
+            assert await node.end() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+            await node.close()
 
     run(scenario())
 
