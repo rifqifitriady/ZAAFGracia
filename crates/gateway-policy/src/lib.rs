@@ -16,7 +16,7 @@ mod rate_limit;
 pub mod registry;
 
 pub use authorization::Authorization;
-pub use decision::Rejection;
+pub use decision::{KeyReason, Rejection};
 pub use identity::{
     AuthMethod, Identity, IdentityInvalid, IdentityRules, MAX_VALUE_BYTES, MAX_VALUES,
     is_consumer_id, is_slug,
@@ -29,6 +29,7 @@ pub use jwt::{
     validate_verified,
 };
 pub use policy_set::{
-    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, policy_fingerprint,
+    Attempt, CredentialStatus, Evaluation, JwksSource, KeyHeader, Now, PolicySet, RequestFacts,
+    StateReset, policy_fingerprint,
 };
 pub use rate_limit::{Admission, MAX_TRACKED_KEYS, RateLimiter};

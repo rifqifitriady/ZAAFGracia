@@ -8,14 +8,18 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gateway_config::{JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
+use gateway_config::{CredentialSetDecl, JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
 
+use crate::api_key;
 use crate::authorization::Authorization;
-use crate::decision::Rejection;
-use crate::identity::{Identity, IdentityRules};
+use crate::decision::{KeyReason, Rejection};
+use crate::identity::{AuthMethod, Identity, IdentityRules};
 use crate::jwks::JwksCache;
 use crate::jwt::{JwtError, JwtRules, bearer_token, validate_verified};
 use crate::rate_limit::{Admission, RateLimiter};
+use crate::registry::{
+    Availability, CredentialRegistry, KeySetHandle, Posture, credential_registry,
+};
 
 /// One configured JWT policy's JWKS source, for the refresher.
 #[derive(Debug, Clone)]
@@ -52,13 +56,30 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
-    /// An `authorization` policy (E2b1): stateless, evaluated after the
-    /// route's JWT policy and before its rate limits.
+    /// An `authorization` policy: stateless, evaluated after the route's
+    /// authenticators and before its rate limits.
     Authorization(Authorization),
+    /// An `api_key` policy. The key set is not owned here: `set` is the
+    /// process-level handle the control-plane channel writes to.
+    ApiKey {
+        header: String,
+        set: Arc<KeySetHandle>,
+        forward_credential: bool,
+        forward: bool,
+        no_claims: Arc<[(String, String)]>,
+    },
     /// `ip_access` and `cors` (E1a): stateless and evaluated by the
     /// runtime's own steps, so `evaluate` skips them. Present so a bound
     /// policy id is known (an unknown id fails closed).
     Native,
+}
+
+/// The values of one request header an `api_key` policy reads. Every value
+/// line counts: two lines are two values, and two values are a refusal.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyHeader<'a> {
+    pub name: &'a str,
+    pub values: &'a [&'a str],
 }
 
 /// Facts about one request that policies may read.
@@ -91,10 +112,17 @@ impl Now {
 
 /// Runtime state of every policy of one configuration, keyed by policy id.
 /// Built by `PolicySet::new` (the prepare step, no I/O) and then published as
-/// part of a snapshot; nothing here is process-global.
+/// part of a snapshot. Nothing here is process-global except the credential
+/// sets an `api_key` policy points at: they live in the registry of
+/// `registry.rs` and this set holds handles to them.
 #[derive(Debug, Default)]
 pub struct PolicySet {
     by_id: HashMap<String, Prepared>,
+    /// Freshness posture per declared key set (`spec.credential_sets`).
+    postures: HashMap<String, Posture>,
+    /// Every declared key set's handle, so a set no policy binds yet still
+    /// counts as used by this generation.
+    sets: Vec<Arc<KeySetHandle>>,
 }
 
 /// Deterministic hash of a policy's settings (its canonical JSON form).
@@ -151,7 +179,7 @@ fn jwt_state(jwt: &JwtPolicy, rules: JwtRules, source: JwksSource) -> PolicyStat
 
 /// Fresh runtime state for one policy; `None` when its `jwks_url` does not
 /// parse (`compile_config` rejects those, so this is defensive).
-fn build_state(policy: &Policy) -> Option<PolicyState> {
+fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyState> {
     Some(match policy {
         Policy::Jwt(jwt) => jwt_state(
             jwt,
@@ -172,10 +200,18 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
         Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
+        Policy::ApiKey(key) => PolicyState::ApiKey {
+            header: key.header_name().to_string(),
+            set: registry.attach(&key.credential_set),
+            forward_credential: key.forward_credential.unwrap_or(false),
+            forward: key
+                .identity
+                .as_ref()
+                .and_then(|i| i.forward)
+                .unwrap_or(false),
+            no_claims: Arc::from(Vec::new()),
+        },
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
-        // The key state is built where the key sets are available; until then
-        // a key policy carries no state of its own.
-        Policy::ApiKey(_) => PolicyState::Native,
     })
 }
 
@@ -186,6 +222,27 @@ impl PolicySet {
         Self::carry_over(policies, None).0
     }
 
+    /// Records the freshness posture of the declared key sets and holds a
+    /// handle to each, for `spec.credential_sets` of the document.
+    pub fn with_credential_sets(
+        mut self,
+        declared: &[CredentialSetDecl],
+        registry: &CredentialRegistry,
+    ) -> Self {
+        for decl in declared {
+            self.postures.insert(
+                decl.id.clone(),
+                Posture {
+                    max_stale: Duration::from_secs(decl.max_stale_seconds()),
+                    accept_last_known: decl.accepts_last_known(),
+                    grace: Duration::from_secs(decl.stale_grace_seconds()),
+                },
+            );
+            self.sets.push(registry.attach(&decl.id));
+        }
+        self
+    }
+
     /// Builds state for `policies`, sharing the state of every policy whose
     /// id and settings fingerprint are unchanged in `previous` (buckets and
     /// JWKS caches survive the reload, and old and new generations use the
@@ -194,6 +251,16 @@ impl PolicySet {
     pub fn carry_over(
         policies: &[Policy],
         previous: Option<&PolicySet>,
+    ) -> (Self, Vec<StateReset>) {
+        Self::carry_over_in(policies, previous, credential_registry())
+    }
+
+    /// `carry_over` with the registry the key sets are taken from (the
+    /// process registry in production, a private one in tests).
+    pub fn carry_over_in(
+        policies: &[Policy],
+        previous: Option<&PolicySet>,
+        registry: &CredentialRegistry,
     ) -> (Self, Vec<StateReset>) {
         let mut resets = Vec::new();
         let mut by_id = HashMap::new();
@@ -248,7 +315,7 @@ impl PolicySet {
                     });
                 }
             }
-            if let Some(state) = build_state(policy) {
+            if let Some(state) = build_state(policy, registry) {
                 by_id.insert(
                     id,
                     Prepared {
@@ -259,7 +326,13 @@ impl PolicySet {
                 );
             }
         }
-        (Self { by_id }, resets)
+        (
+            Self {
+                by_id,
+                ..Self::default()
+            },
+            resets,
+        )
     }
 
     /// Every JWT policy's JWKS source.
@@ -270,6 +343,7 @@ impl PolicySet {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
                 PolicyState::RateLimit { .. }
                 | PolicyState::Authorization(_)
+                | PolicyState::ApiKey { .. }
                 | PolicyState::Native => None,
             })
             .collect()
@@ -294,6 +368,7 @@ impl PolicySet {
         let Evaluation {
             identity,
             rejection,
+            ..
         } = self.decide(policy_ids, request, now);
         match rejection {
             Some(rejection) => Err(rejection),
@@ -307,34 +382,88 @@ impl PolicySet {
     /// limits. A refusal by an authorization policy spends no rate-limit
     /// token.
     pub fn decide(&self, policy_ids: &[String], request: RequestFacts<'_>, now: Now) -> Evaluation {
-        let mut identity = None;
+        self.decide_with(policy_ids, request, &[], now)
+    }
+
+    /// `decide` for a route that may bind an `api_key` policy: `keys` holds
+    /// the values of the header of each such policy (`api_key_headers`).
+    ///
+    /// Several authenticators on one route: every credential the client
+    /// presents must verify, and at least one must be presented. A valid key
+    /// beside an invalid token is a refusal. The identity is the first
+    /// verified policy in `policy_ids` order.
+    pub fn decide_with(
+        &self,
+        policy_ids: &[String],
+        request: RequestFacts<'_>,
+        keys: &[KeyHeader<'_>],
+        now: Now,
+    ) -> Evaluation {
+        let mut identity: Option<Identity> = None;
+        let mut attempt: Option<Attempt> = None;
+        let mut authenticators = 0;
+        let mut drop_authorization = false;
         for id in policy_ids {
             let Some(prepared) = self.by_id.get(id) else {
-                return Evaluation::refused(None, Rejection::InvalidToken);
+                return Evaluation::refused(None, None, Rejection::InvalidToken);
             };
-            if let PolicyState::Jwt {
-                rules,
-                identity: identity_rules,
-                source,
-            } = prepared.state.as_ref()
-            {
-                match check_jwt(id, rules, identity_rules, source, request, now) {
-                    Ok(found) => identity = Some(found),
-                    Err(rejection) => return Evaluation::refused(None, rejection),
+            let (method, found) = match prepared.state.as_ref() {
+                PolicyState::Jwt {
+                    rules,
+                    identity: identity_rules,
+                    source,
+                } => (
+                    AuthMethod::Jwt,
+                    match check_jwt(id, rules, identity_rules, source, request, now) {
+                        // The identity rules carry the policy's
+                        // `forward_credential`.
+                        Ok(found) => Presented::Verified(Box::new(found)),
+                        Err(Rejection::MissingToken) => Presented::Absent,
+                        Err(rejection) => Presented::Failed(rejection),
+                    },
+                ),
+                PolicyState::ApiKey { .. } => (
+                    AuthMethod::ApiKey,
+                    self.check_api_key(id, prepared, keys, now),
+                ),
+                _ => continue,
+            };
+            authenticators += 1;
+            let this = Attempt {
+                policy_id: id.clone(),
+                method,
+            };
+            match found {
+                Presented::Absent => {
+                    attempt.get_or_insert(this);
+                }
+                Presented::Verified(found) => {
+                    drop_authorization |=
+                        found.method == AuthMethod::Jwt && !found.forward_credential;
+                    if identity.is_none() {
+                        identity = Some(*found);
+                        attempt = Some(this);
+                    }
+                }
+                Presented::Failed(rejection) => {
+                    return Evaluation::refused(None, Some(this), rejection);
                 }
             }
+        }
+        if authenticators > 0 && identity.is_none() {
+            return Evaluation::refused(None, attempt, Rejection::MissingToken);
         }
         for id in policy_ids {
             if let Some(PolicyState::Authorization(authorization)) =
                 self.by_id.get(id).map(|p| p.state.as_ref())
             {
-                // compile_config guarantees a JWT policy on the route; a
-                // route without an identity is refused all the same.
+                // compile_config guarantees an authenticating policy on the
+                // route; a route without an identity is refused all the same.
                 let allowed = identity
                     .as_ref()
                     .is_some_and(|identity| authorization.allows(identity));
                 if !allowed {
-                    return Evaluation::refused(identity, Rejection::Forbidden);
+                    return Evaluation::refused(identity, attempt, Rejection::Forbidden);
                 }
             }
         }
@@ -346,13 +475,13 @@ impl PolicySet {
                     RateLimitKey::ClientIp => request
                         .client_ip
                         .map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
-                    // compile_config guarantees a JWT policy on the route.
-                    // The subject is scoped by the policy that validated it,
+                    // compile_config guarantees an authenticating policy on the
+                    // route. The subject is scoped by the policy that validated it,
                     // so equal `sub` values of different issuers never share
                     // a bucket. Policy ids cannot contain NUL.
                     RateLimitKey::JwtSubject => match identity.as_ref() {
                         Some(i) => format!("{}\u{0}{}", i.policy_id, i.subject),
-                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                        None => return Evaluation::refused(None, attempt, Rejection::InvalidToken),
                     },
                     // The qualified consumer, scoped by the authenticating
                     // policy as the subject is. A subject that is not a slug
@@ -360,13 +489,14 @@ impl PolicySet {
                     // so such a caller still gets a bucket of its own.
                     RateLimitKey::Consumer => match identity.as_ref() {
                         Some(i) => format!("{}\u{0}{}", i.policy_id, i.rate_limit_principal()),
-                        None => return Evaluation::refused(None, Rejection::InvalidToken),
+                        None => return Evaluation::refused(None, attempt, Rejection::InvalidToken),
                     },
                 };
                 if let Admission::Limited { retry_after_secs } = limiter.check(&key, now.monotonic)
                 {
                     return Evaluation::refused(
                         identity,
+                        attempt,
                         Rejection::RateLimited { retry_after_secs },
                     );
                 }
@@ -375,25 +505,228 @@ impl PolicySet {
         Evaluation {
             identity,
             rejection: None,
+            attempt,
+            drop_authorization,
         }
     }
+
+    fn check_api_key(
+        &self,
+        policy_id: &str,
+        prepared: &Prepared,
+        keys: &[KeyHeader<'_>],
+        now: Now,
+    ) -> Presented {
+        let PolicyState::ApiKey {
+            header,
+            set,
+            forward_credential,
+            forward,
+            no_claims,
+        } = prepared.state.as_ref()
+        else {
+            return Presented::Absent;
+        };
+        // Every value of the bound header counts, whichever entry of `keys`
+        // carries it: a repeated header is never hidden by taking the first.
+        let mut values = keys
+            .iter()
+            .filter(|k| k.name.eq_ignore_ascii_case(header))
+            .flat_map(|k| k.values.iter().copied());
+        let Some(value) = values.next() else {
+            return Presented::Absent;
+        };
+        if values.next().is_some() {
+            // A duplicate is a refusal, never "first wins".
+            return Presented::Failed(Rejection::InvalidKey(KeyReason::Malformed));
+        }
+        let posture = self.postures.get(set.id()).copied().unwrap_or_default();
+        match set.availability(&posture, now.monotonic) {
+            Availability::Pending => return Presented::Failed(Rejection::CredentialsUnavailable),
+            Availability::Stale => return Presented::Failed(Rejection::CredentialsStale),
+            Availability::StaleAccepted => set.count_stale_accept(),
+            Availability::Fresh => {}
+        }
+        let Some(key) = api_key::parse(value) else {
+            return Presented::Failed(Rejection::InvalidKey(KeyReason::Malformed));
+        };
+        // A wall clock before the epoch is a broken clock: it must not make
+        // an expired key look valid, so every key reads as expired.
+        let unix = now
+            .wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        match set.verify(&key, unix) {
+            Ok(verified) => Presented::Verified(Box::new(Identity {
+                policy_id: policy_id.to_string(),
+                method: AuthMethod::ApiKey,
+                subject: verified.credential_id.to_string(),
+                consumer: Some(Arc::clone(&verified.consumer.qualified)),
+                tenant: verified.consumer.tenant,
+                scopes: verified.consumer.scopes,
+                roles: verified.consumer.roles,
+                claims: Arc::clone(no_claims),
+                credential_id: Some(verified.credential_id),
+                forward: *forward,
+                forward_credential: *forward_credential,
+            })),
+            Err(failure) => Presented::Failed(Rejection::InvalidKey(failure.into())),
+        }
+    }
+
+    /// The header names of the `api_key` policies a route binds, so the
+    /// caller can collect their values (`decide_with`).
+    pub fn api_key_headers(&self, policy_ids: &[String]) -> Vec<&str> {
+        policy_ids
+            .iter()
+            .filter_map(|id| match self.by_id.get(id)?.state.as_ref() {
+                PolicyState::ApiKey { header, .. } => Some(header.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The key headers the gateway removes before the upstream sees the
+    /// request: those of bound policies that do not forward the credential.
+    pub fn hidden_key_headers(&self, policy_ids: &[String]) -> Vec<&str> {
+        policy_ids
+            .iter()
+            .filter_map(|id| match self.by_id.get(id)?.state.as_ref() {
+                PolicyState::ApiKey {
+                    header,
+                    forward_credential: false,
+                    ..
+                } => Some(header.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The response headers of a refusal on a route: one `WWW-Authenticate`
+    /// challenge per bound method when nothing was presented, the challenge
+    /// of the failing method otherwise. The key challenge names the header,
+    /// never a value.
+    pub fn response_headers(
+        &self,
+        policy_ids: &[String],
+        rejection: Rejection,
+    ) -> Vec<(&'static str, String)> {
+        let key_challenges: Vec<String> = self
+            .api_key_headers(policy_ids)
+            .into_iter()
+            .map(|h| format!("ApiKey header=\"{h}\""))
+            .collect();
+        let has_bearer = policy_ids.iter().any(|id| {
+            matches!(
+                self.by_id.get(id).map(|p| p.state.as_ref()),
+                Some(PolicyState::Jwt { .. })
+            )
+        });
+        let challenge = |value: String| ("www-authenticate", value);
+        match rejection {
+            Rejection::MissingToken => {
+                let mut out = Vec::new();
+                if has_bearer {
+                    out.push(challenge("Bearer".into()));
+                }
+                out.extend(key_challenges.into_iter().map(challenge));
+                out
+            }
+            Rejection::InvalidKey(_) => key_challenges.into_iter().map(challenge).collect(),
+            other => other.headers(),
+        }
+    }
+
+    /// Per declared key set: how this node's copy stands (`/v1/status`).
+    pub fn credential_status(&self, now: Instant) -> Vec<CredentialStatus> {
+        let mut out: Vec<CredentialStatus> = self
+            .sets
+            .iter()
+            .map(|handle| {
+                let posture = self.postures.get(handle.id()).copied().unwrap_or_default();
+                let status = handle.status(now);
+                let state = match handle.availability(&posture, now) {
+                    Availability::Pending => "pending",
+                    Availability::Fresh => "fresh",
+                    Availability::StaleAccepted | Availability::Stale => "stale",
+                };
+                CredentialStatus {
+                    key_set: status.key_set,
+                    state,
+                    generation: status.generation,
+                    entries: status.entries,
+                    age_seconds: status.age.map(|a| a.as_secs()),
+                    stale_accepts: handle.stale_accepts(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.key_set.cmp(&b.key_set));
+        out
+    }
+}
+
+/// How one declared key set stands on this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialStatus {
+    pub key_set: String,
+    /// `pending` (nothing received), `fresh` or `stale`.
+    pub state: &'static str,
+    pub generation: u64,
+    pub entries: usize,
+    pub age_seconds: Option<u64>,
+    pub stale_accepts: u64,
+}
+
+/// What one authenticator found in the request.
+enum Presented {
+    /// Nothing of this method was presented.
+    Absent,
+    Verified(Box<Identity>),
+    Failed(Rejection),
+}
+
+/// The authenticator a request was evaluated by, for the access log and the
+/// `gatewayd_auth_total` metric: the one that verified it, the one that
+/// refused it, or the first bound one when nothing was presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub policy_id: String,
+    pub method: AuthMethod,
 }
 
 /// What `PolicySet::decide` found: the identity when authentication
 /// succeeded, and the refusal when a later step refused the request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evaluation {
     pub identity: Option<Identity>,
     pub rejection: Option<Rejection>,
+    /// The authenticator the request met, when the route binds one.
+    pub attempt: Option<Attempt>,
+    /// A JWT policy that verified this request says `forward_credential:
+    /// false`: the `Authorization` header must not reach the upstream. This
+    /// is a fact about the JWT policy, not about the identity: when a key
+    /// and a token are both presented and verified, the identity is the
+    /// first of them and this flag still follows the token. An `api_key`
+    /// identity alone never sets it.
+    pub drop_authorization: bool,
 }
 
 impl Evaluation {
-    fn refused(identity: Option<Identity>, rejection: Rejection) -> Self {
+    fn refused(identity: Option<Identity>, attempt: Option<Attempt>, rejection: Rejection) -> Self {
         Self {
             identity,
             rejection: Some(rejection),
+            attempt,
+            drop_authorization: false,
         }
     }
+}
+
+/// True for an `Authorization` value that is empty or names a scheme other
+/// than `Bearer`.
+fn not_bearer(value: &str) -> bool {
+    let scheme = value.split_once(' ').map_or(value, |(scheme, _)| scheme);
+    scheme.is_empty() || !scheme.eq_ignore_ascii_case("bearer")
 }
 
 fn check_jwt(
@@ -404,7 +737,17 @@ fn check_jwt(
     request: RequestFacts<'_>,
     now: Now,
 ) -> Result<Identity, Rejection> {
-    let token = bearer_token(request.authorization).ok_or(Rejection::MissingToken)?;
+    let token = match request.authorization {
+        [] => return Err(Rejection::MissingToken),
+        // One header of another scheme (or an empty one) is not a Bearer
+        // credential: nothing was presented to this authenticator, and a
+        // key on the same route may still authenticate the request.
+        [one] if not_bearer(one) => return Err(Rejection::MissingToken),
+        // A Bearer credential that is malformed, too long or sent on two
+        // lines was presented and is refused, whatever else the request
+        // carries.
+        values => bearer_token(values).ok_or(Rejection::InvalidToken)?,
+    };
     let keys = source
         .cache
         .keys(now.monotonic)

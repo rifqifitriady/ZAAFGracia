@@ -863,7 +863,12 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
         Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
         Rejection::InvalidIdentity => PolicyOutcome::AuthRejected { reason: "identity" },
-        Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
+        Rejection::InvalidKey(reason) => PolicyOutcome::AuthRejected {
+            reason: reason.as_str(),
+        },
+        Rejection::KeysUnavailable
+        | Rejection::CredentialsUnavailable
+        | Rejection::CredentialsStale => PolicyOutcome::Unavailable,
         Rejection::Forbidden => PolicyOutcome::Forbidden,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
     }

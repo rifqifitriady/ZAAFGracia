@@ -18,10 +18,7 @@ pub(crate) fn enforce(
     client_ip: Option<IpAddr>,
 ) -> Evaluation {
     if route.policy_ids.is_empty() {
-        return Evaluation {
-            identity: None,
-            rejection: None,
-        };
+        return Evaluation::default();
     }
     // A value that is not visible ASCII cannot be a Bearer token: it stays in
     // the list as "" so it still counts as an Authorization header.
