@@ -14,12 +14,22 @@ into the reserved id `"(other)"`, so the total stays exact.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import logging
+import math
 import os
 import sqlite3
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from zaaf_console.metrics_text import MetricsFormatError, parse
+from zaaf_console.traffic import REQUESTS, TrafficUnavailable, fetch_metrics, increase, loopback_target
+
+_log = logging.getLogger(__name__)
 
 FILE_NAME = "traffic-history.sqlite"
 FILE_MODE = 0o600
@@ -29,6 +39,9 @@ MAX_ROUTES_PER_HOUR = 1000
 RETENTION_DAYS = 36
 WINDOW_DAYS = 35
 HOUR_SECONDS = 3600
+INTERVAL_SECONDS = 60.0
+# Two scrapes further apart than this have a missed scrape between them: a gap, not a rate (nothing is interpolated).
+MAX_GAP_SECONDS = 150.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS hourly (
@@ -154,3 +167,192 @@ class HistoryStore:
                 "SELECT DISTINCT route FROM hourly WHERE hour_utc >= ? AND route <> ? ORDER BY route", (since_hour, TOTAL_ROUTE)
             )
             return [route for (route,) in rows]
+
+
+Counts = Mapping[str, tuple[float, float, float]]  # route -> (all requests, 4xx, 5xx), cumulative
+
+
+def _counts(text: str) -> dict[str, tuple[float, float, float]]:
+    """Parses one answer and keeps only `gatewayd_requests_total`, summed per route and status class."""
+    totals: dict[str, list[float]] = {}
+    for (name, labels), value in parse(text).items():
+        if name != REQUESTS or not math.isfinite(value):
+            continue
+        label = dict(labels)
+        route, status = label.get("route"), label.get("status_class")
+        if route is None or status is None:
+            continue
+        row = totals.setdefault(route, [0.0, 0.0, 0.0])
+        row[0] += value
+        if status == "4xx":
+            row[1] += value
+        elif status == "5xx":
+            row[2] += value
+    return {route: (row[0], row[1], row[2]) for route, row in totals.items()}
+
+
+@dataclass(frozen=True)
+class Interval:
+    """What one counted stretch between two scrapes adds to the history."""
+
+    hour_utc: int
+    covered_s: int
+    increases: dict[str, Increase]
+
+
+class HistoryRecorder:
+    """Scrapes gatewayd's `/metrics` every 60 s, whenever the console runs, and writes the increases per hour.
+
+    It is independent of the on-demand 5 s `TrafficCollector` (which stops after 120 s without a look). It
+    reads only `gatewayd_requests_total`, over the same loopback-only, bounded fetch."""
+
+    def __init__(
+        self,
+        store: HistoryStore,
+        address: Callable[[], str | None],
+        *,
+        fetch: Callable[[str, int], Awaitable[str]] = fetch_metrics,
+        interval: float = INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        refresh: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
+        """`address` gives the metrics address or raises `TrafficUnavailable`; `refresh`, when given, runs
+        before each scrape so that `address` is current (apply mode passes the runtime snapshot)."""
+        self.store = store
+        self._address = address
+        self._fetch = fetch
+        self._interval = interval
+        self._clock = clock
+        self._wall = wall
+        self._refresh = refresh
+        self._previous: tuple[float, Counts] | None = None
+        self._target: tuple[str, int] | None = None
+        self._scrape_reason: str | None = None
+        self._write_failed = False
+        self._logged_hour: int | None = None
+        self._pruned_hour: int | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def observe(self, counts: Counts, at: float, wall_s: float) -> Interval | None:
+        """Pairs this scrape with the previous one. A gap (longer than 150 s, or a clock that did not move)
+        counts nothing; a counter that dropped counts its new value, as `increase` does."""
+        previous, self._previous = self._previous, (at, counts)
+        if previous is None:
+            return None
+        before_at, before = previous
+        elapsed = at - before_at
+        if not 0 < elapsed <= MAX_GAP_SECONDS:
+            return None
+        increases: dict[str, Increase] = {}
+        for route, (total, c4, c5) in counts.items():
+            old = before.get(route, (0.0, 0.0, 0.0))
+            step = Increase(
+                round(increase(old[0], total)), round(increase(old[1], c4)), round(increase(old[2], c5))
+            )
+            if step.requests > 0:
+                increases[route] = step
+        return Interval(int(wall_s // HOUR_SECONDS) * HOUR_SECONDS, round(elapsed), increases)
+
+    async def tick(self) -> None:
+        """One scrape and its write. Scrape and store failures are remembered, never raised."""
+        if self._refresh is not None:
+            with contextlib.suppress(Exception):  # the address then answers from what it last knew
+                await self._refresh()
+        try:
+            target = loopback_target(self._address())
+        except TrafficUnavailable as error:
+            self._scrape_reason, self._previous, self._target = error.reason, None, None
+            return
+        if target != self._target:
+            self._target, self._previous = target, None  # a different endpoint is a different counter set
+        try:
+            text = await self._fetch(*target)
+            at, wall_s = self._clock(), self._wall()
+            counts = await asyncio.to_thread(_counts, text)
+        except TrafficUnavailable as error:
+            self._scrape_reason = error.reason
+            return
+        except OSError:
+            self._scrape_reason = "metrics_unreachable"
+            return
+        except MetricsFormatError:
+            self._scrape_reason = "metrics_invalid"
+            return
+        if self._target != target:  # the address changed while this answer was on its way
+            return
+        self._scrape_reason = None
+        await self._write(self.observe(counts, at, wall_s), int(wall_s // HOUR_SECONDS) * HOUR_SECONDS)
+
+    async def _write(self, interval: Interval | None, hour: int) -> None:
+        prune_before = None if self._pruned_hour == hour else hour - RETENTION_DAYS * 24 * HOUR_SECONDS
+        if interval is None and prune_before is None:
+            return
+        try:
+            await asyncio.to_thread(self._apply, interval, prune_before)
+        except HistoryUnavailable as error:
+            self._write_failed = True
+            self._log_once_per_hour(hour, error)
+            return
+        self._write_failed = False
+        if prune_before is not None:
+            self._pruned_hour = hour
+
+    def _apply(self, interval: Interval | None, prune_before: int | None) -> None:
+        if interval is not None:
+            self.store.add(interval.hour_utc, interval.increases, interval.covered_s)
+        if prune_before is not None:
+            self.store.prune(prune_before)
+
+    def _log_once_per_hour(self, hour: int, error: Exception) -> None:
+        if self._logged_hour == hour:
+            return
+        self._logged_hour = hour
+        _log.warning("The traffic history could not be written (%s); it is tried again every minute.", error)
+
+    def start(self) -> None:
+        """Starts the 60 s loop (the first scrape at once). Needs a running event loop."""
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - the recorder must outlive any one bad minute
+                self._log_once_per_hour(int(self._wall() // HOUR_SECONDS) * HOUR_SECONDS, error)
+            await asyncio.sleep(self._interval)
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def answer(self, route: str | None) -> dict[str, Any]:
+        """The body of `GET /api/runtime/traffic/history`."""
+        now = self._wall()
+        since = int(now // HOUR_SECONDS) * HOUR_SECONDS - WINDOW_DAYS * 24 * HOUR_SECONDS
+        try:
+            rows = await asyncio.to_thread(self.store.read, since, TOTAL_ROUTE if route is None else route)
+            routes = await asyncio.to_thread(self.store.routes, since)
+        except HistoryUnavailable:
+            return {"available": False, "reason": "history_unavailable"}
+        if self._write_failed:
+            return {"available": False, "reason": "history_unavailable"}
+        if not rows and self._scrape_reason is not None:
+            return {"available": False, "reason": self._scrape_reason}
+        return {
+            "available": True,
+            "days": WINDOW_DAYS,
+            "now_ms": int(now * 1000),
+            "hours": [
+                {"t_ms": row.hour_utc * 1000, "requests": row.requests, "r4xx": row.r4xx, "r5xx": row.r5xx, "covered_s": row.covered_s}
+                for row in rows
+            ],
+            "routes": routes,
+        }
