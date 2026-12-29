@@ -54,6 +54,12 @@ CREATE TRIGGER verifier_keys_immutable BEFORE UPDATE ON verifier_keys
 CREATE TRIGGER verifier_keys_no_delete BEFORE DELETE ON verifier_keys
     FOR EACH ROW EXECUTE FUNCTION reject_change();
 
+-- A scope or role of a consumer: 1 to 32 bytes of visible ASCII (no space, no control character),
+-- the rule the node applies when it loads a credential set. A NULL element is refused as well.
+CREATE FUNCTION claims_ok(claims text[]) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT coalesce(bool_and(v IS NOT NULL AND v ~ '^[!-~]{1,32}$'), true) FROM unnest(claims) AS v
+$$;
+
 -- A principal of a key set. Soft-deleted, so an id is not reused. The limits of spec 4.3 are repeated
 -- here; the per-consumer and per-set counts are checked by the API under a lock on the key set row.
 CREATE TABLE consumers (
@@ -62,8 +68,8 @@ CREATE TABLE consumers (
     id text NOT NULL CHECK (id ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
     tenant text NOT NULL DEFAULT 'default' CHECK (tenant ~ '^[a-z][a-z0-9-]{0,62}$'),
     description text NULL CHECK (description IS NULL OR char_length(description) <= 256),
-    scopes text[] NOT NULL DEFAULT '{}' CHECK (cardinality(scopes) <= 8),
-    roles text[] NOT NULL DEFAULT '{}' CHECK (cardinality(roles) <= 8),
+    scopes text[] NOT NULL DEFAULT '{}' CHECK (cardinality(scopes) <= 8 AND claims_ok(scopes)),
+    roles text[] NOT NULL DEFAULT '{}' CHECK (cardinality(roles) <= 8 AND claims_ok(roles)),
     disabled boolean NOT NULL DEFAULT false,
     deleted_at timestamptz NULL,
     version integer NOT NULL DEFAULT 1 CHECK (version >= 1),
@@ -127,9 +133,12 @@ CREATE TRIGGER credentials_no_truncate BEFORE TRUNCATE ON credentials
     FOR EACH STATEMENT EXECUTE FUNCTION reject_change();
 
 -- Credentials not yet expired, revoked ones included (a tombstone keeps its slot until its expiry),
--- may not pass 10,000 per key set. The API holds the key set row, so two inserts do not both pass.
+-- may not pass 10,000 per key set. The key set row is locked first, so two concurrent inserts are
+-- counted one after the other (the count is a later statement and sees the other insert once it
+-- committed); a writer that already holds that row loses nothing. The count runs once per inserted row.
 CREATE FUNCTION credentials_cap() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM 1 FROM key_sets WHERE set_id = NEW.set_id AND id = NEW.key_set FOR NO KEY UPDATE;
     IF (SELECT count(*) FROM credentials
         WHERE set_id = NEW.set_id AND key_set = NEW.key_set AND expires_at > now()) >= 10000 THEN
         RAISE EXCEPTION USING ERRCODE = 'check_violation', MESSAGE = 'credential_set_full';
@@ -146,8 +155,8 @@ CREATE TRIGGER credentials_cap BEFORE INSERT ON credentials
 CREATE TABLE credential_changes (
     set_id uuid NOT NULL,
     key_set text NOT NULL,
-    generation bigint NOT NULL,
-    seq smallint NOT NULL,
+    generation bigint NOT NULL CHECK (generation >= 2),  -- a key set starts at generation 1; the first change makes 2
+    seq smallint NOT NULL CHECK (seq >= 0),
     op text NOT NULL CHECK (op IN ('upsert_credential', 'remove_credential', 'revoke', 'upsert_consumer', 'remove_consumer', 'vk_add', 'vk_retire')),
     ref text NOT NULL CHECK (char_length(ref) BETWEEN 1 AND 64),
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -158,17 +167,22 @@ CREATE TABLE credential_changes (
 CREATE TRIGGER credential_changes_no_update BEFORE UPDATE ON credential_changes
     FOR EACH ROW EXECUTE FUNCTION reject_change();
 
+-- A node's set never changes (node_identities_keep_set), so (node_id, set_id) names the node in its set.
+ALTER TABLE node_identities ADD CONSTRAINT node_identities_node_set UNIQUE (node_id, set_id);
+
 -- What each node reported for each key set (written by the distributor from the apply result).
 CREATE TABLE node_credential_status (
     set_id uuid NOT NULL,
-    node_id text NOT NULL REFERENCES node_identities (node_id) ON DELETE CASCADE,
+    node_id text NOT NULL,
     key_set text NOT NULL CHECK (key_set ~ '^[a-z][a-z0-9-]{0,62}$'),
     epoch bigint NOT NULL,
     generation bigint NOT NULL,
     result text NOT NULL CHECK (result IN ('ack', 'nack')),
     error_code text NULL CHECK (error_code IS NULL OR char_length(error_code) <= 64),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (node_id, key_set)
+    PRIMARY KEY (node_id, key_set),
+    FOREIGN KEY (node_id, set_id) REFERENCES node_identities (node_id, set_id) ON DELETE CASCADE,
+    FOREIGN KEY (set_id, key_set) REFERENCES key_sets (set_id, id)
 );
 
 -- The second stream of the transactional outbox: one row per change, `NOTIFY gateway_control_credentials`.
@@ -179,8 +193,15 @@ CREATE TABLE credential_outbox (
     generation bigint NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     delivered_at timestamptz NULL,
+    CONSTRAINT credential_outbox_set_generation UNIQUE (set_id, key_set, generation),
     FOREIGN KEY (set_id, key_set) REFERENCES key_sets (set_id, id)
 );
+
+-- Like the revision outbox, rows are marked delivered and never deleted.
+CREATE TRIGGER credential_outbox_no_delete BEFORE DELETE ON credential_outbox
+    FOR EACH ROW EXECUTE FUNCTION reject_outbox_delete();
+CREATE TRIGGER credential_outbox_no_truncate BEFORE TRUNCATE ON credential_outbox
+    FOR EACH STATEMENT EXECUTE FUNCTION reject_outbox_delete();
 
 CREATE INDEX credential_outbox_undelivered ON credential_outbox (id) WHERE delivered_at IS NULL;
 
