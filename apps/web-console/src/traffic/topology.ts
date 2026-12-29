@@ -46,6 +46,8 @@ export interface TopoRoute {
   hostnames: string[];
   /** First match, as in the routes list: "prefix /api" or "= /health". */
   match: string;
+  /** The path of every match, without its kind: "/api", "/health". */
+  paths: string[];
   methods: string[];
   pipeline: PipelineStep[];
   backends: TopoBackendRef[];
@@ -166,6 +168,7 @@ export function buildTopology(config: GatewayConfig): Topology {
     listenerKnown: listenerIds.has(route.listener_id),
     hostnames: [...route.hostnames],
     match: matchSummary(route.matches[0]),
+    paths: route.matches.map((m) => m.path.value),
     methods: [...new Set(route.matches.flatMap((m) => m.methods))],
     pipeline: pipeline(route, config),
     backends: shares(route.action.backend_refs.map((ref) => ({ backendId: ref.backend_id, weight: ref.weight }))),
@@ -292,11 +295,11 @@ export function highlightFor(topology: Topology, routeIds: ReadonlySet<string>):
   return { routes, listeners, backends };
 }
 
-/** The table's search: route id, host name, path or upstream id, ignoring case; a blank query matches every route. */
+/** The table's search: route id, host name, the path of any match or upstream id, ignoring case; a blank query matches every route. */
 export function routeMatchesQuery(route: TopoRoute, query: string): boolean {
   const needle = query.trim().toLowerCase();
   if (needle === '') return true;
-  return [route.id, ...route.hostnames, route.match, ...route.backends.map((ref) => ref.backendId)].some((text) =>
+  return [route.id, ...route.hostnames, ...route.paths, ...route.backends.map((ref) => ref.backendId)].some((text) =>
     text.toLowerCase().includes(needle),
   );
 }

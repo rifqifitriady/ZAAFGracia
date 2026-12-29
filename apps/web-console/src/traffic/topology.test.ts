@@ -29,6 +29,7 @@ describe('buildTopology', () => {
         listenerKnown: true,
         hostnames: ['api.localhost'],
         match: 'prefix /api',
+        paths: ['/api'],
         methods: ['GET', 'POST'],
         pipeline: [{ kind: 'rateLimit', ids: ['ip-limit'] }],
         backends: [{ backendId: 'echo', weight: 1, share: 1 }],
@@ -187,6 +188,15 @@ describe('groupListeners', () => {
     expect(groupListeners([])).toEqual([]);
   });
 
+  it('puts plain HTTP before gRPC / HTTP/2, whatever order the listeners come in', () => {
+    const https = listener('secure', '0.0.0.0:443', 'HTTPS');
+    const http = listener('plain', '0.0.0.0:80', 'HTTP');
+    const grpc = { ...listener('rpc', '0.0.0.0:50051', 'HTTP', true), streams: ['grpc' as const] };
+    for (const order of [[grpc, http, https], [http, grpc, https], [https, grpc, http], [grpc, https, http]]) {
+      expect(groupListeners(order).map((g) => g.key)).toEqual(['https', 'http', 'grpc']);
+    }
+  });
+
   it('sorts listeners inside a group by address, numbers by value, then by id', () => {
     const [group] = groupListeners([
       listener('z', '10.0.0.1:80', 'HTTP'),
@@ -245,6 +255,18 @@ describe('routeMatchesQuery', () => {
     ['a padded query', '  web  '],
   ])('matches by %s, ignoring case', (_what, query) => {
     expect(routeMatchesQuery(orders, query)).toBe(true);
+  });
+
+  it('searches the path of every match, not only the first, and not the words of the summary', () => {
+    const config = trafficFixture();
+    config.spec.routes.find((r) => r.id === 'orders')!.matches.push({ path: { type: 'Exact', value: '/v2/health' }, methods: [] });
+    const route = buildTopology(config).routes.find((r) => r.id === 'orders')!;
+    expect(route.paths).toEqual(['/orders', '/v2/health']);
+    expect(routeMatchesQuery(route, '/V2')).toBe(true);
+    expect(routeMatchesQuery(route, '/orders')).toBe(true);
+    // "prefix" and "=" belong to the summary of the first match, not to a path.
+    expect(routeMatchesQuery(route, 'prefix')).toBe(false);
+    expect(routeMatchesQuery(route, '=')).toBe(false);
   });
 
   it('does not match text that none of the four fields holds', () => {
