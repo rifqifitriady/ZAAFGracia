@@ -84,7 +84,8 @@ test('traffic map: keyboard reaches the route node and opens the inspector; phon
     'Live traffic appears when the console is connected to a running gateway with telemetry (V7 + U3)',
   );
   const list = page.getByRole('region', { name: 'Topology' });
-  await expect(list.getByRole('link', { name: 'echo-route' })).toBeVisible();
+  // The route's own row: an upstream card's "Used by" list links the same route.
+  await expect(list.getByRole('rowheader', { name: 'echo-route' }).getByRole('link', { name: 'echo-route' })).toBeVisible();
   const diagram = page.getByRole('region', { name: 'Traffic map diagram' });
   if ((page.viewportSize()?.width ?? 0) < 768) {
     await expect(diagram).toBeHidden();
