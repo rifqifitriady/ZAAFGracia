@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
@@ -195,5 +197,69 @@ describe('TopologyTable', () => {
       expect(table.getByRole('link', { name: route.id })).toHaveAttribute('href', `/routes/${route.id}`);
     }
     expect(screen.getByRole('status')).toHaveTextContent(`${demo.spec.routes.length} of ${demo.spec.routes.length} routes`);
+  });
+});
+
+describe('TopologyTable on narrow screens', () => {
+  const css = readFileSync(resolve(__dirname, 'TopologyTable.module.css'), 'utf8');
+  const narrow = css.slice(css.indexOf('@media (max-width: 899px)'));
+
+  it('has a rule below 900 px that stacks each route into a block', () => {
+    expect(css).toContain('@media (max-width: 899px)');
+    expect(narrow).toMatch(/\.routeRow\s*\{[^}]*display:\s*block/);
+    expect(narrow).toMatch(/td::before[\s\S]*content:\s*attr\(data-label\)/);
+    // The column headers are hidden visually, not removed: the labels move into each cell.
+    expect(narrow).toMatch(/thead[\s\S]*clip/);
+  });
+
+  it('keeps the selected, lit and focused states visible in the stacked block', () => {
+    // The selected marker is a box-shadow on the row itself, so it still draws once the row is a block.
+    expect(css).toMatch(/\.selected\s*\{[^}]*box-shadow:\s*inset/);
+    // The focus ring is drawn on the row itself, inside its box, so the stacked block keeps it.
+    expect(css).toMatch(/\.routeRow:focus-visible\s*\{[^}]*outline:\s*3px[^}]*outline-offset:\s*-3px/);
+    expect(narrow).not.toMatch(/\.routeRow:focus-visible/);
+    // Forced colours remove shadows and backgrounds: the marker falls back to a border.
+    expect(css).toMatch(/@media \(forced-colors: active\)[\s\S]*\.selected\s*\{[^}]*border-inline-start/);
+  });
+
+  it('labels every cell of a route row, so the stacked block reads label then value', () => {
+    show();
+    const cells = Array.from(screen.getByRole('table').querySelectorAll('tr[data-route] > :is(th, td)'));
+    expect(cells.length).toBeGreaterThan(0);
+    for (const cell of cells) expect(cell.getAttribute('data-label')).toMatch(/^(Route|Match|Pipeline|Upstreams|Live)$/);
+  });
+
+  it('keeps the table roles in the markup, because a block layout can drop them', () => {
+    show();
+    const table = screen.getByRole('table');
+    expect(table).toHaveAttribute('role', 'table');
+    for (const part of table.querySelectorAll('thead, tbody')) expect(part).toHaveAttribute('role', 'rowgroup');
+    for (const row of table.querySelectorAll('tr')) expect(row).toHaveAttribute('role', 'row');
+    for (const head of table.querySelectorAll('thead th')) expect(head).toHaveAttribute('role', 'columnheader');
+    for (const head of table.querySelectorAll('tbody th')) expect(head).toHaveAttribute('role', 'rowheader');
+    for (const cell of table.querySelectorAll('td')) expect(cell).toHaveAttribute('role', 'cell');
+  });
+
+  it('uses only the existing colour tokens', () => {
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(css).not.toMatch(/\brgba?\(|\bhsla?\(/);
+  });
+});
+
+describe('TopologyTable accessible names', () => {
+  it('names the search box, announces the count politely and keeps every route link named by its id', () => {
+    show();
+    expect(screen.getByRole('searchbox', { name: 'Search routes' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('3 of 3 routes');
+    for (const id of ['orders', 'site', 'legacy']) {
+      // The upstream cards below also link the routes that use them: the table's own link is the one in the row header.
+      const row = screen.getByRole('table').querySelector(`tr[data-route="${id}"]`) as HTMLElement;
+      expect(within(row).getByRole('link', { name: id })).toBeInTheDocument();
+    }
+  });
+
+  it('gives each upstream bar no accessible name of its own: the share is text next to it', () => {
+    show();
+    for (const bar of document.querySelectorAll('[data-bar]')) expect(bar).toHaveAttribute('aria-hidden', 'true');
   });
 });

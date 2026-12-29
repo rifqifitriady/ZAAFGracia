@@ -106,6 +106,7 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
   const moreMethods = route.methods.length - methods.length;
   return (
     <tr
+      role="row"
       data-route={route.id}
       data-lit={lit === undefined ? undefined : String(lit)}
       aria-current={isSelected ? 'true' : undefined}
@@ -132,12 +133,12 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
         }
       }}
     >
-      <th scope="row" data-label={t.column.route} className={styles.routeCell}>
+      <th role="rowheader" scope="row" data-label={t.column.route} className={styles.routeCell}>
         <Link to={routePath(route.id)} className={styles.link}>
           {route.id}
         </Link>
       </th>
-      <td data-label={t.column.match}>
+      <td role="cell" data-label={t.column.match}>
         <span className={styles.match}>
           <span className={styles.chips}>
             {methods.map((method) => (
@@ -151,10 +152,10 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
           </span>
         </span>
       </td>
-      <td data-label={t.column.pipeline}>
+      <td role="cell" data-label={t.column.pipeline}>
         <PipelineChips steps={route.pipeline} />
       </td>
-      <td data-label={t.column.upstreams}>
+      <td role="cell" data-label={t.column.upstreams}>
         <ul className={styles.upstreams}>
           {route.backends.map((ref, i) => (
             <li key={`${ref.backendId}-${i}`}>
@@ -167,7 +168,7 @@ function RouteRow({ route, feed, selected, highlighted, onHover, onFocusRoute, o
           ))}
         </ul>
       </td>
-      <td data-label={t.column.live}>
+      <td role="cell" data-label={t.column.live}>
         <LiveCell metrics={feed?.routes?.[route.id]} />
       </td>
     </tr>
@@ -187,8 +188,8 @@ function ListenerHeader({ listener, routes, feed }: { listener: TopoListener; ro
   const group = listenerGroup(listener);
   const rate = listenerRate(routes, feed);
   return (
-    <tr className={styles.listenerRow}>
-      <th scope="rowgroup" colSpan={5}>
+    <tr role="row" className={styles.listenerRow}>
+      <th role="rowheader" scope="rowgroup" colSpan={5}>
         <span className={styles.listenerHead}>
           <span className={styles.listenerId}>{listener.id}</span>
           <Badge tone={GROUP_TONE[group]}>{t.protocolChip[group]}</Badge>
@@ -250,15 +251,16 @@ export function TopologyTable({
         <p className={styles.quiet}>{t.noMatch}</p>
       ) : (
         <div className={styles.tableWrap}>
-          <table className={styles.table}>
+          {/* The roles are written out: below 900 px the cells are laid out as blocks, which can drop the native table roles. */}
+          <table role="table" className={styles.table}>
             <caption className="visually-hidden">{t.tableCaption}</caption>
-            <thead>
-              <tr>
-                <th scope="col">{t.column.route}</th>
-                <th scope="col">{t.column.match}</th>
-                <th scope="col">{t.column.pipeline}</th>
-                <th scope="col">{t.column.upstreams}</th>
-                <th scope="col">{t.column.live}</th>
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">{t.column.route}</th>
+                <th role="columnheader" scope="col">{t.column.match}</th>
+                <th role="columnheader" scope="col">{t.column.pipeline}</th>
+                <th role="columnheader" scope="col">{t.column.upstreams}</th>
+                <th role="columnheader" scope="col">{t.column.live}</th>
               </tr>
             </thead>
             {listeners.map((listener) => {
@@ -266,11 +268,11 @@ export function TopologyTable({
               const shown = visible.filter((r) => r.listenerKnown && r.listenerId === listener.id);
               if (searching && shown.length === 0) return null;
               return (
-                <tbody key={listener.id}>
+                <tbody role="rowgroup" key={listener.id}>
                   <ListenerHeader listener={listener} routes={all} feed={feed} />
                   {all.length === 0 ? (
-                    <tr className={styles.emptyRow}>
-                      <td colSpan={5}>{t.noRoutesRow}</td>
+                    <tr role="row" className={styles.emptyRow}>
+                      <td role="cell" colSpan={5}>{t.noRoutesRow}</td>
                     </tr>
                   ) : (
                     shown.map((route) => <RouteRow key={route.id} route={route} feed={feed} {...tie} />)
@@ -282,9 +284,9 @@ export function TopologyTable({
               const shown = visible.filter((r) => !r.listenerKnown && r.listenerId === id);
               if (shown.length === 0) return null;
               return (
-                <tbody key={`unknown-${id}`}>
-                  <tr className={`${styles.listenerRow} ${styles.unknown}`}>
-                    <th scope="rowgroup" colSpan={5}>
+                <tbody role="rowgroup" key={`unknown-${id}`}>
+                  <tr role="row" className={`${styles.listenerRow} ${styles.unknown}`}>
+                    <th role="rowheader" scope="rowgroup" colSpan={5}>
                       {t.unknownListenerRow(id)}
                     </th>
                   </tr>

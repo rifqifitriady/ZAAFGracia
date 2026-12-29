@@ -267,3 +267,61 @@
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
+
+/* Below 900 px the table becomes one block per route: the header row is hidden and each cell shows its own label. */
+@media (max-width: 899px) {
+  .table,
+  .table tbody,
+  .listenerRow,
+  .listenerRow > th,
+  .emptyRow,
+  .emptyRow > td {
+    display: block;
+  }
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .table tbody {
+    margin-bottom: var(--space-4);
+  }
+  .routeRow {
+    display: block;
+    margin-bottom: var(--space-2);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-tile);
+  }
+  /* Two classes: the wide-screen cell rules (padding, bottom border) have a higher specificity than one class. */
+  .table .routeRow > th,
+  .table .routeRow > td {
+    display: grid;
+    grid-template-columns: 7rem minmax(0, 1fr);
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 0;
+  }
+  .routeRow > td::before,
+  .routeRow > th::before {
+    content: attr(data-label);
+    color: var(--color-muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .path {
+    max-width: none;
+  }
+}
+
+/* Forced colours drop shadows and backgrounds: mark the selected and the lit row with the system colours instead. */
+@media (forced-colors: active) {
+  .selected {
+    border-inline-start: 4px solid Highlight;
+  }
+  .routeRow:not(:focus-visible):is(:hover, .lit) {
+    outline: 1px dashed CanvasText;
+    outline-offset: -1px;
+  }
+}
