@@ -482,9 +482,12 @@ def test_after_a_failure_a_quiet_accepted_watch_does_not_restore_trust_but_an_ev
             async with running(inf):
                 await until(lambda: inf.synced)
                 r.fake.fail("GET", "/apis/gateway.networking.k8s.io/v1/namespaces/ns/gateways", 500, "InternalError", count=1)
+                dropped = list(r.fake.watchers)
                 r.fake.drop_watchers()  # the next watch request is answered 500, the one after it is accepted and quiet
                 await until(lambda: inf.failure == "api_unreachable")
-                await until(lambda: len(r.fake.watchers) == 1)  # the server accepted the watch (HTTP 200)
+                # The server accepted the new watch (HTTP 200). The dropped one leaves the list only when its handler has run,
+                # so a count alone could be satisfied by it on a busy machine.
+                await until(lambda: len(r.fake.watchers) == 1 and all(r.fake.watchers[0] is not old for old in dropped))
                 watch_requests = [req for req in r.fake.seen("GET") if req.query.get("watch") == "true"]
                 assert len(watch_requests) >= 3  # the first watch, the one answered 500, and this one
                 for _ in range(20):  # the accepted, quiet watch stays untrusted for as long as it is quiet

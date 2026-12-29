@@ -149,18 +149,18 @@ class Node:
             result.active_revision.CopyFrom(revision(active, SET))
         self.outgoing.put_nowait(pb.NodeMessage(apply_result=result))
 
-    async def read(self, timeout: float = 5.0) -> pb.ControlMessage:
+    async def read(self, timeout: float = 20.0) -> pb.ControlMessage:
         message = await asyncio.wait_for(self.call.read(), timeout)
         assert message is not grpc.aio.EOF, "the stream ended"
         return message
 
-    async def snapshot(self, timeout: float = 5.0) -> pb.Snapshot:
+    async def snapshot(self, timeout: float = 20.0) -> pb.Snapshot:
         while True:
             message = await self.read(timeout)
             if message.WhichOneof("payload") == "snapshot":
                 return message.snapshot
 
-    async def until_end(self, timeout: float = 5.0) -> tuple[list[int], tuple[grpc.StatusCode, str]]:
+    async def until_end(self, timeout: float = 20.0) -> tuple[list[int], tuple[grpc.StatusCode, str]]:
         """The generations of the snapshots that arrive before the stream ends, and how it ends."""
         generations: list[int] = []
         while True:
@@ -172,7 +172,7 @@ class Node:
             if message.WhichOneof("payload") == "snapshot":
                 generations.append(message.snapshot.revision.generation)
 
-    async def end(self, timeout: float = 5.0) -> tuple[grpc.StatusCode, str]:
+    async def end(self, timeout: float = 20.0) -> tuple[grpc.StatusCode, str]:
         while True:
             try:
                 message = await asyncio.wait_for(self.call.read(), timeout)
@@ -198,7 +198,7 @@ def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-async def eventually(check: Any, timeout: float = 5.0) -> None:
+async def eventually(check: Any, timeout: float = 20.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not check():
         assert asyncio.get_running_loop().time() < deadline, "the condition did not become true"

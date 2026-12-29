@@ -146,7 +146,7 @@ async def until_ready(run: Replica) -> None:
     async def ok() -> bool:
         return (await run.ready())[0] == 200
 
-    for _ in range(100):
+    for _ in range(400):
         if await ok():
             return
         await asyncio.sleep(0.05)

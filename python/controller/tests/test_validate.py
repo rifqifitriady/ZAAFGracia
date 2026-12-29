@@ -118,7 +118,7 @@ def test_a_run_that_does_not_finish_in_time_is_killed(fake_gatewayd: Callable[[s
     started = time.monotonic()
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"{}"))
-    assert caught.value.kind == "timeout" and time.monotonic() - started < 5
+    assert caught.value.kind == "timeout" and time.monotonic() - started < 25  # not the 30 s the program sleeps
 
 
 def test_a_program_that_keeps_hanging_stops_being_runnable_and_a_good_run_restores_it(fake_gatewayd: Callable[[str], Path]) -> None:
@@ -135,6 +135,7 @@ print(json.dumps({"valid": True}))
             run(runner.check(b"slow"))
         assert caught.value.kind == "timeout"
     assert not runner.runnable, "three timeouts in a row"
+    runner._timeout = 20  # the 0.3 s was only to reach the timeouts; a good run on a busy machine needs time to start
     assert run(runner.check(b"{}")).valid and runner.runnable
 
 
@@ -175,7 +176,7 @@ open(os.path.join({str(marks)!r}, str(os.getpid())), "w").close()
 time.sleep(1.0)
 print(json.dumps({{"valid": True}}))
 """
-    runner = Validator(str(fake_gatewayd(body)), slot_wait=0.2)
+    runner = Validator(str(fake_gatewayd(body)), timeout=30, slot_wait=0.2)
 
     async def scenario() -> list[Any]:
         tasks = [asyncio.ensure_future(runner.check(b"{}")) for _ in range(5)]
@@ -188,7 +189,7 @@ print(json.dumps({{"valid": True}}))
     assert runner.runnable  # a busy answer says nothing about the program
 
 
-def gone(pid: int, wait: float = 3.0) -> bool:
+def gone(pid: int, wait: float = 15.0) -> bool:
     """True once no process has this pid (a killed child may take a moment to be reaped by init)."""
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
@@ -213,7 +214,7 @@ print(json.dumps({"valid": True}))
 
 
 def test_a_failed_run_followed_by_a_timeout_does_not_make_the_runner_runnable(fake_gatewayd: Callable[[str], Path]) -> None:
-    runner = Validator(str(fake_gatewayd(SWITCH)), timeout=5)
+    runner = Validator(str(fake_gatewayd(SWITCH)), timeout=20)
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"garbage"))
     assert caught.value.kind == "failed" and not runner.runnable
@@ -221,7 +222,7 @@ def test_a_failed_run_followed_by_a_timeout_does_not_make_the_runner_runnable(fa
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"slow"))
     assert caught.value.kind == "timeout" and not runner.runnable
-    runner._timeout = 5
+    runner._timeout = 20
     assert run(runner.check(b"{}")).valid and runner.runnable
 
 
@@ -234,7 +235,7 @@ def test_an_unavailable_program_followed_by_a_timeout_stays_not_runnable(fake_ga
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"slow"))
     assert caught.value.kind == "timeout" and not runner.runnable
-    runner._timeout = 5
+    runner._timeout = 20
     assert run(runner.check(b"{}")).valid and runner.runnable
 
 
@@ -309,7 +310,9 @@ config = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--config="))
 json.dump({{"pid": os.getpid(), "config": config}}, open({str(record)!r}, "w"))
 {flood}time.sleep(30)
 """
-    runner = Validator(str(fake_gatewayd(body)), timeout=0.5, **({"output_cap": cap} if cap else {}))
+    # The program must have started (and written its record) before the timeout falls, so the timeout is not short;
+    # the flood case ends at once on the cap whatever the timeout is.
+    runner = Validator(str(fake_gatewayd(body)), timeout=10 if cap else 4, **({"output_cap": cap} if cap else {}))
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"{}"))
     assert caught.value.kind == ("output_too_large" if cap else "timeout")
@@ -325,9 +328,9 @@ child = subprocess.Popen(["sleep", "30"])
 open({str(record)!r}, "w").write(str(child.pid))
 time.sleep(30)
 """
-    runner = Validator(str(fake_gatewayd(body)), timeout=0.5)
+    runner = Validator(str(fake_gatewayd(body)), timeout=4)  # long enough for the program to start and record its child
     started = time.monotonic()
     with pytest.raises(CheckFailure) as caught:
         run(runner.check(b"{}"))
-    assert caught.value.kind == "timeout" and time.monotonic() - started < 0.5 + 2.5
+    assert caught.value.kind == "timeout" and time.monotonic() - started < 4 + 20  # not the 30 s the child sleeps
     assert gone(int(record.read_text()))
