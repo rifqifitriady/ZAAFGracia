@@ -258,6 +258,7 @@ mod tests {
                 private_key_ref: None,
             }),
             client_ip: None,
+            client_auth: None,
         }
     }
 

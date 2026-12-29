@@ -172,7 +172,10 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
         Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
-        Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
+        Policy::IpAccess(_)
+        | Policy::Cors(_)
+        | Policy::ClientCert(_)
+        | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
 
@@ -235,6 +238,7 @@ impl PolicySet {
                     Policy::IpAccess(_)
                     | Policy::Cors(_)
                     | Policy::Authorization(_)
+                    | Policy::ClientCert(_)
                     | Policy::ResponseCache(_) => None,
                 };
                 if let Some(kind) = kind {

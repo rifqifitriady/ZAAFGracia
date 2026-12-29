@@ -1,0 +1,1696 @@
+{
+  "$comment": "Parity cases for the client certificate configuration shapes: the listener `client_auth` block and the `client_cert` policy. The JSON Schema (contracts/config/native-v1alpha1.schema.json) and the Rust parser (gateway_config::parse_config) must give each case the verdict written here; a case that carries `compile` is also held to that verdict by compile_config (`accept`, or the code of the first problem it must report). A case whose two verdicts differ must carry a `divergence` that says why. Consumed by crates/gateway-config/tests/client_auth_config_parity.rs and apps/web-console/src/schema/clientAuthConfigParity.test.ts.",
+  "version": 1,
+  "base": {
+    "apiVersion": "gateway.example.org/v1alpha1",
+    "kind": "GatewayConfig",
+    "metadata": {
+      "name": "parity"
+    },
+    "spec": {
+      "listeners": [
+        {
+          "id": "http",
+          "address": "127.0.0.1:8080",
+          "protocol": "HTTP",
+          "http2": false
+        }
+      ],
+      "admin": {
+        "socket_path": "/run/gateway/admin.sock"
+      },
+      "telemetry": {
+        "metrics_address": "127.0.0.1:9090",
+        "log_level": "info"
+      },
+      "limits": {
+        "max_in_flight": 1024,
+        "max_header_bytes": 32768,
+        "max_body_bytes": 16777216
+      },
+      "timeouts": {
+        "connect_ms": 1000,
+        "upstream_header_ms": 5000,
+        "idle_ms": 60000,
+        "total_ms": 30000
+      },
+      "backends": [
+        {
+          "id": "echo",
+          "protocol": "HTTP1",
+          "load_balancing": "round_robin",
+          "endpoints": [
+            {
+              "address": "127.0.0.1:9000",
+              "weight": 1
+            }
+          ],
+          "tls": {
+            "enabled": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "id": "echo-route",
+          "listener_id": "http",
+          "hostnames": [
+            "api.localhost"
+          ],
+          "matches": [
+            {
+              "path": {
+                "type": "PathPrefix",
+                "value": "/api"
+              },
+              "methods": [
+                "GET",
+                "POST"
+              ]
+            }
+          ],
+          "action": {
+            "type": "forward",
+            "backend_refs": [
+              {
+                "backend_id": "echo",
+                "weight": 1
+              }
+            ]
+          },
+          "policy_ids": [],
+          "plugin_ids": []
+        }
+      ],
+      "policies": [],
+      "plugins": []
+    }
+  },
+  "cases": [
+    {
+      "id": "listener_ca_file",
+      "what": "a CA file, every default",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/etc/gateway/tls/clients.pem"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "listener_ca_ref",
+      "what": "a CA by secret reference",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_ref": "client-ca"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "listener_all_fields",
+      "what": "mode, depth and a file",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "mode": "required",
+              "ca_file": "/c.pem",
+              "max_chain_depth": 8
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "listener_empty",
+      "what": "no source",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {}
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_both_sources",
+      "what": "a file and a reference",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem",
+              "ca_ref": "client-ca"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_mode_unknown",
+      "what": "a mode that is not optional or required",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "mode": "strict",
+              "ca_file": "/c.pem"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_depth_zero",
+      "what": "depth below 1",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem",
+              "max_chain_depth": 0
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_depth_nine",
+      "what": "depth above 8",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem",
+              "max_chain_depth": 9
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_depth_text",
+      "what": "depth as text",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem",
+              "max_chain_depth": "3"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_ref_not_a_secret_id",
+      "what": "a reference that is not a secret id",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_ref": "Client_CA"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_empty_file",
+      "what": "an empty path",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": ""
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_unknown_field",
+      "what": "a field the block does not have",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem",
+              "crl_file": "/crl.pem"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "listener_null",
+      "what": "an explicit null",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": null
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "The gateway reads an explicit null on an optional field as absent; the schema requires an object."
+    },
+    {
+      "id": "listener_on_http",
+      "what": "client_auth on a plain HTTP listener: the compile step refuses it",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8080",
+            "protocol": "HTTP",
+            "http2": false,
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "MISSING_DEPENDENCY"
+    },
+    {
+      "id": "policy_minimal",
+      "what": "one mapping by URI",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_by_dns",
+      "what": "a mapping by DNS name",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_dns": "orders.acme.test"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_by_spki",
+      "what": "a mapping by key hash",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "spki_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_full_row",
+      "what": "tenant, scopes and roles",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "tenant": "acme",
+                "scopes": [
+                  "orders:read"
+                ],
+                "roles": [
+                  "ops"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_digit_consumer",
+      "what": "a consumer id may start with a digit",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "1st-partner",
+                "san_uri": "spiffe://acme/a"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_revoked_both_kinds",
+      "what": "revocations by certificate and by key",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "revoked": [
+              {
+                "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              {
+                "spki_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_flags",
+      "what": "allow_any_authenticated and identity.forward",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true,
+            "identity": {
+              "forward": true
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_no_mappings",
+      "what": "the mappings are required",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_empty_mappings",
+      "what": "at least one mapping",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": []
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_row_without_key",
+      "what": "a row names no certificate attribute",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_row_two_keys",
+      "what": "a row names two certificate attributes",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "san_dns": "a.test"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_row_without_consumer",
+      "what": "a row needs a consumer",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/a"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_consumer_uppercase",
+      "what": "a consumer id is lower case",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "Orders",
+                "san_uri": "spiffe://acme/a"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_consumer_64",
+      "what": "a consumer id has at most 63 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "san_uri": "spiffe://acme/a"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_tenant_not_slug",
+      "what": "a tenant is a slug",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "tenant": "9acme"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_dns_wildcard",
+      "what": "no wildcard names",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_dns": "*.acme.test"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_dns_uppercase",
+      "what": "DNS names are lower case",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_dns": "Orders.Acme.Test"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_dns_trailing_dot",
+      "what": "no trailing dot",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_dns": "orders.acme.test."
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_uri_without_scheme",
+      "what": "a URI has a scheme",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "orders"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_uri_with_space",
+      "what": "a URI has no spaces",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a b"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_spki_uppercase",
+      "what": "hash digits are lower case",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_spki_short",
+      "what": "a hash has 64 digits",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "spki_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_scopes_nine",
+      "what": "at most 8 scopes",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "scopes": [
+                  "s0",
+                  "s1",
+                  "s2",
+                  "s3",
+                  "s4",
+                  "s5",
+                  "s6",
+                  "s7",
+                  "s8"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_scope_with_space",
+      "what": "a scope has no spaces",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "scopes": [
+                  "orders read"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_scope_33_bytes",
+      "what": "a scope has at most 32 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a",
+                "roles": [
+                  "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_revoked_empty_row",
+      "what": "a revocation names one attribute",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "revoked": [
+              {}
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_revoked_two_keys",
+      "what": "a revocation does not name two",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "revoked": [
+              {
+                "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "spki_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_revoked_bad_hash",
+      "what": "a revoked hash has 64 lower-case digits",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "revoked": [
+              {
+                "cert_sha256": "xyz"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_identity_unknown_field",
+      "what": "identity has forward only",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "identity": {
+              "claims": []
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_unknown_field",
+      "what": "a field the policy does not have",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "credential_set": "partners"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse"
+    },
+    {
+      "id": "policy_duplicate_row",
+      "what": "the same key twice: only the gateway can see it",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "consumer": "orders",
+                "san_uri": "spiffe://acme/a"
+              },
+              {
+                "consumer": "billing",
+                "san_uri": "spiffe://acme/a"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "refuse",
+      "divergence": "JSON Schema cannot say that one field of an item is unique among the items; the Rust structure check refuses the same attribute value in two rows."
+    },
+    {
+      "id": "policy_duplicate_revocation",
+      "what": "the same revoked hash twice",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "revoked": [
+              {
+                "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              {
+                "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "refuse",
+      "divergence": "As policy_duplicate_row: uniqueness of one field among the items is not expressible in the schema."
+    },
+    {
+      "id": "route_mtls_with_authorization",
+      "what": "the usual shape: client_auth, client_cert, authorization",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "scopes_any": [
+                "orders:read"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "route_mtls_allow_any",
+      "what": "client_cert without authorization needs allow_any_authenticated",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "route_mtls_without_authorization",
+      "what": "client_cert alone is refused",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ]
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "MISSING_DEPENDENCY"
+    },
+    {
+      "id": "route_mtls_without_client_auth",
+      "what": "the listener does not ask for certificates",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "MISSING_DEPENDENCY"
+    },
+    {
+      "id": "route_two_mtls_policies",
+      "what": "at most one client_cert policy on a route",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true
+          },
+          {
+            "id": "mtls-two",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "mtls-two"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "CONFLICTING_POLICIES"
+    },
+    {
+      "id": "route_consumer_rate_limit",
+      "what": "a consumer rate limit works with a client_cert policy",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ],
+            "allow_any_authenticated": true
+          },
+          {
+            "id": "per-consumer",
+            "kind": "local_rate_limit",
+            "rate_per_second": 5,
+            "burst": 10,
+            "key": "consumer"
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "per-consumer"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "route_consumer_prefix_client_cert",
+      "what": "an authorization rule may name a client_cert consumer",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders",
+                "scopes": [
+                  "orders:read"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "consumers_any": [
+                "client_cert:suspended"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    }
+  ]
+}

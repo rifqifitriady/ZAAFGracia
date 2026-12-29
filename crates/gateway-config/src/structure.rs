@@ -46,6 +46,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         if let Some(client_ip) = &l.client_ip {
             check_client_ip(&mut c, &format!("{p}/client_ip"), client_ip);
         }
+        c.problems.extend(crate::client_auth::check_listener(i, l));
     }
 
     c.length("/spec/admin/socket_path", &spec.admin.socket_path, 1, 512);
@@ -240,6 +241,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
             Policy::Cors(cors) => check_cors(&mut c, &p, cors),
             Policy::Authorization(a) => check_authorization(&mut c, &p, a),
             Policy::ResponseCache(cache) => check_response_cache(&mut c, &p, cache),
+            Policy::ClientCert(cert) => {
+                c.problems.extend(crate::client_auth::check_policy(i, cert))
+            }
         }
     }
 

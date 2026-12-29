@@ -89,3 +89,81 @@ fn files_reference_nothing_so_any_secret_is_unreferenced() {
     let one = SecretBundle::from_entries(vec![entry("stray")]).unwrap();
     assert_eq!(check_refs(&config, &one).len(), 1);
 }
+
+fn compiled_with_client_ca(
+    tls: serde_json::Value,
+    client_auth: serde_json::Value,
+) -> gateway_config::CompiledConfig {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] = tls;
+    doc["spec"]["listeners"][0]["client_auth"] = client_auth;
+    let native = parse_config(&common::bytes(&doc)).unwrap();
+    compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+#[test]
+fn a_client_ca_reference_is_found_and_its_secret_is_used() {
+    let config = compiled_with_client_ca(
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" }),
+        json!({ "ca_ref": "client-ca" }),
+    );
+    let ok = SecretBundle::from_entries(vec![
+        entry("edge-cert"),
+        entry("edge-key"),
+        entry("client-ca"),
+    ])
+    .unwrap();
+    assert!(check_refs(&config, &ok).is_empty());
+
+    let without_ca =
+        SecretBundle::from_entries(vec![entry("edge-cert"), entry("edge-key")]).unwrap();
+    assert_eq!(
+        seen(&check_refs(&config, &without_ca)),
+        [(SECRET_MISSING, "/spec/listeners/0/client_auth/ca_ref")]
+    );
+
+    let extra = SecretBundle::from_entries(vec![
+        entry("edge-cert"),
+        entry("edge-key"),
+        entry("client-ca"),
+        entry("stray"),
+    ])
+    .unwrap();
+    assert_eq!(
+        seen(&check_refs(&config, &extra)),
+        [(SECRET_UNREFERENCED, "/secrets/stray")]
+    );
+}
+
+#[test]
+fn a_client_ca_reference_counts_when_the_listener_certificate_comes_from_files() {
+    let config = compiled_with_client_ca(
+        json!({ "certificate_file": "/c.pem", "private_key_file": "/k.pem" }),
+        json!({ "ca_ref": "client-ca" }),
+    );
+    let only_ca = SecretBundle::from_entries(vec![entry("client-ca")]).unwrap();
+    assert!(check_refs(&config, &only_ca).is_empty());
+    assert_eq!(
+        seen(&check_refs(&config, &SecretBundle::empty())),
+        [(SECRET_MISSING, "/spec/listeners/0/client_auth/ca_ref")]
+    );
+}
+
+#[test]
+fn a_client_ca_file_references_nothing_so_a_pinned_ca_secret_is_unreferenced() {
+    let config = compiled_with_client_ca(
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" }),
+        json!({ "ca_file": "/c.pem" }),
+    );
+    let pinned = SecretBundle::from_entries(vec![
+        entry("edge-cert"),
+        entry("edge-key"),
+        entry("client-ca"),
+    ])
+    .unwrap();
+    assert_eq!(
+        seen(&check_refs(&config, &pinned)),
+        [(SECRET_UNREFERENCED, "/secrets/client-ca")]
+    );
+}

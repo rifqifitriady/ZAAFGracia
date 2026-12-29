@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::client_auth::{ClientAuth, ClientCertPolicy};
 use crate::error::nested;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -71,6 +72,10 @@ pub struct Listener {
     /// Absent: the TCP peer is the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<ClientIp>,
+    /// Which client certificates the TLS handshake accepts. Absent: the
+    /// listener asks for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<ClientAuth>,
 }
 
 /// `listeners[].client_ip`. `compile_config` resolves the defaults
@@ -574,6 +579,8 @@ pub enum Policy {
     Authorization(AuthorizationPolicy),
     #[serde(rename = "response_cache")]
     ResponseCache(ResponseCachePolicy),
+    #[serde(rename = "client_cert")]
+    ClientCert(ClientCertPolicy),
 }
 
 /// Reads `kind` first, then deserializes the matching struct on its own so the
@@ -591,6 +598,7 @@ impl<'de> Deserialize<'de> for Policy {
             "cors",
             "authorization",
             "response_cache",
+            "client_cert",
         ];
 
         let Value::Object(mut object) = Value::deserialize(deserializer)? else {
@@ -614,6 +622,7 @@ impl<'de> Deserialize<'de> for Policy {
             "cors" => from_value(value).map(Policy::Cors),
             "authorization" => from_value(value).map(Policy::Authorization),
             "response_cache" => from_value(value).map(Policy::ResponseCache),
+            "client_cert" => from_value(value).map(Policy::ClientCert),
             other => Err(nested(
                 "/kind",
                 &D::Error::unknown_variant(other, KINDS).to_string(),
@@ -640,6 +649,7 @@ impl Policy {
             Policy::Cors(p) => &p.id,
             Policy::Authorization(p) => &p.id,
             Policy::ResponseCache(p) => &p.id,
+            Policy::ClientCert(p) => &p.id,
         }
     }
 }
