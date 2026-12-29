@@ -96,18 +96,31 @@ def test_no_result_within_120_seconds_expires_the_lane() -> None:
     assert not lane.expired(219.9) and lane.expired(220.0) and lane.deadline() == 220.0
 
 
-def test_snapshots_wait_for_the_key_sets_they_declare() -> None:
+def test_the_first_snapshot_that_declares_a_key_set_waits_until_the_stream_holds_it() -> None:
     lanes = Lanes(True, reported={"partners": (1, 4)})
     lanes.declare({"partners", "internal"}, {"partners": Head(1, 5, 0.0), "internal": Head(1, 2, 0.0)})
     assert not lanes.ready({"partners", "internal"})
     lanes.lanes["partners"].held = (1, 5)
+    assert lanes.ready({"partners"}) and not lanes.ready({"partners", "internal"})
     lanes.lanes["internal"].held = (1, 2)
     assert lanes.ready({"partners", "internal"}) and lanes.ready(set())
-    lanes.declare({"partners", "internal"}, {"partners": Head(1, 6, 0.0)})  # a newer generation is needed again
-    assert not lanes.ready({"partners"})
     lanes.declare({"partners"}, {})
     assert "internal" not in lanes.lanes  # least privilege: a key set that is no longer declared is dropped
     assert not Lanes(False).ready({"partners"}) and Lanes(False).ready(set())
+
+
+def test_a_later_snapshot_does_not_wait_for_a_key_set_the_stream_already_holds() -> None:
+    lanes = Lanes(True)
+    lanes.declare({"partners"}, {"partners": Head(1, 5, 0.0)})
+    lane = lanes.lanes["partners"]
+    lane.sent("full", 1, 5, 0.0)
+    lane.on_result(1, 5, True, [], 0.1)
+    assert lanes.ready({"partners"})
+    newer = Head(1, 6, 1.0)  # the key set moves on and the node refuses its newest generation for good
+    lane.sent(lane.plan(1.0, newer) or "", 1, 6, 1.0)
+    assert lane.on_result(1, 6, False, ["CREDENTIAL_SET_TOO_LARGE"], 1.1).kind == "blocked"
+    lanes.declare({"partners"}, {"partners": newer})  # the next revision that declares it
+    assert lanes.ready({"partners"})  # it is not held back by that generation; the node's own check stays the net
 
 
 def test_the_gate_lets_sixteen_full_sets_through_oldest_first() -> None:

@@ -197,7 +197,8 @@ def test_a_revocation_reaches_a_current_node_as_one_delta_after_the_spacing(data
         assert lookup in node.credentials
         await change(database, set_id, lookup)
         await w.consumer.refresh()
-        assert await w.consumer.hold_reason(session, await w.declare(session, 2)) == "credentials_pending"  # the snapshot needs the newer generation
+        # The stream holds the key set: a later snapshot that declares it is not held for the newer generation (spec 5.2 step 6).
+        assert await w.consumer.hold_reason(session, await w.declare(session, 2)) is None
         assert snapshot.needs == (KEY_SET,)
         assert await w.pump(session, after_snapshot=False) == []  # the full set was written 0 s ago: 500 ms apart
         w.now[0] += 0.6
