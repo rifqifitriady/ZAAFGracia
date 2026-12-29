@@ -19,7 +19,7 @@ const t = strings.traffic;
 /** `undefined` without a highlight; otherwise whether the thing is on the highlighted path. */
 const litAttr = (highlight: Highlight | null | undefined, on: boolean) => (highlight ? String(on) : undefined);
 
-/** Cuts text to roughly `max` characters; the full text stays in the title and the list view. */
+/** Cuts text to roughly `max` characters; the full text stays in the title and the table. */
 function fit(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}…`;
 }
@@ -188,7 +188,7 @@ function ServiceGroup({ node, lit }: { node: LaidService; lit?: string }) {
 
 /**
  * The map itself, drawn in SVG from the layout, at `size` when given (the zoom level of MapCanvas). Routes and upstreams are links to their inspector
- * or editor; every other shape is decoration here, because the list view carries the same facts.
+ * or editor; every other shape is decoration here, because the table carries the same facts.
  */
 export function TrafficDiagram({
   layout,

@@ -390,7 +390,7 @@ g[data-lit='false']:not(:focus-within) {
   font-family: var(--font-mono);
 }
 
-/* Phones: the list view is the map. */
+/* Phones: the table is the whole map. */
 @media (max-width: 767px) {
   .mapCard {
     display: none;

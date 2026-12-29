@@ -96,7 +96,7 @@ export function MapCanvas({ layout, highlight }: { layout: Layout; highlight?: H
     const el = viewport.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (el.offsetWidth === 0) return; // hidden (phones get the list view)
+      if (el.offsetWidth === 0) return; // hidden (phones get the table)
       const next = { width: el.offsetWidth, scrollbar: el.offsetHeight - el.clientHeight };
       setBox((prev) => (prev && prev.width === next.width && prev.scrollbar === next.scrollbar ? prev : next));
     });

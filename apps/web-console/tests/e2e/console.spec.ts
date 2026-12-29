@@ -77,7 +77,7 @@ for (const { name, path, heading } of pages) {
   });
 }
 
-test('traffic map: keyboard reaches the route node and opens the inspector; phones get the list', async ({ page }) => {
+test('traffic map: keyboard reaches the route node and opens the inspector; phones get the table', async ({ page }) => {
   await page.goto('/traffic');
   await expect(page.getByRole('heading', { level: 1, name: 'Traffic map' })).toBeVisible();
   await expect(page.getByRole('note')).toContainText(
@@ -105,7 +105,7 @@ test('traffic map: keyboard reaches the route node and opens the inspector; phon
 });
 
 test('traffic map: zoom in, out and reset by buttons, keys and Ctrl + wheel; drag pans without opening a node', async ({ page }) => {
-  test.skip((page.viewportSize()?.width ?? 0) < 768, 'Phones get the list view instead of the map');
+  test.skip((page.viewportSize()?.width ?? 0) < 768, 'Phones get the table instead of the map');
   await page.goto('/traffic');
   const diagram = page.getByRole('region', { name: 'Traffic map diagram' });
   const controls = page.getByRole('group', { name: 'Zoom' });
