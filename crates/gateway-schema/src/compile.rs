@@ -7,7 +7,7 @@ use std::io;
 use serde_json::{Map, Value};
 
 use crate::limits;
-use crate::pointer::{push_index, push_segment};
+use crate::pointer::{cut_to_segments, push_index, push_segment};
 use crate::problem::{Note, NoteCode, SchemaCode, SchemaProblem};
 use crate::text::sanitize_text;
 
@@ -110,16 +110,22 @@ impl CompiledSchema {
 #[derive(Debug)]
 pub struct Compiled {
     pub schema: CompiledSchema,
+    /// At most `limits::MAX_PROBLEMS` entries, each with a pointer cut to
+    /// `limits::MAX_POINTER_BYTES` on a segment boundary.
     pub notes: Vec<Note>,
+    /// Notes found beyond the cap and not kept.
+    pub dropped_notes: usize,
 }
 
 /// A schema that did not pass. `problems` is never empty and holds at most
 /// `limits::MAX_PROBLEMS` entries in a fixed order (keys are visited in sorted order);
-/// `truncated` is true when more were found.
+/// `truncated` is true when more were found. `notes` follows the same rule as
+/// [`Compiled::notes`]; `dropped_notes` counts the ones beyond the cap.
 #[derive(Debug)]
 pub struct Rejected {
     pub problems: Vec<SchemaProblem>,
     pub notes: Vec<Note>,
+    pub dropped_notes: usize,
     pub truncated: bool,
 }
 
@@ -164,6 +170,7 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
                     stats,
                 },
                 notes: builder.notes,
+                dropped_notes: builder.dropped_notes,
             })
         }
         _ => Err(builder.reject()),
@@ -182,6 +189,7 @@ struct Builder {
     problems: Vec<SchemaProblem>,
     truncated: bool,
     notes: Vec<Note>,
+    dropped_notes: usize,
     formats_seen: BTreeSet<String>,
     annotations_seen: BTreeSet<&'static str>,
     ignored: usize,
@@ -196,6 +204,7 @@ impl Builder {
             problems: Vec::new(),
             truncated: false,
             notes: Vec::new(),
+            dropped_notes: 0,
             formats_seen: BTreeSet::new(),
             annotations_seen: BTreeSet::new(),
             ignored: 0,
@@ -207,6 +216,7 @@ impl Builder {
         Rejected {
             problems: self.problems,
             notes: self.notes,
+            dropped_notes: self.dropped_notes,
             truncated: self.truncated,
         }
     }
@@ -225,6 +235,23 @@ impl Builder {
             code,
             pointer,
             keyword: keyword.map(|k| sanitize_text(k, limits::MAX_TEXT_BYTES)),
+        });
+    }
+
+    /// Keeps a note unless `limits::MAX_PROBLEMS` are already kept (then it is only counted). The
+    /// pointer is cut to `limits::MAX_POINTER_BYTES` on a segment boundary, so the notes of a
+    /// hostile schema stay bounded.
+    fn note(&mut self, code: NoteCode, keyword: &'static str, value: Option<String>) {
+        if self.notes.len() >= limits::MAX_PROBLEMS {
+            self.dropped_notes += 1;
+            return;
+        }
+        let pointer = cut_to_segments(&self.pointer, limits::MAX_POINTER_BYTES).to_owned();
+        self.notes.push(Note {
+            code,
+            pointer,
+            keyword,
+            value,
         });
     }
 
@@ -274,7 +301,42 @@ impl Builder {
             self.keyword(&mut node, key, &map[key.as_str()], depth, root);
             self.pointer.truncate(mark);
         }
+        self.check_bounds(&node);
         self.push(Node::Schema(Box::new(node)))
+    }
+
+    /// Refuses bounds that no value can satisfy, at the pointer of the schema node (one problem
+    /// per family of bounds). Equal inclusive bounds are valid: they allow exactly one value.
+    ///
+    /// Counts (`minLength`, `minItems`, `minProperties`) are impossible when the minimum is above
+    /// the maximum. For numbers the rule is whether any real number satisfies both bounds: each
+    /// lower bound is compared with each upper bound, and the pair is impossible when the lower
+    /// is above the upper, or when they are equal and either one is exclusive. The check does not
+    /// look at `type`, so `{"type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 2}`
+    /// is accepted although no integer fits.
+    fn check_bounds(&mut self, node: &SchemaNode) {
+        let reversed =
+            |min: Option<u64>, max: Option<u64>| matches!((min, max), (Some(a), Some(b)) if a > b);
+        for (min, max) in [
+            (node.min_length, node.max_length),
+            (node.min_items, node.max_items),
+            (node.min_properties, node.max_properties),
+        ] {
+            if reversed(min, max) {
+                self.problem(SchemaCode::Invalid, None);
+            }
+        }
+        let lowers = [(node.minimum, false), (node.exclusive_minimum, true)];
+        let uppers = [(node.maximum, false), (node.exclusive_maximum, true)];
+        let impossible = lowers.iter().any(|(lower, lower_exclusive)| {
+            uppers.iter().any(|(upper, upper_exclusive)| {
+                matches!((lower, upper), (Some(l), Some(u))
+                    if l > u || (l == u && (*lower_exclusive || *upper_exclusive)))
+            })
+        });
+        if impossible {
+            self.problem(SchemaCode::Invalid, None);
+        }
     }
 
     fn keyword(
@@ -512,23 +574,13 @@ impl Builder {
         };
         let text = sanitize_text(text, limits::MAX_TEXT_BYTES);
         if self.formats_seen.insert(text.clone()) {
-            self.notes.push(Note {
-                code: NoteCode::FormatNotEnforced,
-                pointer: self.pointer.clone(),
-                keyword: "format",
-                value: Some(text),
-            });
+            self.note(NoteCode::FormatNotEnforced, "format", Some(text));
         }
     }
 
     fn annotation_note(&mut self, keyword: &'static str) {
         if self.annotations_seen.insert(keyword) {
-            self.notes.push(Note {
-                code: NoteCode::AnnotationNotEnforced,
-                pointer: self.pointer.clone(),
-                keyword,
-                value: None,
-            });
+            self.note(NoteCode::AnnotationNotEnforced, keyword, None);
         }
     }
 

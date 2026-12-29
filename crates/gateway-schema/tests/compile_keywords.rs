@@ -316,3 +316,178 @@ fn compile_is_deterministic() {
     assert_eq!(one.notes, two.notes);
     assert_eq!(one.schema.stats(), two.schema.stats());
 }
+
+fn invalid_at(schema: &Value, pointer: &str) {
+    let (code, found, keyword) = only_problem(schema);
+    assert_eq!(code, SchemaCode::Invalid, "{schema}");
+    assert_eq!(found, pointer, "{schema}");
+    assert_eq!(keyword, None, "{schema}");
+}
+
+#[test]
+fn a_minimum_above_its_maximum_is_schema_invalid_for_every_pair_of_counts() {
+    for (min, max) in [
+        ("minLength", "maxLength"),
+        ("minItems", "maxItems"),
+        ("minProperties", "maxProperties"),
+    ] {
+        invalid_at(&json!({ min: 5, max: 2 }), "");
+        // the pointer is the one of the schema node, not of a keyword
+        invalid_at(
+            &json!({ "properties": { "a": { min: 5, max: 2 } } }),
+            "/properties/a",
+        );
+        // equal bounds allow exactly one length, so they are valid; so is the order min <= max
+        compiled(&json!({ min: 3, max: 3 }));
+        compiled(&json!({ min: 2, max: 3 }));
+        compiled(&json!({ min: 0 }));
+    }
+}
+
+#[test]
+fn minimum_above_maximum_is_schema_invalid() {
+    invalid_at(&json!({ "minimum": 5, "maximum": 2 }), "");
+    invalid_at(&json!({ "minimum": 0.5, "maximum": 0.25 }), "");
+    invalid_at(
+        &json!({ "items": { "minimum": 1, "maximum": -1 } }),
+        "/items",
+    );
+    compiled(&json!({ "minimum": 2, "maximum": 2 }));
+    compiled(&json!({ "minimum": 2, "maximum": 2.0 }));
+    compiled(&json!({ "minimum": -3, "maximum": 3 }));
+}
+
+#[test]
+fn exclusive_bounds_are_impossible_when_no_number_satisfies_both() {
+    // an exclusive bound against an exclusive bound: the lower must be strictly below the upper
+    invalid_at(&json!({ "exclusiveMinimum": 5, "exclusiveMaximum": 2 }), "");
+    invalid_at(&json!({ "exclusiveMinimum": 2, "exclusiveMaximum": 2 }), "");
+    compiled(&json!({ "exclusiveMinimum": 2, "exclusiveMaximum": 2.5 }));
+    // an exclusive bound against an inclusive one: equal values leave nothing
+    invalid_at(&json!({ "exclusiveMinimum": 2, "maximum": 2 }), "");
+    invalid_at(&json!({ "minimum": 2, "exclusiveMaximum": 2 }), "");
+    invalid_at(&json!({ "exclusiveMinimum": 3, "maximum": 2 }), "");
+    invalid_at(&json!({ "minimum": 3, "exclusiveMaximum": 2 }), "");
+    compiled(&json!({ "exclusiveMinimum": 2, "maximum": 3 }));
+    compiled(&json!({ "minimum": 2, "exclusiveMaximum": 3 }));
+    // a pair that leaves a gap, even when other bounds are present
+    invalid_at(
+        &json!({ "minimum": 0, "maximum": 10, "exclusiveMinimum": 10 }),
+        "",
+    );
+    compiled(
+        &json!({ "minimum": 0, "maximum": 10, "exclusiveMinimum": 0, "exclusiveMaximum": 10 }),
+    );
+}
+
+#[test]
+fn each_family_of_impossible_bounds_is_reported_once_per_node() {
+    let schema = json!({
+        "minLength": 2, "maxLength": 1,
+        "minItems": 2, "maxItems": 1,
+        "minProperties": 2, "maxProperties": 1,
+        "minimum": 2, "maximum": 1, "exclusiveMinimum": 3
+    });
+    let rejected = rejected(&schema);
+    assert_eq!(rejected.problems.len(), 4);
+    assert!(
+        rejected
+            .problems
+            .iter()
+            .all(|p| p.code == SchemaCode::Invalid && p.pointer.is_empty())
+    );
+}
+
+fn nested_formats(path_names: &[String], leaf_formats: usize) -> Value {
+    let mut leaf = serde_json::Map::new();
+    for i in 0..leaf_formats {
+        leaf.insert(
+            format!("p{i:03}"),
+            json!({ "format": format!("fmt-{i:03}") }),
+        );
+    }
+    let mut schema = json!({ "properties": leaf });
+    for name in path_names.iter().rev() {
+        schema = json!({ "properties": { name.as_str(): schema } });
+    }
+    schema
+}
+
+#[test]
+fn notes_are_capped_like_problems_and_the_rest_are_counted() {
+    let at_cap = compiled(&nested_formats(&[], limits::MAX_PROBLEMS));
+    assert_eq!(at_cap.notes.len(), limits::MAX_PROBLEMS);
+    assert_eq!(at_cap.dropped_notes, 0);
+
+    let over = compiled(&nested_formats(&[], limits::MAX_PROBLEMS + 9));
+    assert_eq!(over.notes.len(), limits::MAX_PROBLEMS);
+    assert_eq!(over.dropped_notes, 9);
+    assert!(
+        over.notes
+            .iter()
+            .all(|n| n.code == NoteCode::FormatNotEnforced)
+    );
+
+    // a rejected schema keeps and counts its notes the same way
+    let mut schema = nested_formats(&[], limits::MAX_PROBLEMS + 2);
+    schema["not"] = json!(true);
+    let rejected = rejected(&schema);
+    assert_eq!(rejected.problems.len(), 1);
+    assert_eq!(rejected.notes.len(), limits::MAX_PROBLEMS);
+    assert_eq!(rejected.dropped_notes, 2);
+}
+
+#[test]
+fn a_note_pointer_is_cut_on_a_segment_boundary_at_256_bytes() {
+    let names: Vec<String> = (0..9).map(|i| format!("{i}{}", "n".repeat(39))).collect();
+    let schema = nested_formats(&names, 1);
+    let mut full = String::new();
+    for name in &names {
+        full.push_str("/properties/");
+        full.push_str(name);
+    }
+    full.push_str("/properties/p000/format");
+    assert!(full.len() > limits::MAX_POINTER_BYTES);
+
+    let notes = compiled(&schema).notes;
+    assert_eq!(notes.len(), 1);
+    let cut = &notes[0].pointer;
+    assert!(cut.len() <= limits::MAX_POINTER_BYTES, "{}", cut.len());
+    assert!(full.starts_with(cut.as_str()));
+    // the next byte of the full pointer opens a segment, so no segment is split
+    assert_eq!(full.as_bytes()[cut.len()], b'/');
+    // and it is the longest such prefix
+    let next = full[cut.len() + 1..]
+        .find('/')
+        .map_or(full.len(), |i| cut.len() + 1 + i);
+    assert!(next > limits::MAX_POINTER_BYTES);
+
+    // a pointer that fits is kept whole
+    let short = compiled(&nested_formats(&names[..2], 1)).notes;
+    assert_eq!(
+        short[0].pointer,
+        format!(
+            "/properties/{}/properties/{}/properties/p000/format",
+            names[0], names[1]
+        )
+    );
+}
+
+#[test]
+fn many_notes_under_a_very_long_path_stay_bounded() {
+    // 10 levels of 2,400-byte names (24 KB of path) and 250 distinct formats below them: about
+    // 30 KB of schema that used to produce 250 notes of 24 KB of pointer each
+    let names: Vec<String> = (0..10)
+        .map(|i| format!("{i}{}", "n".repeat(2_399)))
+        .collect();
+    let schema = nested_formats(&names, 250);
+    assert!(serde_json::to_vec(&schema).unwrap().len() <= limits::MAX_SCHEMA_BYTES);
+    let compiled = compiled(&schema);
+    assert_eq!(compiled.notes.len(), limits::MAX_PROBLEMS);
+    assert_eq!(compiled.dropped_notes, 250 - limits::MAX_PROBLEMS);
+    let total: usize = compiled.notes.iter().map(|n| n.pointer.len()).sum();
+    assert!(
+        total <= limits::MAX_PROBLEMS * limits::MAX_POINTER_BYTES,
+        "{total}"
+    );
+}

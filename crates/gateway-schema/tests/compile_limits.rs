@@ -88,19 +88,27 @@ fn serialized_size_is_capped_at_32_kib() {
     limit_exceeded(&pad(limits::MAX_SCHEMA_BYTES + 1), "size");
 }
 
-#[test]
-fn json_nesting_of_the_document_is_guarded_before_any_walk() {
-    // a deeply nested annotation is never walked by the checker, but the guard still applies
+/// A schema whose `default` annotation is nested so that the whole document is exactly `levels`
+/// levels of arrays and objects deep (the root object is level 1). The checker never walks an
+/// annotation, but the source-depth guard still counts it.
+fn document_with_json_depth(levels: usize) -> Value {
+    assert!(levels >= 2);
     let mut deep = json!(1);
-    for _ in 0..limits::MAX_SOURCE_JSON_DEPTH {
+    for _ in 0..(levels - 1) {
         deep = json!([deep]);
     }
-    limit_exceeded(&json!({ "default": deep }), "json_depth");
-    let mut ok = json!(1);
-    for _ in 0..(limits::MAX_SOURCE_JSON_DEPTH - 2) {
-        ok = json!([ok]);
-    }
-    compiled(&json!({ "default": ok }));
+    json!({ "default": deep })
+}
+
+#[test]
+fn json_nesting_of_the_document_is_guarded_before_any_walk() {
+    // the root is level 1: a document of exactly MAX levels is accepted, one more is refused
+    compiled(&document_with_json_depth(limits::MAX_SOURCE_JSON_DEPTH - 1));
+    compiled(&document_with_json_depth(limits::MAX_SOURCE_JSON_DEPTH));
+    limit_exceeded(
+        &document_with_json_depth(limits::MAX_SOURCE_JSON_DEPTH + 1),
+        "json_depth",
+    );
 }
 
 /// A schema with exactly `n` nodes after expansion, at most 4 levels deep, built from `allOf`
