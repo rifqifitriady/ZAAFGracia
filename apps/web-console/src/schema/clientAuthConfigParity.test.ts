@@ -59,8 +59,15 @@ describe('client certificate configuration parity cases', () => {
       const differ = entry.schema !== entry.rust;
       expect(differ, `${entry.id}: divergence and verdicts disagree`).toBe(Boolean(entry.divergence));
     }
-    // The schema is stricter only where the gateway reads an explicit null as absent.
+    // The schema is stricter only where the gateway reads an explicit null as absent (an optional scalar or
+    // object; a list set to null is refused by both).
     const stricter = all.filter((entry) => entry.schema === 'refuse' && entry.rust === 'accept').map((entry) => entry.id);
-    expect(stricter).toEqual(['listener_null']);
+    expect(stricter).toEqual([
+      'listener_null',
+      'policy_allow_any_null',
+      'policy_identity_null',
+      'policy_forward_null',
+      'policy_tenant_null',
+    ]);
   });
 });

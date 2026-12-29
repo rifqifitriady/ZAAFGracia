@@ -34,6 +34,19 @@ authorization.properties.require.title = 'AuthorizationRequire';
 authorization.properties.deny.title = 'AuthorizationDeny';
 defs.claimMatch.title = 'ClaimMatch';
 policyBranch('jwt').properties.identity.title = 'JwtIdentity';
+// A client_cert policy: the same treatment. "Exactly one key" per row is a oneOf (Ajv and Rust enforce
+// it), and maxItems would make the generator write every length as a tuple.
+const clientCert = policyBranch('client_cert');
+clientCert.title = 'ClientCertPolicy';
+clientCert.properties.mappings.items.title = 'CertMapping';
+clientCert.properties.revoked.items.title = 'CertRevocation';
+clientCert.properties.identity.title = 'ClientCertIdentity';
+delete clientCert.properties.mappings.items.oneOf;
+delete clientCert.properties.revoked.items.oneOf;
+delete clientCert.properties.mappings.maxItems;
+delete clientCert.properties.revoked.maxItems;
+delete clientCert.properties.mappings.items.properties.scopes.maxItems;
+delete clientCert.properties.mappings.items.properties.roles.maxItems;
 // "allow, deny or both" is an anyOf, like health's below: enforced by Ajv and Rust,
 // left out of the generated type so IpAccessPolicy stays a plain interface.
 delete defs.policy.oneOf[2].anyOf;
@@ -57,6 +70,10 @@ defs.listener.properties.tls.title = 'ListenerTls';
 // interface (every field optional), like the health and ip_access ones above.
 delete defs.listener.properties.tls.oneOf;
 defs.listener.properties.client_ip.title = 'ClientIp';
+// "a CA file or a CA reference, never both" is a oneOf of required clauses: enforced by Ajv and Rust,
+// left out of the generated type so ClientAuth stays a plain interface (a misspelled key is a type error).
+defs.listener.properties.client_auth.title = 'ClientAuth';
+delete defs.listener.properties.client_auth.oneOf;
 defs.route.properties.matches.items.title = 'RouteMatch';
 defs.route.properties.matches.items.properties.path.title = 'PathMatch';
 defs.route.properties.matches.items.properties.headers.items.title = 'HeaderMatch';
