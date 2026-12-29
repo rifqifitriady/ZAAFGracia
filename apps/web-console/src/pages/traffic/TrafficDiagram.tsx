@@ -184,7 +184,7 @@ function ServiceGroup({ node }: { node: LaidService }) {
 export function TrafficDiagram({ layout, size }: { layout: Layout; size?: { width: number; height: number } }) {
   const arrow = useId();
   const { clients, gateway } = layout;
-  const gap = { from: GEOMETRY.route.x + GEOMETRY.route.w, to: GEOMETRY.service.x };
+  const gap = layout.upstreamGap;
   return (
     <svg
       viewBox={`0 0 ${layout.width} ${layout.height}`}

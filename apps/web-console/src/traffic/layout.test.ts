@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { trafficFixture } from './fixture';
-import { GEOMETRY, layoutTopology, type Layout } from './layout';
+import { columnGap, GEOMETRY, layoutTopology, type Layout } from './layout';
 import { buildTopology, type TrafficFeed } from './topology';
 
 const laid = (feed?: TrafficFeed) => layoutTopology(buildTopology(trafficFixture()), feed);
@@ -106,5 +106,81 @@ describe('traffic metrics props', () => {
     expect(edge('balance:orders:grpc-orders:0').metrics).toBeUndefined();
     // Client and listener edges never carry numbers.
     expect(edges.filter((e) => e.kind === 'ingress' || e.kind === 'feed').every((e) => !e.metrics)).toBe(true);
+  });
+});
+
+function withRoutes(count: number) {
+  const config = trafficFixture();
+  const template = config.spec.routes[0]!;
+  config.spec.routes = Array.from({ length: count }, (_, i) => ({
+    ...structuredClone(template),
+    id: `r${i + 1}`,
+    listener_id: 'edge',
+  }));
+  return config;
+}
+
+function withListeners(count: number) {
+  const config = trafficFixture();
+  config.spec.listeners = Array.from({ length: count }, (_, i) => ({
+    id: `l${i + 1}`,
+    address: `0.0.0.0:${9000 + i}`,
+    protocol: 'HTTP' as const,
+    http2: false,
+  }));
+  return config;
+}
+
+const gapsOf = (layout: Layout) => ({
+  clients: layout.listeners[0]!.x - (layout.clients.x + layout.clients.w),
+  listeners: layout.gateway.x - (layout.listeners[0]!.x + layout.listeners[0]!.w),
+  gateway: layout.routes[0]!.x - (layout.gateway.x + layout.gateway.w),
+  upstreams: layout.services[0]!.x - (layout.routes[0]!.x + layout.routes[0]!.w),
+});
+
+describe('column gaps', () => {
+  it('pins the base gap, the growth per extra edge and the cap', () => {
+    expect(GEOMETRY.gap).toEqual({ base: 120, perExtraEdge: 8, freeEdges: 4, max: 240, upstream: 120 });
+  });
+
+  it('grows by 8 px for every edge over 4 and stops at 240 px', () => {
+    expect(columnGap(0)).toBe(120);
+    expect(columnGap(4)).toBe(120);
+    expect(columnGap(5)).toBe(128);
+    expect(columnGap(10)).toBe(168);
+    expect(columnGap(19)).toBe(240);
+    expect(columnGap(20)).toBe(240);
+    expect(columnGap(500)).toBe(240);
+  });
+
+  it('keeps every gap at 120 px for a small map', () => {
+    expect(gapsOf(laid())).toEqual({ clients: 120, listeners: 120, gateway: 120, upstreams: 120 });
+    expect(laid().gaps).toEqual({ clients: 120, listeners: 120, gateway: 120 });
+  });
+
+  it('computes each gap from its own edge count', () => {
+    // Eight routes: the gateway to routes gap carries 8 edges, the two listener gaps carry 2.
+    expect(gapsOf(layoutTopology(buildTopology(withRoutes(8))))).toEqual({
+      clients: 120,
+      listeners: 120,
+      gateway: 152,
+      upstreams: 120,
+    });
+    // Seven listeners: both gaps next to the listeners carry 7 edges, the routes gap carries 3.
+    expect(gapsOf(layoutTopology(buildTopology(withListeners(7))))).toEqual({
+      clients: 144,
+      listeners: 144,
+      gateway: 120,
+      upstreams: 120,
+    });
+  });
+
+  it('never widens past 240 px', () => {
+    expect(gapsOf(layoutTopology(buildTopology(withRoutes(40)))).gateway).toBe(240);
+  });
+
+  it('reports the routes to upstreams gap for the "Load balancing" caption', () => {
+    const layout = laid();
+    expect(layout.upstreamGap).toEqual({ from: layout.routes[0]!.x + GEOMETRY.route.w, to: layout.services[0]!.x });
   });
 });
