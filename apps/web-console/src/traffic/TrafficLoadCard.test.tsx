@@ -83,6 +83,47 @@ describe('TrafficLoadCard', () => {
     expect(readout).toHaveTextContent(MON9);
   });
 
+  it('keeps the readout of the focused cell when the pointer passes over another cell and leaves', async () => {
+    const { user } = show(FULL);
+    act(() => cell(MON9).focus());
+    const readout = screen.getByTestId('load-readout');
+    await user.hover(cell(TUE10));
+    expect(readout).toHaveTextContent(TUE10);
+    await user.unhover(cell(TUE10));
+    expect(readout).toHaveTextContent(MON9);
+    act(() => cell(MON9).blur());
+    expect(readout).toHaveTextContent('Hover or focus a cell');
+  });
+
+  it('writes the new numbers into the readout of a focused cell when the history is refreshed', () => {
+    const view = (requests: number) => history(weekly(monday9, requests, [0, 0, 0, 0, 0]));
+    const props = { draftRoutes: ['orders', 'site'], route: undefined, onRouteChange: vi.fn(), timeZone: 'UTC' };
+    const { rerender } = render(<TrafficLoadCard history={view(1240)} {...props} />);
+    act(() => cell(MON9).focus());
+    expect(screen.getByTestId('load-readout')).toHaveTextContent(MON9);
+    rerender(<TrafficLoadCard history={view(600)} {...props} />);
+    const fresh = 'Mon 09:00–10:00 · 600 requests/hour · 5 of 5 days';
+    expect(cell(fresh)).toHaveFocus();
+    expect(screen.getByTestId('load-readout')).toHaveTextContent(fresh);
+    expect(screen.getByTestId('load-readout')).not.toHaveTextContent('1,240');
+  });
+
+  it('keeps the grid and the focus while the answer for another route is out, without the old numbers', () => {
+    const props = { draftRoutes: ['orders', 'site'], route: undefined, onRouteChange: vi.fn(), timeZone: 'UTC' };
+    const { rerender } = render(<TrafficLoadCard history={FULL} {...props} />);
+    act(() => cell(MON9).focus());
+    rerender(<TrafficLoadCard history={null} {...props} />);
+    const waiting = screen.getByRole('gridcell', { name: 'Mon 09:00–10:00 · loading' });
+    expect(waiting).toHaveFocus();
+    expect(screen.getByRole('region', { name: 'Traffic load' })).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getAllByRole('gridcell')).toHaveLength(168);
+    expect(screen.getByTestId('load-readout')).toHaveTextContent('Hover or focus a cell');
+    expect(screen.queryByRole('table', { hidden: true })).toBeNull();
+    rerender(<TrafficLoadCard history={FULL} {...props} />);
+    expect(cell(MON9)).toHaveFocus();
+    expect(screen.getByTestId('load-readout')).toHaveTextContent(MON9);
+  });
+
   it('switches to the error rate: thresholds, the 5xx share in the label and a "no requests" cell', async () => {
     const base = FULL.available ? FULL.hours : [];
     const hours = [...base, { t_ms: Date.UTC(2026, 11, 16, 10), requests: 0, r4xx: 0, r5xx: 0, covered_s: 3600 }];

@@ -104,11 +104,23 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
   const routeId = useId();
   const [metric, setMetric] = useState<Metric>('requests');
   const [active, setActive] = useState<{ weekday: number; hour: number }>({ weekday: 0, hour: 0 });
-  const [readout, setReadout] = useState<string | null>(null);
+  // The readout is worked out while rendering from the cell under the pointer or, failing that, the focused one,
+  // so a refresh of the history changes it along with the grid.
+  const [hovered, setHovered] = useState<{ weekday: number; hour: number } | null>(null);
+  const [gridFocused, setGridFocused] = useState(false);
   const cells = useRef<Array<HTMLDivElement | null>>([]);
   const available = history?.available ? history : null;
   const heat = useMemo(() => (available ? foldHeatmap(available.hours, timeZone, available.days) : null), [available, timeZone]);
   const options = routeOptions(history, draftRoutes, route);
+  // While the answer for another route is on its way the grid stays in the page, without numbers, so a focused
+  // cell keeps its focus; only a card that has not shown a grid yet draws the skeleton.
+  const [gridShown, setGridShown] = useState(false);
+  if (history !== null && gridShown !== (heat !== null)) setGridShown(heat !== null);
+  const holding = history === null && gridShown;
+  const showGrid = heat !== null || holding;
+  if (!showGrid && gridFocused) setGridFocused(false);
+  const readoutCell = hovered ?? (gridFocused ? active : null);
+  const readout = heat && readoutCell ? cellText(heat.cells[readoutCell.weekday]![readoutCell.hour]!, metric, heat.weeks) : null;
 
   const move = (weekday: number, hour: number) => {
     const next = { weekday: Math.min(6, Math.max(0, weekday)), hour: Math.min(23, Math.max(0, hour)) };
@@ -161,7 +173,7 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
         </div>
       </div>
 
-      {history === null && (
+      {history === null && !gridShown && (
         <div className={`${styles.scroll} ${styles.skeleton}`}>
           <p className={styles.visuallyHidden}>{loadChart.loading}</p>
           <div className={styles.grid} aria-hidden="true">
@@ -182,9 +194,9 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
         {history !== null && !history.available ? reasonText(history.reason) : ''}
       </p>
 
-      {available && heat && (
+      {showGrid && (
         <>
-          <div className={styles.scroll}>
+          <div className={holding ? `${styles.scroll} ${styles.skeleton}` : styles.scroll}>
             <div className={styles.axis} aria-hidden="true">
               {Array.from({ length: 24 }, (_, hour) => (
                 <span key={hour}>{hour % 6 === 0 ? hour : ''}</span>
@@ -198,32 +210,32 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
               aria-colcount={25}
               onKeyDown={onKeyDown}
             >
-              {heat.cells.map((row, weekday) => (
-                <div key={WEEKDAYS[weekday]} className={styles.row} role="row">
+              {WEEKDAYS.map((day, weekday) => (
+                <div key={day} className={styles.row} role="row">
                   <span className={styles.rowHeader} role="rowheader">
-                    {WEEKDAYS[weekday]}
+                    {day}
                   </span>
-                  {row.map((cell) => {
-                    const text = cellText(cell, metric, heat.weeks);
-                    const current = active.weekday === weekday && active.hour === cell.hour;
+                  {Array.from({ length: 24 }, (_, hour) => {
+                    const cell = heat?.cells[weekday]![hour] ?? null;
+                    const current = active.weekday === weekday && active.hour === hour;
                     return (
                       <div
-                        key={cell.hour}
+                        key={hour}
                         ref={(node) => {
-                          cells.current[weekday * 24 + cell.hour] = node;
+                          cells.current[weekday * 24 + hour] = node;
                         }}
                         className={styles.cell}
                         role="gridcell"
                         tabIndex={current ? 0 : -1}
-                        aria-label={text}
-                        data-step={stepOf(cell, metric, heat)}
-                        onMouseEnter={() => setReadout(text)}
-                        onMouseLeave={() => setReadout(null)}
+                        aria-label={heat && cell ? cellText(cell, metric, heat.weeks) : loadChart.loadingCell(day, `${pad(hour)}:00`, `${pad((hour + 1) % 24)}:00`)}
+                        data-step={heat && cell ? stepOf(cell, metric, heat) : 1}
+                        onMouseEnter={() => setHovered({ weekday, hour })}
+                        onMouseLeave={() => setHovered(null)}
                         onFocus={() => {
-                          setActive({ weekday, hour: cell.hour });
-                          setReadout(text);
+                          setActive({ weekday, hour });
+                          setGridFocused(true);
                         }}
-                        onBlur={() => setReadout(null)}
+                        onBlur={() => setGridFocused(false)}
                       />
                     );
                   })}
@@ -257,30 +269,32 @@ export function TrafficLoadCard({ history, draftRoutes, route, onRouteChange, ti
               {loadChart.noData}
             </span>
           </fieldset>
-          {heat.coveredDays < 7 && <p className={styles.note}>{loadChart.fewDays(days)}</p>}
+          {heat && heat.coveredDays < 7 && <p className={styles.note}>{loadChart.fewDays(days)}</p>}
           <p className={styles.note}>{loadChart.zone(timeZone)}</p>
-          <div className={styles.visuallyHidden}>
-            <table aria-label={loadChart.numbers}>
-              <thead>
-                <tr>
-                  <th scope="col">{loadChart.weekday}</th>
-                  {Array.from({ length: 24 }, (_, hour) => (
-                    <th key={hour} scope="col">{`${pad(hour)}:00`}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {heat.cells.map((row, weekday) => (
-                  <tr key={WEEKDAYS[weekday]}>
-                    <th scope="row">{WEEKDAYS[weekday]}</th>
-                    {row.map((cell) => (
-                      <td key={cell.hour}>{tableText(cell, metric)}</td>
+          {heat && (
+            <div className={styles.visuallyHidden}>
+              <table aria-label={loadChart.numbers}>
+                <thead>
+                  <tr>
+                    <th scope="col">{loadChart.weekday}</th>
+                    {Array.from({ length: 24 }, (_, hour) => (
+                      <th key={hour} scope="col">{`${pad(hour)}:00`}</th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {heat.cells.map((row, weekday) => (
+                    <tr key={WEEKDAYS[weekday]}>
+                      <th scope="row">{WEEKDAYS[weekday]}</th>
+                      {row.map((cell) => (
+                        <td key={cell.hour}>{tableText(cell, metric)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </>
       )}
     </section>

@@ -284,12 +284,57 @@ describe('Traffic map', () => {
       const { user } = renderApp('/traffic', api);
       await within(await screen.findByRole('region', { name: 'Traffic load' })).findByRole('combobox', { name: 'Route' });
       expect(api.getTrafficHistory).toHaveBeenCalledWith(undefined);
+      expect(api.getTrafficHistory).toHaveBeenCalledTimes(1);
       const select = within(card()).getByRole('combobox', { name: 'Route' });
       await user.selectOptions(select, 'old-route');
       await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith('old-route'));
+      expect(api.getTrafficHistory).toHaveBeenCalledTimes(2);
       expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('old-route');
       // A route the draft does not have selects no row.
       expect(screen.getByRole('region', { name: 'Topology' }).querySelector('[aria-current="true"]')).toBeNull();
+    });
+
+    it('asks once for the route of a clicked table row, and once more when the row is cleared', async () => {
+      const api = fakeApi({
+        getTraffic: vi.fn(async () => liveTraffic()),
+        getTrafficHistory: vi.fn(async () => ({ available: true as const, days: 35, now_ms: Date.now(), hours: [], routes: ['echo-route'] })),
+      });
+      const { user } = renderApp('/traffic', api);
+      await within(await screen.findByRole('region', { name: 'Traffic load' })).findByRole('gridcell', { name: /^Mon 00:00/ });
+      expect(api.getTrafficHistory).toHaveBeenCalledTimes(1);
+      await user.click(row('echo-route'));
+      await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith('echo-route'));
+      expect(api.getTrafficHistory).toHaveBeenCalledTimes(2);
+      await user.click(row('echo-route'));
+      await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith(undefined));
+      expect(api.getTrafficHistory).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps keyboard focus in the grid when Esc clears the route and the answer for the next one is still out', async () => {
+      const day = { available: true as const, days: 35, now_ms: Date.now(), hours: [], routes: ['echo-route'] };
+      let release: (value: typeof day) => void = () => undefined;
+      const api = fakeApi({
+        getTraffic: vi.fn(async () => liveTraffic()),
+        getTrafficHistory: vi.fn(async () => day),
+      });
+      const { user } = renderApp('/traffic', api);
+      await within(await screen.findByRole('region', { name: 'Traffic load' })).findByRole('gridcell', { name: /^Mon 00:00/ });
+      await user.click(row('echo-route'));
+      await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith('echo-route'));
+      const target = await within(card()).findByRole('gridcell', { name: /^Mon 00:00/ });
+      act(() => target.focus());
+      expect(target).toHaveFocus();
+      api.getTrafficHistory.mockImplementation(() => new Promise((resolve) => (release = resolve)));
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith(undefined));
+      // The numbers of the old route are gone, the grid and the focus are not.
+      expect(card()).toHaveAttribute('aria-busy', 'true');
+      expect(document.activeElement).toBe(target);
+      expect(within(card()).getAllByRole('gridcell')).toHaveLength(168);
+      await act(async () => release(day));
+      expect(card()).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(target);
+      expect(within(card()).getByTestId('load-readout')).toHaveTextContent(/^Mon 00:00–01:00 · no data/);
     });
 
     it('follows the table: selecting a row sets the select, a second click or Esc sets it back', async () => {

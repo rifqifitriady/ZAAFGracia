@@ -3,9 +3,9 @@ import { localParts } from './heatmap';
 
 const HOUR_MS = 3_600_000;
 const DAYS = 35;
-/** The recorder was off for these hours of day 20 (an uncovered stretch is absent, not a zero). */
+/** The recorder was off for these hours of day 20 of the window (an uncovered stretch is absent, not a zero). */
 const GAP = { day: 20, from: 6, to: 12 };
-/** One short outage: this many hours of day 12 answer mostly with 5xx. */
+/** One short outage: these hours of day 12 of the window answer mostly with 5xx. */
 const SPIKE = { day: 12, from: 13, to: 15 };
 
 function curve(weekday: number, hour: number): number {
@@ -16,7 +16,7 @@ function curve(weekday: number, hour: number): number {
 
 /**
  * The odd failing request outside the outage. A plain rounding would turn every quiet hour into zero errors, so
- * the fraction is carried over with a fixed pattern instead (the same numbers on every visit).
+ * the fraction is carried over with a fixed pattern instead (no randomness).
  */
 function background5xx(requests: number, day: number, hour: number): number {
   const carry = ((day * 13 + hour * 7) % 10) / 10;
@@ -34,8 +34,10 @@ function share(routeIds: readonly string[], route: string | undefined): number {
 
 /**
  * A made-up but fixed 35-day history for the example mode, which has no console behind it: weekday business
- * hours in `timeZone`, a quiet weekend, one gap and one error spike. Nothing is random, so the chart looks the
- * same on every visit and in tests. The current, unfinished hour is left out.
+ * hours in `timeZone`, a quiet weekend, one gap and one error spike. Nothing is random: the same `nowMs` gives the
+ * same history, which is what the tests rely on. The weekday pattern follows local time, but the gap and the
+ * spike are placed relative to the window, which ends at the current hour, so they move by one cell with each
+ * hour that passes. The current, unfinished hour is left out.
  */
 export function exampleHistory(nowMs: number, timeZone: string, routeIds: readonly string[], route?: string): TrafficHistoryResponse {
   const end = Math.floor(nowMs / HOUR_MS) * HOUR_MS;

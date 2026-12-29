@@ -120,5 +120,6 @@ export const loadChart = {
     `${day} ${from}–${to} · ${percent} % errors (${part} of ${whole}) · ${days} of ${weeks} days`,
   idleText: (day: string, from: string, to: string, days: number, weeks: number) => `${day} ${from}–${to} · no requests · ${days} of ${weeks} days`,
   noDataText: (day: string, from: string, to: string) => `${day} ${from}–${to} · no data`,
+  loadingCell: (day: string, from: string, to: string) => `${day} ${from}–${to} · loading`,
   noRequests: 'No requests',
 } as const;

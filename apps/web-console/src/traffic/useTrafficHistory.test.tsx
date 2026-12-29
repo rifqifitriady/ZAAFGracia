@@ -1,7 +1,7 @@
 import { act, render } from '@testing-library/react';
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NoAnswer } from '../api/client';
+import { ApiError, NoAnswer } from '../api/client';
 import type { TrafficHistoryResponse } from '../api/types';
 import { DraftProvider } from '../draft/DraftProvider';
 import { RuntimeProvider } from '../local/Runtime';
@@ -75,6 +75,41 @@ describe('useTrafficHistory', () => {
     expect(seen).toBeNull();
     await act(async () => resolve(answer(['site'])));
     expect(seen).toEqual(answer(['site']));
+  });
+
+  it('ignores a late answer for the route that was left', async () => {
+    const pending = new Map<string | undefined, (value: TrafficHistoryResponse) => void>();
+    const api = fakeApi({
+      getTrafficHistory: vi.fn((route?: string) => new Promise<TrafficHistoryResponse>((resolve) => pending.set(route, resolve))),
+    });
+    const { rerender } = setup(api);
+    await wait(0);
+    rerender('site');
+    await wait(0);
+    expect(api.getTrafficHistory).toHaveBeenLastCalledWith('site');
+    await act(async () => pending.get('site')!(answer(['site'])));
+    expect(seen).toEqual(answer(['site']));
+    await act(async () => pending.get(undefined)!(answer(['orders'])));
+    expect(seen).toEqual(answer(['site']));
+  });
+
+  it('leaves a 401 to the session guard instead of reporting a failed request', async () => {
+    setup(fakeApi({ getTrafficHistory: vi.fn(async () => Promise.reject(new ApiError(401, 'unauthenticated', 'Sign in', {}))) }));
+    await wait(0);
+    expect(seen).toBeNull();
+  });
+
+  it('does nothing with an answer that arrives after the unmount', async () => {
+    let resolve: (value: TrafficHistoryResponse) => void = () => undefined;
+    const api = fakeApi({ getTrafficHistory: vi.fn(() => new Promise<TrafficHistoryResponse>((r) => (resolve = r))) });
+    const problems = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { rerender } = setup(api);
+    await wait(0);
+    rerender(undefined, false);
+    await act(async () => resolve(answer()));
+    expect(seen).toBeNull();
+    expect(problems).not.toHaveBeenCalled();
+    problems.mockRestore();
   });
 
   it('never starts a second request while one is still out', async () => {
