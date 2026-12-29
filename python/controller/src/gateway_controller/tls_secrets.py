@@ -164,6 +164,7 @@ class TlsSecrets:
         if len(self.names) > MAX_SECRETS_TOTAL or any(len(entry.tls_secrets) > MAX_SECRETS_PER_SET for entry in settings.sets):
             raise ValueError("more TLS Secrets than the limits allow")
         self._state: dict[tuple[str, str], State] = {}
+        self._epoch = 0  # `forget` ends it: a read that began in an earlier one stores nothing
 
     def known(self, namespace: str, names: Iterable[str]) -> bool:
         """True once every one of `names` has been read at least once."""
@@ -175,6 +176,7 @@ class TlsSecrets:
 
     def forget(self) -> None:
         """Drops every Secret value held: a replica that stops leading keeps no key material."""
+        self._epoch += 1
         self._state.clear()
         self._metrics.tls_secrets_loaded.set(0)
 
@@ -210,6 +212,7 @@ class TlsSecrets:
 
     async def _read(self, namespace: str, name: str) -> None:
         key = (namespace, name)
+        epoch = self._epoch
         result: str
         new: State | None
         try:
@@ -227,6 +230,8 @@ class TlsSecrets:
             new = parse(namespace, name, obj)
             result = "ok" if isinstance(new, Loaded) else ("too_large" if oversized(obj) else "invalid")
         self._metrics.secret_reads.inc(result=result)
+        if epoch != self._epoch:
+            return  # `forget` ran while this read was in flight: key material is not kept by a replica that stopped leading
         if new is None or self._state.get(key) == new:
             return
         self._state[key] = new

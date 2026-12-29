@@ -202,6 +202,10 @@ class Distribution:
 
     # -- SourceGate -----------------------------------------------------------------------------------------
 
+    def leading(self) -> bool:
+        """True while this replica holds the Lease, whether or not the ledger is loaded."""
+        return self._leading()
+
     def serving(self) -> bool:
         return self._leading() and self._ledger.loaded
 

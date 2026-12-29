@@ -357,6 +357,26 @@ def test_halt_takes_back_what_is_queued_even_when_the_gate_opens_again_and_close
     run(scenario())
 
 
+def test_close_set_takes_back_what_is_queued_for_the_set_and_ends_its_streams(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            h.dist.install(snapshot(1), term=h.dist.term)
+            node = h.node("public-dp-0")
+            node.hello()
+            first = await node.snapshot()
+            node.ack(first)
+            await eventually(lambda: h.dist.report(SET).current == 1)
+            h.dist.install(snapshot(2), term=h.dist.term)  # offered to the stream, not yet written
+            assert h.dist.close_set(SET) == 1  # the same synchronous step: no await between the offer and this
+            seen, ended = await node.until_end()
+            assert ended == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered") and seen == []
+            assert h.dist.close_set(SET) == 0
+            await node.close()
+
+    run(scenario())
+
+
 def test_halt_also_drops_a_waiting_snapshot_and_a_pending_retry(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with Harness(tmp_path) as h:

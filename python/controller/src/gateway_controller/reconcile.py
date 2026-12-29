@@ -18,8 +18,8 @@ final status patch. The order of a Gateway is the design's:
 A condition that retrying cannot heal (an invalid listener, a Secret that is missing) is status, not an
 error: the Gateway is reconciled again when it, or a Secret it names, changes. A condition that can heal
 (the API, the ledger, the check program, a 409 on status) raises, and the queue retries the key with
-backoff. A replica that does not serve (it lost the Lease, or its ledger is not loaded) reads and writes
-nothing, and a pass that started in an earlier leader term installs nothing: the term is read before the
+backoff. A replica that does not lead reads and writes nothing; a leader whose ledger is not loaded reads it
+again first, and retries the key while that fails. A pass that started in an earlier leader term installs nothing: the term is read before the
 first await and handed to `Distribution.install`.
 """
 
@@ -118,9 +118,19 @@ class Reconciler:
         if kind == "Pod":
             self._recheck()
             return
-        if not self._dist.serving():
-            return  # a standby reads and writes nothing; the leader's resync covers what it skipped
+        if not self._dist.leading():
+            return  # a standby reads and writes nothing
         term = self._dist.term  # before the first await: a pass that straddles a Lease change installs nothing
+        if not self._ledger.loaded:
+            # The leader's ledger read failed earlier: nothing else reads it again, so this pass does. While
+            # the read keeps failing the key is retried with backoff, not dropped.
+            try:
+                await self._ledger.ensure_loaded()
+            except LedgerUnavailable as error:
+                self._metrics.reconcile_errors.inc(reason="ledger_unavailable")
+                raise Retry("the ledger could not be read") from error
+        if not self._dist.serving():
+            return  # the Lease ended while the ledger was read
         if kind == "Gateway":
             await self._gateway(namespace, name, term)
         elif kind == "GatewayClass":
@@ -138,10 +148,13 @@ class Reconciler:
         return False
 
     def live_set_ids(self) -> set[UUID]:
-        """The sets whose Gateway is in the stores and mapped; every other ledger entry is retired."""
+        """The sets whose Gateway is in the stores, mapped and served by this installation; every other ledger entry is retired."""
         found: set[UUID] = set()
         for namespace, name in self._stores.gateway_keys():
-            if self.settings.set_for(namespace, name) is not None:
+            if self.settings.set_for(namespace, name) is None:
+                continue
+            gateway = self._stores.gateway(namespace, name)
+            if gateway is not None and "deletionTimestamp" not in gateway["metadata"] and self._ours(gateway):
                 found.add(set_id_for(self.settings.cluster_id, namespace, name))
         return found
 
@@ -159,6 +172,7 @@ class Reconciler:
         cls = self._stores.gateway_class(name)
         if cls is None or not self._listed(name):
             self.foreign_classes.discard(name)
+            self._revoke_class(name)  # a class that is gone or not listed serves nothing
             return
         holder = cls["metadata"].get("installation")
         if holder is None:
@@ -201,7 +215,8 @@ class Reconciler:
             self._retire(set_id, namespace, name)
             return
         if not self._ours(gateway):
-            return  # another class or another installation: no status, no log
+            self._retire(set_id, namespace, name)  # it was ours before, or nothing is served and this does nothing
+            return  # another class or another installation: no status
         meta = gateway["metadata"]
         generation = int(meta.get("generation", 0))
         entry = self.settings.set_for(namespace, name)
@@ -238,6 +253,7 @@ class Reconciler:
         self._dist.uninstall(set_id)
         closed = self._dist.close_set(set_id)
         self._verified.pop(set_id, None)
+        self._metrics.sets.set(len(self.live_set_ids()))
         if had or closed:
             log("set_retired", set_id=set_id, namespace=namespace, name=name)
 

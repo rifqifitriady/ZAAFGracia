@@ -226,6 +226,14 @@ class Ledger:
         self._take(obj)
         self.loaded = True
 
+    async def ensure_loaded(self) -> None:
+        """Reads the ConfigMap again when an earlier read failed and this replica may write. The read is made
+        under the writers' lock, and a caller that waited finds the ledger loaded by the one before it.
+        Raises `LedgerUnavailable`."""
+        async with self._lock:
+            if not self.loaded and self._may_write():
+                await self.load()
+
     def _take(self, obj: dict[str, Any]) -> None:
         self._object = obj
         entries: dict[UUID, Entry] = {}

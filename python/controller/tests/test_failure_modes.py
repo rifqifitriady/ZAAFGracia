@@ -60,7 +60,8 @@ class Stores:
     def __init__(self, fake: Any) -> None:
         self.fake = fake
         self.capped: set[tuple[str, str]] = set()
-        self._gateway_trim = gateway_trim(lambda: frozenset({"zaaf"}))
+        self.own: set[str] = {"zaaf", "theirs"}  # the classes the Gateway trim keeps; a deleted class stays here, as in a store that is not re-trimmed
+        self._gateway_trim = gateway_trim(lambda: frozenset(self.own))
         self._class_trim = class_trim(CONTROLLER)
 
     def gateway(self, namespace: str, name: str) -> dict[str, Any] | None:
@@ -613,9 +614,11 @@ def test_a_pass_that_straddles_a_leader_term_installs_nothing_and_is_retried(tmp
             with pytest.raises(Retry):
                 await c.reconcile()
             assert c.dist.installed(SET) is None
+            puts = len([r for r in c.fake.seen("PUT") if "configmaps" in r.path])
             c.validator.check = real  # type: ignore[method-assign]
             await c.reconcile()
             assert c.dist.installed(SET) is not None and c.entry().generation == 1
+            assert len([r for r in c.fake.seen("PUT") if "configmaps" in r.path]) == puts, "the retry finds the entry the first pass allocated"
 
     run(scenario())
 
@@ -658,5 +661,150 @@ def test_a_pod_key_rechecks_the_nodes(tmp_path: Path, gatewayd: str) -> None:
             c.reconciler._recheck = lambda: calls.append(1)
             await c.reconciler(("Pod", NS, "public-dp-0"))
             assert calls == [1]
+
+    run(scenario())
+
+
+async def served_node(c: Cluster) -> Node:
+    """A Gateway reconciled and served, and a node of its set with the stream open."""
+    c.fake.apply(GATEWAYS, raw_gateway())
+    await c.reconcile()
+    c.add_pod()
+    node = Node(c, "public-dp-0")
+    node.hello()
+    await node.snapshot()
+    return node
+
+
+async def assert_retired(c: Cluster, node: Node) -> None:
+    assert await node.end() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+    assert c.dist.installed(SET) is None and SET not in c.reconciler.live_set_ids() and not c.reconciler.serves(SET)
+    assert "gateway_controller_sets 0" in c.metrics.render()
+    await node.close()
+
+
+def test_a_gateway_moved_to_a_class_another_installation_holds_is_retired_in_one_reconcile(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            node = await served_node(c)
+            assert SET in c.reconciler.live_set_ids()
+            c.fake.apply(CLASSES, raw_class("theirs", claim="elsewhere/their-controller"))
+            c.fake.apply(GATEWAYS, raw_gateway(klass="theirs"))
+            await c.reconcile()
+            await assert_retired(c, node)
+
+    run(scenario())
+
+
+def test_a_class_that_is_deleted_retires_the_sets_of_its_gateways_in_one_reconcile(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            node = await served_node(c)
+            c.fake.remove(CLASSES, "", "zaaf")
+            await c.reconciler(("GatewayClass", "", "zaaf"))
+            await assert_retired(c, node)
+
+    run(scenario())
+
+
+def test_a_gateway_whose_class_is_not_in_the_configured_list_is_retired_in_one_reconcile(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            node = await served_node(c)
+            c.configure(classes=("another",))
+            await c.reconcile()
+            await assert_retired(c, node)
+
+    run(scenario())
+
+
+def test_a_class_dropped_from_the_configured_list_retires_the_sets_of_its_gateways(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            node = await served_node(c)
+            c.configure(classes=("another",))
+            await c.reconciler(("GatewayClass", "", "zaaf"))
+            await assert_retired(c, node)
+
+    run(scenario())
+
+
+def test_a_gateway_being_deleted_is_retired_and_its_stream_closed(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            node = await served_node(c)
+            c.fake.apply(GATEWAYS, raw_gateway(deleting=True))
+            await c.reconcile()
+            await assert_retired(c, node)
+            assert c.entry().generation == 1, "the ledger entry keeps its history"
+
+    run(scenario())
+
+
+def test_a_leader_whose_ledger_read_failed_reads_it_again_and_installs(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            c.fake.apply(GATEWAYS, raw_gateway())
+            await c.reconcile()
+            c.ledger.loaded = False  # a read after a conflict failed
+            c.configure(source_lease_seconds=90)  # a new generation is due
+            await c.reconcile()
+            assert c.ledger.loaded and c.entry().generation == 2
+            installed = c.dist.installed(SET)
+            assert installed is not None and installed.generation == 2
+
+    run(scenario())
+
+
+def test_a_ledger_that_still_cannot_be_read_raises_a_retry_and_the_next_pass_recovers(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            c.fake.apply(GATEWAYS, raw_gateway())
+            await c.reconcile()
+            c.ledger.loaded = False
+            c.configure(source_lease_seconds=90)
+            c.fake.fail("GET", f"/api/v1/namespaces/{NS}/configmaps/zaaf-gracia-ledger", 500, "InternalError", count=1)
+            with pytest.raises(Retry):
+                await c.reconcile()
+            assert not c.ledger.loaded and c.entry().generation == 1
+            assert 'reconcile_errors_total{reason="ledger_unavailable"} 1' in c.metrics.render()
+            await c.reconcile()
+            assert c.ledger.loaded and c.entry().generation == 2
+
+    run(scenario())
+
+
+def test_a_standby_does_not_read_the_ledger_when_it_is_not_loaded(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            c.fake.apply(GATEWAYS, raw_gateway())
+            c.leader = False
+            c.ledger.loaded = False
+            gets = len(c.fake.seen("GET"))
+            await c.reconcile()
+            assert len(c.fake.seen("GET")) == gets and not c.ledger.loaded
+
+    run(scenario())
+
+
+def test_a_secret_read_that_ends_after_forget_keeps_no_key_material(tmp_path: Path, gatewayd: str, pair: tuple[bytes, bytes]) -> None:
+    certificate, key = pair
+
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd, tls_secrets=("public-tls",)) as c:
+            c.fake.apply(SECRETS, tls_secret("public-tls", certificate, key))
+            real = c.client.get
+
+            async def get_then_stop_leading(*args: Any, **kwargs: Any) -> Any:
+                result = await real(*args, **kwargs)
+                c.secrets.forget()  # the replica stopped leading while the read was in flight
+                return result
+
+            c.client.get = get_then_stop_leading  # type: ignore[method-assign]
+            await c.secrets.refresh(NS, ("public-tls",))
+            assert not c.secrets.known(NS, ("public-tls",)) and c.secrets.loaded() == 0
+            c.client.get = real  # type: ignore[method-assign]
+            await c.secrets.refresh(NS, ("public-tls",))
+            assert c.secrets.loaded() == 1
 
     run(scenario())
