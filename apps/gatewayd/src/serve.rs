@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 22] = [
+pub(crate) const CAPABILITIES: [&str; 24] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -55,11 +55,24 @@ pub(crate) const CAPABILITIES: [&str; 22] = [
     "jwt_identity",
     "authorization",
     "response_cache",
+    "client_auth",
+    "client_cert",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
 /// them.
 pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 1] = ["secret_bundle"];
+
+/// The earliest expiry in each listener's client CA bundle, in Unix seconds:
+/// one series per listener with `client_auth`, read from its trust cell, so a
+/// reload that swaps the bundle shows at the next scrape.
+fn client_ca_not_after(certs: &gateway_runtime::ListenerCerts) -> Vec<(String, f64)> {
+    certs
+        .trust_status()
+        .into_iter()
+        .filter_map(|(id, _, not_after, _)| Some((id, not_after?)))
+        .collect()
+}
 
 /// Access log queue length; entries beyond it are dropped and counted.
 pub(crate) const ACCESS_LOG_CAPACITY: usize = 4096;
@@ -596,6 +609,12 @@ pub(crate) fn serve_generation(first: FirstGeneration, run: GenerationRun) -> u8
             all
         },
     );
+    metrics.register_labelled_gauge(
+        "listener_client_ca_not_after_seconds",
+        "Earliest expiry among a listener's client CA certificates, in Unix seconds.",
+        "listener",
+        || client_ca_not_after(gateway_runtime::listener_certs()),
+    );
     // Read from the store at scrape time, so a reload that publishes a new
     // snapshot is followed without re-registering.
     let jwks_store = Arc::clone(&store);
@@ -884,9 +903,9 @@ mod tests {
 
     use super::{
         CAPABILITIES, FATAL, MANAGED_ONLY_CAPABILITIES, PLUGIN_UNAVAILABLE, Problem, SeriesKind,
-        connect_target, exit_code, install_panic_hook, overlaps, prepare_first, python_rows,
-        python_server_series, register_lua_queue_depth, register_python_server_metrics,
-        safe_source_path, wait_for_listeners,
+        client_ca_not_after, connect_target, exit_code, install_panic_hook, overlaps,
+        prepare_first, python_rows, python_server_series, register_lua_queue_depth,
+        register_python_server_metrics, safe_source_path, wait_for_listeners,
     };
     use gateway_config::SecretBundle;
 
@@ -1168,6 +1187,120 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), listed, "a capability is listed twice");
+    }
+
+    #[test]
+    fn the_downstream_client_certificate_names_are_listed_by_every_node() {
+        // Presence only: no count and no order is pinned.
+        for name in ["client_auth", "client_cert"] {
+            assert!(CAPABILITIES.contains(&name), "{name} is not listed");
+            assert!(!MANAGED_ONLY_CAPABILITIES.contains(&name), "{name}");
+        }
+    }
+
+    /// A self-signed CA certificate and its key, valid for `days` days.
+    fn self_signed(name: &str, days: u32) -> (Vec<u8>, Vec<u8>) {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::extension::{BasicConstraints, KeyUsage};
+        use openssl::x509::{X509, X509NameBuilder};
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut subject = X509NameBuilder::new().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        b.set_subject_name(&subject).unwrap();
+        b.set_issuer_name(&subject).unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(days).unwrap())
+            .unwrap();
+        b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        b.append_extension(
+            KeyUsage::new()
+                .critical()
+                .key_cert_sign()
+                .crl_sign()
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        b.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            b.build().to_pem().unwrap(),
+            key.private_key_to_pem_pkcs8().unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_client_ca_gauge_has_a_series_only_for_a_client_auth_listener_and_follows_a_reload() {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        use gateway_runtime::{ListenerCerts, listener_tls_with};
+        let dir = std::env::temp_dir().join(format!("gatewayd-client-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = self_signed("server", 30);
+        std::fs::write(dir.join("server.pem"), cert).unwrap();
+        std::fs::write(dir.join("server.key"), key).unwrap();
+        let ca_file = dir.join("clients.pem");
+        let config = |client_auth: bool| {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/standalone/gateway-minimal.json"
+            );
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            doc["spec"]["listeners"][0]["protocol"] = serde_json::json!("HTTPS");
+            doc["spec"]["listeners"][0]["tls"] = serde_json::json!({
+                "certificate_file": dir.join("server.pem").to_str().unwrap(),
+                "private_key_file": dir.join("server.key").to_str().unwrap(),
+            });
+            if client_auth {
+                doc["spec"]["listeners"][0]["client_auth"] =
+                    serde_json::json!({"ca_file": ca_file.to_str().unwrap()});
+            }
+            let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            compile_config(native, &CompileContext::standalone()).unwrap()
+        };
+        let day = 86_400.0;
+
+        // No client_auth: no series at all.
+        let certs = ListenerCerts::default();
+        let plain = config(false);
+        listener_tls_with(&plain.listeners, &SecretBundle::empty(), &certs).unwrap();
+        assert!(client_ca_not_after(&certs).is_empty());
+
+        // With client_auth: one series, the earliest expiry of the bundle.
+        std::fs::write(&ca_file, self_signed("clients", 10).0).unwrap();
+        let with_auth = config(true);
+        let certs = ListenerCerts::default();
+        listener_tls_with(&with_auth.listeners, &SecretBundle::empty(), &certs).unwrap();
+        let series = client_ca_not_after(&certs);
+        assert_eq!(series.len(), 1, "{series:?}");
+        let (id, first) = series[0].clone();
+        assert_eq!(id, with_auth.listeners[0].id);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!((first - (now + 10.0 * day)).abs() < day, "{first} {now}");
+
+        // A reload that swaps the bundle is followed by the next scrape.
+        std::fs::write(&ca_file, self_signed("clients", 40).0).unwrap();
+        certs
+            .stage(&with_auth, &SecretBundle::empty())
+            .unwrap()
+            .commit();
+        let series = client_ca_not_after(&certs);
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert!(series[0].1 > first + 25.0 * day, "{series:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
