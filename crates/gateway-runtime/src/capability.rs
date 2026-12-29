@@ -274,6 +274,18 @@ fn response_cache_warnings(config: &CompiledConfig) -> Vec<Problem> {
                 "requests that carry credentials bypass the cache while partition is none",
             ));
         }
+        // A request identified by a client certificate never reaches the
+        // cache, whatever the partition says: the certificate is not a header
+        // the key could carry, and the cache never keys on identity for it.
+        if spec.policies.iter().any(|p| {
+            matches!(p, Policy::ClientCert(_)) && route.policy_ids.iter().any(|id| id == p.id())
+        }) {
+            warnings.push(Problem::new(
+                NOT_ENFORCED,
+                format!("/spec/routes/{index}/policy_ids"),
+                "responses to requests identified by a client certificate are never cached",
+            ));
+        }
     }
     warnings
 }
@@ -351,6 +363,72 @@ mod tests {
         assert!(unavailable_capabilities_in(&by_reference, Mode::Managed).is_empty());
         let by_file = with_client_ca(serde_json::json!({"ca_file": "/etc/gateway/ca.pem"}));
         assert!(unavailable_capabilities_in(&by_file, Mode::Standalone).is_empty());
+    }
+
+    /// The cached example route, served over HTTPS with client certificates;
+    /// `policy_ids` are bound on the route in this order after the cache.
+    fn cached_route_with(extra: serde_json::Value, partition: &str) -> CompiledConfig {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-cache.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let listener = &mut doc["spec"]["listeners"][0];
+        listener["protocol"] = serde_json::json!("HTTPS");
+        listener["tls"] = serde_json::json!({
+            "certificate_file": "/etc/gateway/a.pem", "private_key_file": "/etc/gateway/a.key"
+        });
+        listener["client_auth"] = serde_json::json!({"ca_file": "/etc/gateway/ca.pem"});
+        doc["spec"]["policies"][0]["partition"] = serde_json::json!(partition);
+        if !extra.is_null() {
+            doc["spec"]["policies"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra.clone());
+            doc["spec"]["routes"][0]["policy_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra["id"].clone());
+        }
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    #[test]
+    fn a_cached_route_that_binds_client_cert_warns_that_certificates_are_never_cached() {
+        let certs = serde_json::json!({
+            "id": "certs", "kind": "client_cert", "allow_any_authenticated": true,
+            "mappings": [{"san_uri": "spiffe://acme/orders", "consumer": "orders"}]
+        });
+        let said = |warnings: &[Problem]| {
+            warnings
+                .iter()
+                .filter(|w| w.message.contains("client certificate"))
+                .map(|w| (w.code, w.pointer.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Whatever the partition: a certificate never gets a cache entry.
+        for partition in ["none", "principal"] {
+            let config = cached_route_with(certs.clone(), partition);
+            let warned = startup_warnings(&config);
+            assert_eq!(
+                said(&warned),
+                [(NOT_ENFORCED, "/spec/routes/0/policy_ids".to_string())],
+                "{partition}"
+            );
+            // The JWT wording about partition none is not used for it.
+            assert!(
+                !warned.iter().any(|w| w
+                    .message
+                    .contains("bypass the cache while partition is none")),
+                "{partition}"
+            );
+        }
+        // A cached route without a client certificate policy has no such warning.
+        let plain = cached_route_with(serde_json::Value::Null, "none");
+        assert!(said(&startup_warnings(&plain)).is_empty());
     }
 
     #[test]
