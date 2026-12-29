@@ -1785,6 +1785,48 @@ mod tests {
         }
     }
 
+    /// The source kind of the bootstrap reaches the cache through
+    /// `open_cache`: a cache written by a control-plane node fences and
+    /// serves a control-plane node, and is refused (and left on disk) by a
+    /// node started for the Kubernetes source.
+    #[test]
+    fn open_cache_gives_the_cache_the_source_kind_of_the_bootstrap() {
+        let dir = CacheDir::new("source-kind");
+        let snapshot = cacheable(7, &["routing", "managed"], 0);
+        dir.open().store(&snapshot).unwrap();
+        let wait = Duration::from_secs(15);
+        let status = ManagedStatus::new("edge-1", "https://127.0.0.1:8471");
+        status.configure(
+            Settings {
+                cache_enabled: true,
+                cache_directory: dir.0.display().to_string(),
+                wait_seconds: 15,
+                health_address: None,
+            },
+            Arc::new(tracker()),
+        );
+        for (source, own) in [("control-plane", true), ("kubernetes", false)] {
+            let mut doc = bootstrap_document();
+            doc["source"] = json!(source);
+            doc["cache"] = json!({ "enabled": true, "directory": dir.0 });
+            let cache = open_cache(&parse_bootstrap(doc), "edge-1")
+                .unwrap()
+                .unwrap();
+            let startup = load_startup(Some(&cache), &status, &tracker(), wait);
+            assert_eq!(startup.floor.is_some(), own, "{source}");
+            assert_eq!(startup.cached.is_some(), own, "{source}");
+            assert_eq!(
+                status.to_json()["cache"]["last_load"]["result"],
+                Value::from(if own { "servable" } else { "rejected" }),
+                "{source}"
+            );
+            assert!(
+                dir.0.join("snapshot.v1").exists(),
+                "{source}: the file is kept"
+            );
+        }
+    }
+
     const CHILD_ENV: &str = "GATEWAYD_MANAGED_CHILD";
 
     /// Runs `test` (an `#[ignore]`d re-exec helper below) in a child

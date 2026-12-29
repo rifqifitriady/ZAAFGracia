@@ -2136,10 +2136,37 @@ mod tests {
         clock: Arc<dyn crate::clock::Clock>,
         setup: impl FnOnce(&Path, &Staleness) -> (Option<Arc<Cache>>, Startup),
     ) -> Node {
+        start_from(
+            label,
+            cp,
+            ca,
+            panics,
+            timing,
+            clock,
+            SourceKind::default(),
+            setup,
+        )
+    }
+
+    /// `start_on` for a node whose bootstrap names `source`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_from(
+        label: &str,
+        cp: &FakeCp,
+        ca: Ca,
+        panics: Option<Panics>,
+        timing: Timing,
+        clock: Arc<dyn crate::clock::Clock>,
+        source: SourceKind,
+        setup: impl FnOnce(&Path, &Staleness) -> (Option<Arc<Cache>>, Startup),
+    ) -> Node {
         let dir = testpki::dir(label);
         write_identity(&dir, &ca, "edge-1", 2);
         std::fs::write(dir.join("ca.pem"), ca.cert.to_pem().unwrap()).unwrap();
-        let bootstrap = bootstrap(&dir, cp.port);
+        let bootstrap = Bootstrap {
+            source,
+            ..bootstrap(&dir, cp.port)
+        };
         let identity =
             identity::load(&bootstrap.certificate_file, &bootstrap.private_key_file).unwrap();
         let status = Arc::new(ManagedStatus::new("edge-1", &bootstrap.endpoint));
@@ -2279,6 +2306,35 @@ mod tests {
         let started = Instant::now();
         assert!(node.handle.shutdown(Duration::from_secs(1)));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The source kind reaches the fencing through `spawn_with`: a node whose
+    /// bootstrap says `kubernetes` refuses a control-plane snapshot on the
+    /// real stream, applies nothing and keeps waiting.
+    #[tokio::test]
+    async fn a_node_started_for_the_kubernetes_source_refuses_a_control_plane_snapshot() {
+        let ca = testpki::ca_named("loop CA source kind");
+        let mut cp = FakeCp::start(&ca).await;
+        let mut node = start_from(
+            "client-source-kind",
+            &cp,
+            ca,
+            None,
+            fast(),
+            crate::clock::SystemClock::shared(),
+            SourceKind::Kubernetes,
+            |_, _| (None, Startup::default()),
+        );
+        let (stream, _) = cp.opened().await;
+        cp.hello(stream).await;
+
+        cp.send(snap(1));
+        let nack = cp.apply_result(stream).await;
+        assert_eq!(nack.status, ApplyStatus::Nack as i32);
+        assert_eq!(nack.errors[0].code, envelope::SOURCE_KIND_MISMATCH);
+        assert_eq!(nack.errors[0].pointer, "/revision/source_id");
+        assert!(node.called.try_recv().is_err(), "the snapshot was applied");
+        assert!(node.handle.shutdown(Duration::from_secs(1)));
     }
 
     #[tokio::test]
