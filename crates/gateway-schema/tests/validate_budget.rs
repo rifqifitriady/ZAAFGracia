@@ -143,6 +143,21 @@ fn the_depth_limit_counts_enclosing_containers() {
 }
 
 #[test]
+fn an_empty_container_is_a_level_of_its_own() {
+    // `[[]]` is two brackets deep even though nothing sits inside the inner array
+    let schema = json!({ "items": true });
+    let at = |max_depth: usize| {
+        let limits = ValidateLimits {
+            max_depth,
+            ..ValidateLimits::default()
+        };
+        check_with(&schema, &json!([[]]), &limits).verdict
+    };
+    assert_eq!(at(2), Verdict::Valid);
+    assert_eq!(at(1), Verdict::Budget(Budget::Depth));
+}
+
+#[test]
 fn a_zero_deadline_is_hit_on_the_first_step_and_a_long_one_never() {
     let schema = json!({ "type": "string" });
     let zero = ValidateLimits {

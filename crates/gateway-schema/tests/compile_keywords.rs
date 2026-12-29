@@ -474,6 +474,17 @@ fn a_note_pointer_is_cut_on_a_segment_boundary_at_256_bytes() {
 }
 
 #[test]
+fn a_note_pointer_that_ends_exactly_at_256_bytes_is_kept_whole() {
+    // four segments of 12 + 52 bytes make 256 bytes; the leaf below them pushes the full pointer
+    // over the cap, so the cut falls on the `/` that opens the fifth segment
+    let names: Vec<String> = (0..4).map(|i| format!("{i}{}", "n".repeat(51))).collect();
+    let notes = compiled(&nested_formats(&names, 1)).notes;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].pointer.len(), limits::MAX_POINTER_BYTES);
+    assert!(notes[0].pointer.ends_with(names[3].as_str()));
+}
+
+#[test]
 fn many_notes_under_a_very_long_path_stay_bounded() {
     // 10 levels of 2,400-byte names (24 KB of path) and 250 distinct formats below them: about
     // 30 KB of schema that used to produce 250 notes of 24 KB of pointer each

@@ -56,6 +56,14 @@ fn defs_names_with_slash_and_tilde_are_unescaped() {
 }
 
 #[test]
+fn a_slash_in_a_reference_is_a_new_segment_not_part_of_the_name() {
+    // `a~1b` names the def `a/b`; the same text with a raw `/` is a path below `a`
+    let defs = json!({ "a/b": { "type": "string" } });
+    let schema = json!({ "$defs": defs, "properties": { "p": { "$ref": "#/$defs/a/b" } } });
+    ref_problem(&schema, SchemaCode::RefUnresolved, "/properties/p/$ref");
+}
+
+#[test]
 fn every_reference_outside_the_schema_is_external_and_never_opened() {
     for target in [
         "http://example.test/s.json",
