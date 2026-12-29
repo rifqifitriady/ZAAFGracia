@@ -5,6 +5,7 @@ members = [
     "crates/gateway-lua",
     "crates/gateway-policy",
     "crates/gateway-runtime",
+    "crates/gateway-schema",
     "crates/gateway-distribution",
     "crates/gateway-telemetry",
     "tools/proto-gen",
@@ -29,6 +30,7 @@ gateway-distribution = { path = "crates/gateway-distribution" }
 gateway-lua = { path = "crates/gateway-lua" }
 gateway-policy = { path = "crates/gateway-policy" }
 gateway-runtime = { path = "crates/gateway-runtime" }
+gateway-schema = { path = "crates/gateway-schema" }
 gateway-telemetry = { path = "crates/gateway-telemetry" }
 log = { version = "0.4", features = ["std"] }
 mlua = { version = "=0.12.3", features = ["lua54", "vendored", "send"] }
