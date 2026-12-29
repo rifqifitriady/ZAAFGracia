@@ -9,8 +9,9 @@
 use std::fmt;
 
 use openssl::hash::MessageDigest;
-use openssl::pkey::PKey;
+use openssl::pkey::{PKey, Private};
 use openssl::sign::Signer;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::base32;
 
@@ -25,10 +26,23 @@ pub const LABEL: &[u8] = b"zaaf-api-key-v1";
 
 pub type LookupId = [u8; LOOKUP_BYTES];
 
-/// A key that passed the strict grammar. The secret is never printed.
+/// A key that passed the strict grammar. The secret is never printed and is
+/// cleared when the value is dropped.
 pub struct ParsedKey {
     pub lookup_id: LookupId,
     pub secret: [u8; SECRET_BYTES],
+}
+
+impl ParsedKey {
+    fn clear(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl Drop for ParsedKey {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl fmt::Debug for ParsedKey {
@@ -50,10 +64,17 @@ pub fn parse(text: &str) -> Option<ParsedKey> {
     let split = base32::encoded_len(LOOKUP_BYTES);
     let (id_text, secret_text) = (rest.get(..split)?, rest.get(split..)?);
     let id = base32::decode(id_text, LOOKUP_BYTES)?;
-    let secret = base32::decode(secret_text, SECRET_BYTES)?;
+    // The decode buffer holds the secret: it is cleared when it goes out of
+    // scope, on every path.
+    let decoded = Zeroizing::new(base32::decode(secret_text, SECRET_BYTES)?);
+    if decoded.len() != SECRET_BYTES {
+        return None;
+    }
+    let mut secret = [0u8; SECRET_BYTES];
+    secret.copy_from_slice(&decoded);
     Some(ParsedKey {
         lookup_id: id.try_into().ok()?,
-        secret: secret.try_into().ok()?,
+        secret,
     })
 }
 
@@ -71,11 +92,29 @@ pub fn format_key(id: &LookupId, secret: &[u8; SECRET_BYTES]) -> String {
     format!("{PREFIX}{}{}", base32::encode(id), base32::encode(secret))
 }
 
-/// The verifier of a credential under `verifier_key`.
+/// The HMAC key object of a verifier key: built once per key version, not per
+/// request. `None` for an empty key, which OpenSSL does not accept.
+pub fn hmac_key(verifier_key: &[u8]) -> Option<PKey<Private>> {
+    PKey::hmac(verifier_key).ok()
+}
+
+/// The verifier of a credential under `verifier_key`, which is not empty.
 pub fn mac(verifier_key: &[u8], id: &LookupId, secret: &[u8; SECRET_BYTES]) -> [u8; MAC_BYTES] {
-    let key = PKey::hmac(verifier_key).expect("an HMAC key of any length is accepted");
+    mac_with(
+        &hmac_key(verifier_key).expect("a verifier key is not empty"),
+        id,
+        secret,
+    )
+}
+
+/// The verifier of a credential under a prebuilt HMAC key.
+pub fn mac_with(
+    key: &PKey<Private>,
+    id: &LookupId,
+    secret: &[u8; SECRET_BYTES],
+) -> [u8; MAC_BYTES] {
     let mut signer =
-        Signer::new(MessageDigest::sha256(), &key).expect("SHA-256 is always available");
+        Signer::new(MessageDigest::sha256(), key).expect("SHA-256 is always available");
     signer.update(LABEL).expect("HMAC update");
     signer.update(&[0]).expect("HMAC update");
     signer.update(id).expect("HMAC update");
@@ -183,6 +222,36 @@ pub(crate) mod tests {
         let shown = format!("{key:?}");
         assert!(shown.contains(&lookup_text(&ID)));
         assert!(!shown.contains(&base32::encode(&secret())));
+    }
+
+    #[test]
+    fn a_prebuilt_key_gives_the_same_mac() {
+        let key = hmac_key(b"example-verifier-key").unwrap();
+        assert_eq!(
+            mac_with(&key, &ID, &secret()),
+            mac(b"example-verifier-key", &ID, &secret())
+        );
+        // Reused for many requests.
+        assert_eq!(
+            mac_with(&key, &ID, &secret()),
+            mac_with(&key, &ID, &secret())
+        );
+    }
+
+    #[test]
+    fn clearing_a_parsed_key_zeroes_its_secret_and_keeps_the_id() {
+        // `Drop` calls `clear`.
+        let mut key = parse(&format_key(&ID, &secret())).unwrap();
+        assert_eq!(key.secret, secret());
+        key.clear();
+        assert_eq!(key.secret, [0u8; SECRET_BYTES]);
+        assert_eq!(key.lookup_id, ID);
+    }
+
+    #[test]
+    fn an_empty_verifier_key_has_no_hmac_key() {
+        assert!(hmac_key(&[]).is_none());
+        assert!(hmac_key(&[1]).is_some());
     }
 
     #[test]

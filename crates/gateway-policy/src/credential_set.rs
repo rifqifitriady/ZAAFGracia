@@ -9,13 +9,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use openssl::hash::{MessageDigest, hash};
+use openssl::pkey::{PKey, Private};
+use zeroize::Zeroize;
 
-use crate::api_key::{LookupId, MAC_BYTES, lookup_text};
+use crate::api_key::{LookupId, MAC_BYTES, hmac_key, lookup_text};
 
 pub const MAX_CONSUMERS: usize = 1_000;
 /// Credentials plus tombstones.
 pub const MAX_CREDENTIALS: usize = 10_000;
 pub const MAX_KEY_VERSIONS: usize = 8;
+pub const MAX_CREDENTIALS_PER_CONSUMER: usize = 10;
 pub const MAX_SCOPES: usize = 8;
 pub const MAX_VALUE_BYTES: usize = 32;
 pub const MAX_CLAIM_BYTES: usize = 512;
@@ -125,12 +128,44 @@ pub struct CredentialRecord {
     pub expires_at: i64,
 }
 
-/// A verifier key. It never prints.
-#[derive(Clone, PartialEq, Eq)]
+/// A verifier key, held as the HMAC key object a request uses and the SHA-256
+/// of the raw bytes (what the set digest sees). The raw bytes are cleared when
+/// the object is built and are never kept. It never prints.
+#[derive(Clone)]
 pub struct VerifierKey {
     pub version: u32,
-    pub key: Arc<[u8]>,
+    pkey: PKey<Private>,
+    sha256: Digest,
 }
+
+impl VerifierKey {
+    /// Consumes the raw key bytes: they are cleared before this returns. An
+    /// empty key is refused, on every path.
+    pub fn new(version: u32, mut raw: Vec<u8>) -> Result<Self, Nack> {
+        let key = hmac_key(&raw);
+        let sha256 = hash_of(&raw);
+        raw.zeroize();
+        let pkey = key.ok_or(Nack::SetInvalid("a verifier key is empty"))?;
+        Ok(Self {
+            version,
+            pkey,
+            sha256,
+        })
+    }
+
+    /// The HMAC key for `api_key::mac_with`.
+    pub fn hmac(&self) -> &PKey<Private> {
+        &self.pkey
+    }
+}
+
+impl PartialEq for VerifierKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version && self.sha256 == other.sha256
+    }
+}
+
+impl Eq for VerifierKey {}
 
 impl fmt::Debug for VerifierKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -159,6 +194,8 @@ impl SetData {
     }
 
     pub fn validate(&self) -> Result<(), Nack> {
+        // Credentials and tombstones are counted together; the caller has
+        // pruned what expired, so what is left of a consumer is active.
         if self.consumers.len() > MAX_CONSUMERS
             || self.credentials.len() + self.tombstones.len() > MAX_CREDENTIALS
             || self.keys.len() > MAX_KEY_VERSIONS
@@ -168,7 +205,13 @@ impl SetData {
         for consumer in self.consumers.values() {
             consumer.check()?;
         }
+        let mut per_consumer: HashMap<&str, usize> = HashMap::new();
         for credential in self.credentials.values() {
+            let held = per_consumer.entry(&credential.consumer).or_default();
+            *held += 1;
+            if *held > MAX_CREDENTIALS_PER_CONSUMER {
+                return Err(Nack::SetInvalid("a consumer holds too many credentials"));
+            }
             if !self.consumers.contains_key(&credential.consumer) {
                 return Err(Nack::SetInvalid("a credential names an unknown consumer"));
             }
@@ -186,7 +229,9 @@ impl SetData {
 
     /// SHA-256 over a canonical, sorted text of the set: independent of the
     /// order a message listed things in and of the epoch and generation. The
-    /// verifier keys enter as their own SHA-256, never as the key.
+    /// verifier keys enter as their own SHA-256, never as the key. Every
+    /// scope and role is written as `<byte length>:<text>`, so no choice of
+    /// values can make two different lists read the same.
     pub fn digest(&self) -> Digest {
         let mut text = String::from("zaaf-credential-set-v1\n");
         for c in self.consumers.values() {
@@ -199,8 +244,7 @@ impl SetData {
             ));
         }
         for k in self.keys.values() {
-            let key_digest = hash(MessageDigest::sha256(), &k.key).expect("sha256");
-            text.push_str(&format!("k {} {}\n", k.version, hex(&key_digest)));
+            text.push_str(&format!("k {} {}\n", k.version, hex(&k.sha256)));
         }
         let mut credentials: Vec<&CredentialRecord> = self.credentials.values().collect();
         credentials.sort_by_key(|c| c.lookup_id);
@@ -219,19 +263,24 @@ impl SetData {
         for (id, until) in tombstones {
             text.push_str(&format!("t {} {}\n", lookup_text(id), until));
         }
-        let out = hash(MessageDigest::sha256(), text.as_bytes()).expect("sha256");
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&out);
-        digest
+        hash_of(text.as_bytes())
     }
 }
 
+fn hash_of(bytes: &[u8]) -> Digest {
+    let out = hash(MessageDigest::sha256(), bytes).expect("sha256");
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&out);
+    digest
+}
+
+/// `-` for no values, else `<len>:<value>` items joined by commas.
 fn join(values: &[String]) -> String {
     if values.is_empty() {
-        "-".to_string()
-    } else {
-        values.join(",")
+        return "-".to_string();
     }
+    let items: Vec<String> = values.iter().map(|v| format!("{}:{v}", v.len())).collect();
+    items.join(",")
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -337,13 +386,8 @@ pub(crate) mod tests {
     pub(crate) fn sample() -> SetData {
         let mut data = SetData::default();
         data.consumers.insert(Arc::from("acme"), consumer("acme"));
-        data.keys.insert(
-            1,
-            VerifierKey {
-                version: 1,
-                key: Arc::from(vec![7u8; 32]),
-            },
-        );
+        data.keys
+            .insert(1, VerifierKey::new(1, vec![7u8; 32]).unwrap());
         for n in 1..=3u8 {
             data.credentials
                 .insert([n; 10], credential(n, "acme", 2_000));
@@ -370,7 +414,8 @@ pub(crate) mod tests {
         d.tombstones.insert([8; 10], 3_000);
         assert_ne!(a.digest(), d.digest());
         let mut e = a.clone();
-        e.keys.get_mut(&1).unwrap().key = Arc::from(vec![8u8; 32]);
+        e.keys
+            .insert(1, VerifierKey::new(1, vec![8u8; 32]).unwrap());
         assert_ne!(a.digest(), e.digest());
     }
 
@@ -408,10 +453,7 @@ pub(crate) mod tests {
                 let version = k["version"].as_u64().unwrap() as u32;
                 data.keys.insert(
                     version,
-                    VerifierKey {
-                        version,
-                        key: Arc::from(unhex(k["key_hex"].as_str().unwrap())),
-                    },
+                    VerifierKey::new(version, unhex(k["key_hex"].as_str().unwrap())).unwrap(),
                 );
             }
             for m in case["credentials"].as_array().unwrap() {
@@ -482,6 +524,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_consumer_holds_at_most_ten_active_credentials() {
+        let mut d = sample();
+        d.consumers.insert(Arc::from("zed"), consumer("zed"));
+        // `acme` already holds three; bring it to ten.
+        for n in 0x20..0x27u8 {
+            d.credentials.insert([n; 10], credential(n, "acme", 2_000));
+        }
+        assert_eq!(
+            d.credentials
+                .values()
+                .filter(|c| &*c.consumer == "acme")
+                .count(),
+            MAX_CREDENTIALS_PER_CONSUMER
+        );
+        assert!(d.validate().is_ok(), "ten are accepted");
+        // Another consumer's credentials do not count against `acme`.
+        d.credentials
+            .insert([0x30; 10], credential(0x30, "zed", 2_000));
+        assert!(d.validate().is_ok());
+        d.credentials
+            .insert([0x31; 10], credential(0x31, "acme", 2_000));
+        assert!(
+            matches!(d.validate(), Err(Nack::SetInvalid(_))),
+            "eleven are refused"
+        );
+    }
+
+    #[test]
+    fn scopes_that_differ_only_by_a_comma_have_different_digests() {
+        let with = |scopes: &[&str], roles: &[&str]| {
+            let mut d = sample();
+            d.consumers.insert(
+                Arc::from("acme"),
+                ConsumerRecord::new(
+                    "acme",
+                    "default",
+                    scopes.iter().map(|s| s.to_string()).collect(),
+                    roles.iter().map(|s| s.to_string()).collect(),
+                ),
+            );
+            d.digest()
+        };
+        assert_ne!(with(&["a,b"], &[]), with(&["a", "b"], &[]));
+        assert_ne!(with(&[], &["a,b"]), with(&[], &["a", "b"]));
+        assert_ne!(
+            with(&["-"], &[]),
+            with(&[], &[]),
+            "one scope named like the empty marker"
+        );
+        assert_ne!(with(&["a"], &["b"]), with(&["b"], &["a"]));
+    }
+
+    #[test]
     fn a_delta_produces_the_set_a_full_message_would_carry() {
         let base = sample();
         let mut delta = Delta {
@@ -519,5 +614,31 @@ pub(crate) mod tests {
         let shown = format!("{:?}", sample());
         assert!(!shown.contains("[7, 7"));
         assert!(shown.contains("VerifierKey"));
+        // Nothing of the key, in any form, is in the printed key.
+        let shown = format!(
+            "{:?}",
+            VerifierKey::new(3, b"canary-verifier-key".to_vec()).unwrap()
+        );
+        assert_eq!(shown, "VerifierKey { version: 3, .. }");
+    }
+
+    #[test]
+    fn a_verifier_key_is_an_hmac_key_and_compares_by_content() {
+        let key = |version, byte| VerifierKey::new(version, vec![byte; 32]).unwrap();
+        let a = key(1, 7);
+        assert_eq!(a, key(1, 7));
+        assert_ne!(a, key(1, 8));
+        assert_ne!(a, key(2, 7));
+        let id = [1u8; 10];
+        let secret = [2u8; 32];
+        assert_eq!(
+            crate::api_key::mac_with(a.hmac(), &id, &secret),
+            crate::api_key::mac(&[7u8; 32], &id, &secret)
+        );
+        // An empty key is refused, not a panic on a request.
+        assert!(matches!(
+            VerifierKey::new(1, Vec::new()),
+            Err(Nack::SetInvalid(_))
+        ));
     }
 }

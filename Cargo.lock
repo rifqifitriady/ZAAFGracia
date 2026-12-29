@@ -696,6 +696,7 @@ dependencies = [
  "gateway-config",
  "openssl",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use openssl::memcmp;
+use openssl::pkey::{PKey, Private};
 
 use crate::api_key::{self, LookupId, ParsedKey};
 use crate::credential_set::{ConsumerRecord, Delta, Digest, FullSet, Nack, SetData};
@@ -108,8 +109,11 @@ fn anchor() -> Instant {
     *ANCHOR.get_or_init(Instant::now)
 }
 
-/// A dummy verifier for the work an unknown id still costs.
-const DUMMY_KEY: [u8; 32] = [0x5a; 32];
+/// A dummy verifier for the work an unknown id still costs, built once.
+fn dummy_key() -> &'static PKey<Private> {
+    static DUMMY: OnceLock<PKey<Private>> = OnceLock::new();
+    DUMMY.get_or_init(|| api_key::hmac_key(&[0x5a; 32]).expect("a non-empty key"))
+}
 
 /// Most key sets one node keeps a handle for. A document names at most 16
 /// (spec 10.2); the rest is room for sets the control plane sends before the
@@ -120,6 +124,14 @@ pub const MAX_KEY_SETS: usize = 32;
 pub struct KeySetHandle {
     id: String,
     held: ArcSwapOption<Held>,
+    /// Serialises the messages applied to this set. It is held across the
+    /// `persist` callback, so it is the one lock of a set that may be held
+    /// while another lock is taken: the order is always `apply`, then the
+    /// registry map, then another set's `fence`. Nothing takes `apply` while
+    /// holding either of the others.
+    apply: Mutex<()>,
+    /// The last persisted fence. Locked only for a copy or a store, never
+    /// across a call out, so any thread may take it under any other lock.
     fence: Mutex<Fence>,
     /// Nanoseconds since the process anchor, plus one, of the last set,
     /// delta or matching beacon; 0 before any.
@@ -144,6 +156,7 @@ impl KeySetHandle {
         Self {
             id: id.to_string(),
             held: ArcSwapOption::empty(),
+            apply: Mutex::new(()),
             fence: Mutex::new(Fence::default()),
             fresh: AtomicU64::new(0),
             attached: AtomicBool::new(false),
@@ -241,11 +254,11 @@ impl KeySetHandle {
         };
         let credential = held.data.credentials.get(&key.lookup_id);
         let verifier = credential.and_then(|c| held.data.keys.get(&c.vk_version));
-        let (verifier_key, expected): (&[u8], [u8; 32]) = match (credential, verifier) {
-            (Some(c), Some(v)) => (&v.key, c.mac),
-            _ => (&DUMMY_KEY, [0u8; 32]),
+        let (verifier_key, expected): (&PKey<Private>, [u8; 32]) = match (credential, verifier) {
+            (Some(c), Some(v)) => (v.hmac(), c.mac),
+            _ => (dummy_key(), [0u8; 32]),
         };
-        let computed = api_key::mac(verifier_key, &key.lookup_id, &key.secret);
+        let computed = api_key::mac_with(verifier_key, &key.lookup_id, &key.secret);
         let matches = memcmp::eq(&computed, &expected);
         let Some(credential) = credential.filter(|_| matches && verifier.is_some()) else {
             return Err(self.why_not(held, &key.lookup_id));
@@ -296,7 +309,8 @@ impl KeySetHandle {
         persist: &mut dyn FnMut(&Fence) -> bool,
         now: Instant,
     ) -> Result<Applied, Nack> {
-        let mut fence = self.fence.lock().unwrap_or_else(|e| e.into_inner());
+        let _apply = self.apply.lock().unwrap_or_else(|e| e.into_inner());
+        let fence = self.fence();
         let mut data = full.data;
         data.prune(full.issued_at);
         if data.digest() != full.content_sha256 {
@@ -333,7 +347,7 @@ impl KeySetHandle {
             }
         }
         self.install(
-            &mut fence,
+            &fence,
             full.epoch,
             full.generation,
             full.issued_at,
@@ -361,7 +375,8 @@ impl KeySetHandle {
         persist: &mut dyn FnMut(&Fence) -> bool,
         now: Instant,
     ) -> Result<Applied, Nack> {
-        let mut fence = self.fence.lock().unwrap_or_else(|e| e.into_inner());
+        let _apply = self.apply.lock().unwrap_or_else(|e| e.into_inner());
+        let fence = self.fence();
         let held = self.held.load();
         let Some(held) = held.as_ref() else {
             return Err(Nack::BaseMismatch);
@@ -388,7 +403,7 @@ impl KeySetHandle {
         }
         data.validate()?;
         self.install(
-            &mut fence,
+            &fence,
             delta.epoch,
             delta.generation,
             delta.issued_at,
@@ -402,7 +417,7 @@ impl KeySetHandle {
     #[allow(clippy::too_many_arguments)]
     fn install(
         &self,
-        fence: &mut Fence,
+        fence: &Fence,
         epoch: u64,
         generation: u64,
         issued_at: i64,
@@ -446,7 +461,7 @@ impl KeySetHandle {
             remembered,
         };
         let result = applied(&held, resurrected, false);
-        *fence = next;
+        *self.fence.lock().unwrap_or_else(|e| e.into_inner()) = next;
         self.held.store(Some(Arc::new(held)));
         self.touch(now);
         Ok(result)
@@ -534,8 +549,10 @@ impl CredentialRegistry {
     }
 
     /// The fence of every key set, with `replacement` standing in for set
-    /// `id`. It never locks `id`'s own handle: the caller holds that lock
-    /// while it persists (see `KeySetHandle::apply_full`).
+    /// `id`. It is called from inside `persist`, with `id`'s apply lock held.
+    /// It reads the other sets' last persisted fences, which are never locked
+    /// across a call out, and never takes another set's apply lock, so two
+    /// sets persisting at once cannot wait for each other.
     pub fn fences_with(&self, id: &str, replacement: &Fence) -> BTreeMap<String, Fence> {
         let sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         let unix = std::time::SystemTime::now()
@@ -879,6 +896,69 @@ mod tests {
         assert!(registry.try_channel("set-3").is_ok());
     }
 
+    #[test]
+    fn the_per_consumer_cap_counts_what_is_active_at_the_issue_time() {
+        let now = Instant::now();
+        let mut data = live_set();
+        // `acme` holds three active; seven more bring it to ten.
+        for n in 0x20..0x27u8 {
+            data.credentials
+                .insert([n; 10], credential(n, "acme", 2_000));
+        }
+        let h = KeySetHandle::new("k");
+        h.apply_full(full(1, 1, data.clone()), &mut ok, now)
+            .unwrap();
+        // An eleventh active credential is refused and the old set stays.
+        data.credentials
+            .insert([0x30; 10], credential(0x30, "acme", 2_000));
+        assert!(matches!(
+            h.apply_full(full(1, 2, data.clone()), &mut ok, now),
+            Err(Nack::SetInvalid(_))
+        ));
+        assert_eq!(h.held_state(), Some((1, 1)));
+        // The same eleventh, already expired at the issue time, is pruned
+        // before the count.
+        data.credentials
+            .insert([0x30; 10], credential(0x30, "acme", 50));
+        h.apply_full(full(1, 2, data), &mut ok, now).unwrap();
+        assert_eq!(h.held_state(), Some((1, 2)));
+    }
+
+    /// Two sets applied from two threads, each persisting through the
+    /// registry-wide fence view, must both finish.
+    #[test]
+    fn applying_two_sets_at_once_does_not_deadlock() {
+        const ROUNDS: u64 = 300;
+        let registry = Arc::new(CredentialRegistry::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (own, other) in [("alpha", "beta"), ("beta", "alpha")] {
+            let registry = Arc::clone(&registry);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let handle = registry.channel(own);
+                let peer = registry.channel(other);
+                let now = Instant::now();
+                for generation in 1..=ROUNDS {
+                    let mut persist = |f: &Fence| {
+                        let all = registry.fences_with(own, f);
+                        all.contains_key(own)
+                    };
+                    handle
+                        .apply_full(full(1, generation, live_set()), &mut persist, now)
+                        .unwrap();
+                    // Look at the peer's state too, as a status poll does.
+                    let _ = peer.fence();
+                    let _ = registry.statuses(now);
+                }
+                tx.send(own).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("both sets finished: no lock-order deadlock");
+        }
+    }
+
     /// Deltas built from random operations leave a node in the state a full
     /// set of the final model gives another node.
     #[test]
@@ -910,6 +990,14 @@ mod tests {
                     let mut c = credential(n, "acme", 5_000 + i64::from(step));
                     c.lookup_id[1] = next(4) as u8;
                     if model.tombstones.contains_key(&c.lookup_id) {
+                        continue;
+                    }
+                    let held = model
+                        .credentials
+                        .values()
+                        .filter(|k| k.consumer == c.consumer && k.lookup_id != c.lookup_id)
+                        .count();
+                    if held >= crate::credential_set::MAX_CREDENTIALS_PER_CONSUMER {
                         continue;
                     }
                     d.upsert_credentials.push(c);
