@@ -79,7 +79,7 @@ in the console, or a separate `--state-dir` per configuration.
 | `POST /api/console/explain` | `{host, method, path, headers[], listener?}` → `{version, valid, ...}` from `gatewayd explain` |
 | `GET /api/console/diff` | `{version, changes[]}`: JSON-pointer changes from base to draft (arrays by index); in apply mode also `restart_required[]` |
 | `GET /api/runtime/traffic?window=1m\|5m\|15m` | live traffic (U3c, below): `{available: true, window_s, step_s, from_ms, to_ms, routes[], backends[]}`, or `{available: false, reason}`; 400 `invalid_window` |
-| `GET /api/runtime/traffic/history[?route=ID]` | hourly history for the weekday and hour chart (below): `{available: true, days: 35, now_ms, hours[{t_ms, requests, r4xx, r5xx, covered_s}], routes[]}`, or `{available: false, reason}`; 400 `invalid_route` |
+| `GET /api/runtime/traffic/history[?route=ID]` | hourly history for the weekday and hour chart (below): `{available: true, days: 35, now_ms, hours[{t_ms, requests, r4xx, r5xx, covered_s}], routes[]}`, or `{available: false, reason}`; 400 `invalid_route` when `route` is empty or longer than 128 characters |
 
 The apply endpoints (`/runtime`, `/apply`, `/rollback`, `/adopt-live`, `/history`, `/activity`) are
 listed under [Apply mode](#apply-mode-u3). Without `--admin-socket`, `GET /api/console/runtime` answers

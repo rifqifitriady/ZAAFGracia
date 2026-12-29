@@ -337,6 +337,16 @@ describe('TrafficLoadCard styles', () => {
     expect(css).not.toMatch(/\brgba?\(|\bhsla?\(/);
   });
 
+  it('keeps the steps apart in forced colours with system colours and a frame that grows with the step', () => {
+    const forced = /@media \(forced-colors: active\)\s*\{([\s\S]*)\}\s*$/.exec(css)?.[1] ?? '';
+    expect(forced).toContain('forced-color-adjust: none');
+    expect(forced).toMatch(/color-mix\(in srgb, Highlight var\(--mix, 0%\), Canvas\)/);
+    for (const [step, frame] of [['3', '1px'], ['4', '2px'], ['5', '3px']]) {
+      expect(forced).toMatch(new RegExp(`\\.cell\\[data-step='${step}'\\][^{]*\\{\\s*--frame:\\s*${frame};`));
+    }
+    expect(forced).toMatch(/\.cell\[data-step='0'\][^{]*\{[^}]*dashed CanvasText/);
+  });
+
   it('hides the numbers table visually without taking it out of the accessibility tree', () => {
     expect(css).toMatch(/\.visuallyHidden\s*\{[^}]*clip-path:\s*inset\(50%\)/);
     expect(css).not.toMatch(/\.visuallyHidden\s*\{[^}]*display:\s*none/);
