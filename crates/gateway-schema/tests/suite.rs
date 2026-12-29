@@ -4,6 +4,11 @@
 //! whose schema is outside the subset does not compile and is skipped on purpose: the subset
 //! is smaller than the draft, and `compile` is what says so. Every group that does compile
 //! must agree with the suite on every instance, except the documented differences below.
+//!
+//! The optional files `optional/ecmascript-regex.json` and `optional/non-bmp-regex.json` hold
+//! the ECMA 262 meaning of `pattern`. Their `pattern` groups must all compile: a refused pattern
+//! there would hide a difference, so it fails the test. Their `patternProperties` groups are
+//! outside the subset and skipped like any other unsupported keyword.
 
 mod corpus_support;
 
@@ -17,8 +22,8 @@ use gateway_schema::{ValidateLimits, Verdict, compile};
 const KNOWN_DIFFERENCES: &[(&str, &str, &str, &str)] = &[];
 
 /// The run must not quietly shrink to nothing: how many groups and tests were really run.
-const MIN_GROUPS_RUN: usize = 118;
-const MIN_TESTS_RUN: usize = 386;
+const MIN_GROUPS_RUN: usize = 135;
+const MIN_TESTS_RUN: usize = 455;
 
 #[test]
 fn the_suite_agrees_with_the_validator_on_every_group_in_the_subset() {
@@ -33,6 +38,12 @@ fn the_suite_agrees_with_the_validator_on_every_group_in_the_subset() {
             Ok(compiled) => compiled,
             Err(rejected) => {
                 let why = rejected.problems[0].code.as_str().to_string();
+                if group.file.starts_with("optional/") && why != "SCHEMA_UNSUPPORTED_KEYWORD" {
+                    failures.push(format!(
+                        "{}: {}: refused with {why}\n  schema: {}",
+                        group.file, group.description, group.schema
+                    ));
+                }
                 *skipped.entry(why).or_default() += 1;
                 continue;
             }

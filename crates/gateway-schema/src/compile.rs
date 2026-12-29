@@ -229,7 +229,8 @@ struct Builder {
     ref_sites: BTreeMap<NodeId, String>,
     /// `$ref` occurrences.
     refs: usize,
-    /// `pattern` keywords seen, compiled or not.
+    /// `pattern` keywords within the byte cap, compiled or not (a longer one is refused before
+    /// it is counted).
     patterns: usize,
     /// Pointer of the keyword being processed.
     pointer: String,
@@ -524,8 +525,9 @@ impl Builder {
         Some(out)
     }
 
-    /// Compiles one `pattern` with the linear-time engine under the size limits. Look-around
-    /// and back-references do not exist in that engine and are reported as invalid patterns.
+    /// Compiles one `pattern` with the linear-time engine under the size limits. A construct
+    /// outside the accepted subset of ECMA 262 (see `pattern`), look-around and back-references
+    /// among them, is reported as an invalid pattern.
     fn pattern(&mut self, value: &Value) -> Option<Regex> {
         let Some(text) = value.as_str() else {
             self.problem(SchemaCode::Invalid, None);
@@ -542,14 +544,17 @@ impl Builder {
             }
             return None;
         }
-        let prepared = pattern::prepare(text);
+        let Ok(prepared) = pattern::prepare(text) else {
+            self.problem(SchemaCode::PatternInvalid, Some("pattern"));
+            return None;
+        };
         let built = RegexBuilder::new(&prepared.text)
             .size_limit(limits::REGEX_SIZE_LIMIT)
             .dfa_size_limit(limits::REGEX_DFA_SIZE_LIMIT)
             .build();
         match built {
             Ok(regex) => {
-                if prepared.unicode_wide {
+                if prepared.unicode_property {
                     self.note(NoteCode::PatternUnicodeClass, "pattern", None);
                 }
                 Some(regex)

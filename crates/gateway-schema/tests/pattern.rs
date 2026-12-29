@@ -1,6 +1,7 @@
-//! `pattern`: compiled with the linear-time `regex` engine under hard limits. Look-around and
-//! back-references are refused, the Unicode classes are reported, and a hostile pattern or a
-//! hostile string cannot cost more than the budget.
+//! `pattern`: ECMA 262 with the `u` flag, compiled with the linear-time `regex` engine under
+//! hard limits. Constructs outside the accepted subset are refused (look-around and
+//! back-references among them), Unicode property classes are reported, and a hostile pattern or
+//! a hostile string cannot cost more than the budget.
 
 mod common;
 
@@ -163,12 +164,19 @@ fn a_pattern_whose_program_is_too_big_is_a_limit_not_a_syntax_error() {
     compiled(&json!({ "pattern": "^[0-9A-Za-z_-]{1,64}$" }));
 }
 
+// The program size depends on the size of the engine's NFA states, which is a 64-bit layout.
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn the_program_size_limit_is_exactly_256_kib() {
-    // With the pinned engine version, `^a{N}$` needs 192 + 32 * N bytes of program: 8,186 repeats
-    // need exactly 256 KiB and compile, 8,187 need 32 bytes more and are over the limit. The
-    // numbers belong to the locked `regex` version; if an upgrade moves them, move these two.
-    assert_eq!(limits::REGEX_SIZE_LIMIT, 192 + 32 * 8_186);
+    // With the locked engine (`regex` 1.13.2 on `regex-automata` 0.4.19), `^a{N}$` needs
+    // 192 + 32 * N bytes of program: 8,186 repeats need exactly 256 KiB and compile, 8,187 need
+    // 32 bytes more and are over the limit. If an engine upgrade moves the formula, measure it
+    // again and move these two numbers.
+    assert_eq!(
+        limits::REGEX_SIZE_LIMIT,
+        192 + 32 * 8_186,
+        "the program size formula of regex-automata 0.4.19 no longer lands on the limit"
+    );
     compiled(&json!({ "pattern": "^a{8186}$" }));
     let (code, _, keyword) = only_problem(&json!({ "pattern": "^a{8187}$" }));
     assert_eq!(code, SchemaCode::LimitExceeded);
@@ -202,13 +210,23 @@ fn the_usual_patterns_compile_within_the_limit_and_match_as_ecma_would() {
     let bounded = json!({ "pattern": "^.{0,120}$" });
     valid(&bounded, &json!("anything at all"));
     invalid(&bounded, &json!("x".repeat(121)), Pattern, "");
+    // `.` excludes the four line terminators, so a bounded single line cannot carry a CR
+    let line = json!({ "pattern": "^.{1,100}$" });
+    valid(&line, &json!("abc Set-Cookie: x"));
+    invalid(&line, &json!("abc\rSet-Cookie: x"), Pattern, "");
+    // a dot repeated 255 times is over the program size limit, as it was before the rewrite
+    let (code, _, keyword) = only_problem(&json!({ "pattern": "^.{1,255}$" }));
+    assert_eq!(
+        (code, keyword.as_deref()),
+        (SchemaCode::LimitExceeded, Some("pattern_size"))
+    );
     let unicode_class = json!({ "pattern": "^[^\\W\\d]\\w{2,40}$" });
     valid(&unicode_class, &json!("abc_1"));
     invalid(&unicode_class, &json!("1abc"), Pattern, "");
 }
 
 #[test]
-fn d_w_and_b_are_ascii_and_s_is_unicode() {
+fn d_w_and_b_are_ascii() {
     // `\d` and `\w` follow ECMA 262: an Arabic-Indic digit and an accented letter are not matched
     let digit = json!({ "pattern": "^\\d$" });
     valid(&digit, &json!("7"));
@@ -241,31 +259,302 @@ fn d_w_and_b_are_ascii_and_s_is_unicode() {
         Pattern,
         "",
     );
-    // `\s` stays Unicode-aware: a no-break space is white space
-    valid(&json!({ "pattern": "^a\\sb$" }), &json!("a\u{a0}b"));
+}
+
+/// The ECMA 262 white space and line terminators, which is what `\s` matches.
+const ECMA_WHITE_SPACE: [char; 25] = [
+    '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}',
+    '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
+    '\u{200a}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{feff}',
+];
+
+/// Characters some engine calls white space or a line terminator that ECMA 262 does not: next
+/// line, the Mongolian vowel separator, zero width space, and the separators of other engines.
+const NOT_ECMA_WHITE_SPACE: [char; 6] = ['\u{85}', '\u{180e}', '\u{200b}', '\u{1c}', 'a', 'é'];
+
+#[test]
+fn s_is_the_ecma_262_white_space_and_line_terminator_set() {
+    for (pattern, inside) in [
+        ("^\\s$", true),
+        ("^\\S$", false),
+        ("^[\\s]$", true),
+        ("^[\\S]$", false),
+        ("^[^\\s]$", false),
+        ("^[^\\S]$", true),
+        ("^[#\\s]$", true),
+        ("^[#\\S]$", false),
+        ("^[^#\\S]$", true),
+        ("^[^#\\s]$", false),
+    ] {
+        let schema = json!({ "pattern": pattern });
+        for c in ECMA_WHITE_SPACE {
+            let text = json!(c.to_string());
+            if inside {
+                valid(&schema, &text);
+            } else {
+                invalid(&schema, &text, Pattern, "");
+            }
+        }
+        for c in NOT_ECMA_WHITE_SPACE {
+            let text = json!(c.to_string());
+            if inside {
+                invalid(&schema, &text, Pattern, "");
+            } else {
+                valid(&schema, &text);
+            }
+        }
+    }
+    // the hash is in the classes that name it and only there
+    valid(&json!({ "pattern": "^[#\\s]$" }), &json!("#"));
+    valid(&json!({ "pattern": "^[#\\S]$" }), &json!("#"));
+    invalid(&json!({ "pattern": "^[^#\\S]$" }), &json!("#"), Pattern, "");
+    // a `-` at the end of the class is a literal next to `\s` as next to anything
+    let dash = json!({ "pattern": "^[z\\s-]+$" });
+    valid(&dash, &json!(" -z"));
+    invalid(&dash, &json!("m"), Pattern, "");
+    // the common "no white space" pattern refuses a byte order mark
+    invalid(
+        &json!({ "pattern": "^\\S+$" }),
+        &json!("ab\u{feff}"),
+        Pattern,
+        "",
+    );
 }
 
 #[test]
-fn an_escaped_backslash_is_not_a_class_and_a_literal_bracket_is_kept() {
-    // `\\d` is a backslash followed by the letter d
-    let schema = json!({ "pattern": "^\\\\d$" });
-    valid(&schema, &json!("\\d"));
-    invalid(&schema, &json!("5"), Pattern, "");
-    // a closing bracket first in a class is a literal
-    let bracket = json!({ "pattern": "^[]a]+$" });
-    valid(&bracket, &json!("]a]"));
-    // an escaped bracket does not end the class
-    let escaped = json!({ "pattern": "^[\\]\\d]+$" });
-    valid(&escaped, &json!("]5"));
-    invalid(&escaped, &json!("x"), Pattern, "");
-    // a `-` after a class escape is a literal, as in ECMA 262
-    let dash = json!({ "pattern": "^[\\w-.]+$" });
-    valid(&dash, &json!("a-b.c"));
-    invalid(&dash, &json!("a/b"), Pattern, "");
-    // an explicit ASCII flag group is left alone
-    let explicit = json!({ "pattern": "(?-u:^\\d+$)" });
-    valid(&explicit, &json!("123"));
-    invalid(&explicit, &json!("\u{663}"), Pattern, "");
+fn dot_does_not_match_the_four_line_terminators() {
+    let dot = json!({ "pattern": "^.$" });
+    for terminator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+        invalid(&dot, &json!(terminator), Pattern, "");
+    }
+    // anything else is one character, including a character outside the BMP
+    for one in [
+        "a",
+        "\u{e9}",
+        "\u{85}",
+        "\u{feff}",
+        "\u{1f432}",
+        "\t",
+        "\u{0}",
+    ] {
+        valid(&dot, &json!(one));
+    }
+    invalid(&dot, &json!("\u{e9}\u{e9}"), Pattern, "");
+    // inside a class a dot is a literal dot
+    valid(&json!({ "pattern": "^[.]$" }), &json!("."));
+    invalid(&json!({ "pattern": "^[.]$" }), &json!("a"), Pattern, "");
+    // the classes `[]` and `[^]` of ECMA 262: nothing, and any character at all
+    let nothing = json!({ "pattern": "a[]" });
+    invalid(&nothing, &json!("a"), Pattern, "");
+    invalid(&nothing, &json!("a]"), Pattern, "");
+    valid(&json!({ "pattern": "^a[]*$" }), &json!("a"));
+    let any = json!({ "pattern": "^[^]$" });
+    for one in ["\n", "\r", "\u{2028}", "a", "\u{1f432}"] {
+        valid(&any, &json!(one));
+    }
+    invalid(&any, &json!("ab"), Pattern, "");
+}
+
+#[test]
+fn the_escapes_only_ecma_262_has_are_supported() {
+    // `[\b]` is a backspace
+    let backspace = json!({ "pattern": "^[\\b]$" });
+    valid(&backspace, &json!("\u{8}"));
+    invalid(&backspace, &json!("b"), Pattern, "");
+    valid(&json!({ "pattern": "^[\\b-\\n]+$" }), &json!("\u{8}\t\n"));
+    // `\cX` is the control character X modulo 32, upper or lower case
+    for pattern in ["^\\cC$", "^\\cc$", "^[\\cC]$", "^[\\ca-\\cc]$"] {
+        let schema = json!({ "pattern": pattern });
+        valid(&schema, &json!("\u{3}"));
+        invalid(&schema, &json!("C"), Pattern, "");
+    }
+    valid(&json!({ "pattern": "^\\cJ\\cZ$" }), &json!("\n\u{1a}"));
+    // `\0` not followed by a digit is NUL
+    valid(&json!({ "pattern": "^\\0$" }), &json!("\u{0}"));
+    valid(&json!({ "pattern": "^[\\0]a$" }), &json!("\u{0}a"));
+    invalid(&json!({ "pattern": "^\\0$" }), &json!("0"), Pattern, "");
+    // the character escapes
+    for (pattern, text) in [
+        ("^\\t\\n\\v\\f\\r$", "\t\n\u{b}\u{c}\r"),
+        ("^\\x41\\x7a$", "Az"),
+        ("^\\x414$", "A4"),
+        ("^\\u0041\\u00e9$", "A\u{e9}"),
+        ("^\\u00411$", "A1"),
+        ("^\\u{1F432}$", "\u{1f432}"),
+        ("^\\u{0000041}$", "A"),
+        ("^\\uD83D\\uDC32$", "\u{1f432}"),
+        ("^[\\uD83D\\uDC32-\\uD83D\\uDC33]$", "\u{1f433}"),
+        (
+            "^\\^\\$\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\/$",
+            "^$\\.*+?()[]{}|/",
+        ),
+        ("^[\\^\\]\\-\\\\]+$", "^]-\\"),
+    ] {
+        valid(&json!({ "pattern": pattern }), &json!(text));
+    }
+    // named groups and the non-capturing group
+    let date = json!({ "pattern": "^(?<year>\\d{4})-(?:0[1-9]|1[0-2])$" });
+    valid(&date, &json!("2026-12"));
+    invalid(&date, &json!("2026-13"), Pattern, "");
+    // lazy quantifiers match the same strings as greedy ones in a search
+    valid(&json!({ "pattern": "^a+?b{2,}?c??$" }), &json!("aabbb"));
+}
+
+#[test]
+fn general_category_properties_are_supported_by_their_ecma_262_names() {
+    let letters = json!({ "pattern": "^\\p{Letter}+$" });
+    valid(&letters, &json!("caf\u{e9}\u{3b1}"));
+    invalid(&letters, &json!("ab1"), Pattern, "");
+    for name in [
+        "L",
+        "Letter",
+        "Lu",
+        "Uppercase_Letter",
+        "LC",
+        "Cased_Letter",
+    ] {
+        valid(
+            &json!({ "pattern": format!("^\\p{{{name}}}$") }),
+            &json!("\u{c9}"),
+        );
+    }
+    // the aliases ECMA 262 lists
+    valid(&json!({ "pattern": "^\\p{digit}$" }), &json!("\u{663}"));
+    valid(&json!({ "pattern": "^\\p{punct}$" }), &json!("!"));
+    valid(&json!({ "pattern": "^\\p{cntrl}$" }), &json!("\u{1}"));
+    valid(
+        &json!({ "pattern": "^\\p{Combining_Mark}$" }),
+        &json!("\u{301}"),
+    );
+    // negated, and inside a class
+    let not_letter = json!({ "pattern": "^\\P{L}$" });
+    valid(&not_letter, &json!("1"));
+    invalid(&not_letter, &json!("\u{e9}"), Pattern, "");
+    // a repeat of a Unicode class costs program size, so a name pattern uses `+`, not `{1,40}`
+    let name = json!({ "pattern": "^[\\p{L} '-]+$" });
+    valid(&name, &json!("Zo\u{eb} O'Neil-Smith"));
+    invalid(&name, &json!("R2-D2"), Pattern, "");
+    valid(&json!({ "pattern": "^[^\\P{Nd}]$" }), &json!("\u{663}"));
+}
+
+/// Refused as an invalid pattern, alone at the root of the schema.
+fn refused(pattern: &str) {
+    let (code, pointer, keyword) = only_problem(&json!({ "pattern": pattern }));
+    assert_eq!(code, SchemaCode::PatternInvalid, "{pattern}");
+    assert_eq!(pointer, "/pattern", "{pattern}");
+    assert_eq!(keyword.as_deref(), Some("pattern"), "{pattern}");
+}
+
+#[test]
+fn constructs_ecma_262_does_not_have_or_reads_differently_are_refused() {
+    for pattern in [
+        // flags and groups other than `(?:` and `(?<name>`
+        "(?i)^[a-z]+$",
+        "(?i)^\\w+$",
+        "(?s)^.*$",
+        "(?m)^abc$",
+        "(?x)a#[\n\\bfoo",
+        "(?U)a+",
+        "(?R)a",
+        "(?u)a",
+        "(?-u:^\\d+$)",
+        "(?i:a)",
+        "(?ims-ims:a)",
+        "(?P<n>a)",
+        "(?<1a>x)",
+        "(?<a-b>x)",
+        "(?<$a>x)",
+        "(?<a>x)(?<a>y)",
+        "(?",
+        "(?<a",
+        // class set operators, nested and POSIX classes
+        "^[^<&&>]*$",
+        "^[a--b]$",
+        "^[+--]$",
+        "^[^a~~b]$",
+        "^[a[b]c]$",
+        "^[[:alpha:]]$",
+        "^[a[]$",
+        // a `]` first in a class closes `[]` or `[^]`, so what follows is a stray `]`
+        "^[]a]+$",
+        "^[^]a]+$",
+        "a]",
+        "a}",
+        // escapes ECMA 262 does not have, or reads as something else
+        "^\\<abc\\>$",
+        "^\\A$",
+        "^a\\z",
+        "^\\a$",
+        "^\\e$",
+        "^\\K$",
+        "\\Qa\\E",
+        "^\\#$",
+        "^a\\-$",
+        "^\\@$",
+        "^\\ $",
+        "^\\:$",
+        "^\\\u{e9}$",
+        "^[\\B]$",
+        "^[\\:]$",
+        "\\x{41}",
+        "\\x4",
+        "\\x4g",
+        "\\u004",
+        "\\u{}",
+        "\\u{110000}",
+        "\\u{FFFFFFFFFF}",
+        "\\uD800",
+        "\\uDC32",
+        "\\uD83Da",
+        "\\c",
+        "\\c1",
+        "[\\c_]",
+        "\\01",
+        "\\1",
+        "(a)\\1",
+        "\\k<a>",
+        // Unicode properties beyond the General_Category values, or written another way
+        "\\pL",
+        "\\p{ L }",
+        "\\p{letter}",
+        "\\p{l}",
+        "\\p{Greek}",
+        "\\p{Script=Greek}",
+        "\\p{gc=L}",
+        "\\p{Alphabetic}",
+        "\\p{Any}",
+        "\\p{Cs}",
+        "\\p{L",
+        "\\p",
+        "[a-\\p{L}]",
+        "[\\p{L}-z]",
+        // a class escape at either end of a range: an error with the `u` flag, and without it
+        // the rest of the pattern reads differently (UTF-16 code units, `\p` is a `p`)
+        "^[\\w-.]+$",
+        "^[\\s-z]$",
+        "^[a-\\d]$",
+        "^[.-\\d]+$",
+        "^[\\d-a-c]+$",
+        "^[\\W-\\D]$",
+        "^[\\b-\\w]$",
+        // quantifiers on nothing, on an assertion or on a quantifier
+        "{1}",
+        "a{",
+        "a{1",
+        "a{,5}",
+        "a{ 2 }",
+        "a{2}{3}",
+        "a**",
+        "a+*",
+        "a*??",
+        "^*a",
+        "a$+",
+        "\\b*a",
+        "a|*b",
+        "(*a)",
+    ] {
+        refused(pattern);
+    }
 }
 
 fn notes_of(schema: &Value) -> Vec<(NoteCode, String)> {
@@ -277,41 +566,118 @@ fn notes_of(schema: &Value) -> Vec<(NoteCode, String)> {
 }
 
 #[test]
-fn unicode_wide_classes_are_reported_once_per_pattern() {
-    // only a class that is still Unicode-wide is reported: `.` and `\p{..}`
+fn an_escaped_backslash_is_not_a_class_and_an_escaped_bracket_is_kept() {
+    // `\\d` is a backslash followed by the letter d
+    let schema = json!({ "pattern": "^\\\\d$" });
+    valid(&schema, &json!("\\d"));
+    invalid(&schema, &json!("5"), Pattern, "");
+    // an escaped bracket does not end the class
+    let escaped = json!({ "pattern": "^[\\]\\d]+$" });
+    valid(&escaped, &json!("]5"));
+    invalid(&escaped, &json!("x"), Pattern, "");
+    // a `-` first or last in a class is a literal, also next to a class escape
+    let dash = json!({ "pattern": "^[\\w.-]+$" });
+    valid(&dash, &json!("a-b.c"));
+    invalid(&dash, &json!("a/b"), Pattern, "");
+    let first = json!({ "pattern": "^[-\\d]+$" });
+    valid(&first, &json!("-5"));
+    invalid(&first, &json!("a"), Pattern, "");
+    // a `-` after a range is a literal
+    let ranges = json!({ "pattern": "^[a-c-e-g]+$" });
+    valid(&ranges, &json!("b-f"));
+    invalid(&ranges, &json!("d"), Pattern, "");
+    // a colon in a class is a colon, never a POSIX class
+    let colon = json!({ "pattern": "^[:alpha:]$" });
+    valid(&colon, &json!(":"));
+    valid(&colon, &json!("a"));
+    invalid(&colon, &json!("b"), Pattern, "");
+    // `&` and `~` alone in a class are literals
+    let single = json!({ "pattern": "^[a&~]+$" });
+    valid(&single, &json!("a&~"));
+    invalid(&single, &json!("b"), Pattern, "");
+}
+
+/// One kind of bracket class, a character it matches, and whether that character is an ASCII
+/// word character.
+const CLASSES: [(&str, &str, bool); 12] = [
+    ("[^^]", "-", false),
+    ("[\\]]", "]", false),
+    ("[a-]", "-", false),
+    ("[-a]", "-", false),
+    ("[\\b]", "\u{8}", false),
+    ("[!-/]", "-", false),
+    ("[a-c]", "b", true),
+    ("[^a]", "-", false),
+    ("[\\d]", "5", true),
+    ("[^]", "-", false),
+    ("[\\^]", "^", false),
+    ("[\\[]", "[", false),
+];
+
+#[test]
+fn the_escapes_after_any_kind_of_class_keep_their_meaning() {
+    for (class, member, word) in CLASSES {
+        let after = |escape: &str| json!({ "pattern": format!("^{class}{escape}$") });
+        let with = |tail: &str| json!(format!("{member}{tail}"));
+        // `\b` and `\B` are ASCII: the e-acute is not a word character, so between a word
+        // character and an e-acute there is a boundary, and between two non-word characters
+        // there is none
+        let (b_valid, b_invalid) = if word { ("\\b", "\\B") } else { ("\\B", "\\b") };
+        let boundary = |escape: &str| json!({ "pattern": format!("^{class}{escape}\u{e9}$") });
+        valid(&boundary(b_valid), &with("\u{e9}"));
+        invalid(&boundary(b_invalid), &with("\u{e9}"), Pattern, "");
+        // `.` is any character but a line terminator
+        valid(&after("."), &with("\u{e9}"));
+        invalid(&after("."), &with("\r"), Pattern, "");
+        // `\d` and `\w` are ASCII
+        valid(&after("\\d"), &with("7"));
+        invalid(&after("\\d"), &with("\u{663}"), Pattern, "");
+        valid(&after("\\w"), &with("a"));
+        invalid(&after("\\w"), &with("\u{e9}"), Pattern, "");
+        // `\s` is the ECMA 262 set
+        valid(&after("\\s"), &with("\u{feff}"));
+        invalid(&after("\\s"), &with("\u{85}"), Pattern, "");
+        // the class itself matches its member, once
+        valid(&json!({ "pattern": format!("^{class}$") }), &with(""));
+        assert!(
+            notes_of(&after(".")).is_empty(),
+            "{class}: a dot adds no note"
+        );
+    }
+}
+
+#[test]
+fn unicode_property_classes_are_reported_once_per_pattern() {
+    // only a pattern that uses `\p{..}` or `\P{..}` is reported: its meaning comes from the
+    // engine's Unicode tables, whose version may differ from the one the backend uses
     let schema = json!({ "properties": {
         "a": { "pattern": "^.{1,5}$" },
-        "b": { "pattern": "^\\p{L}+.*$" },
+        "b": { "pattern": "^\\p{L}+\\p{N}*$" },
         "c": { "pattern": "^[a-z]+$" },
         "d": { "pattern": "^\\\\p$" },
-        "e": { "pattern": "^\\d+\\w\\b$" },
+        "e": { "pattern": "^\\d+\\w\\b\\s\\S$" },
         "f": { "pattern": "^[.]+\\.$" },
         "h": { "pattern": "^\\P{L}$" },
-        "i": { "pattern": "(?-u:^\\d+\\w$)" }
+        "i": { "pattern": "^[^\\p{Lu}]$" },
+        "j": { "pattern": "^[\\\\p]$" }
     } });
+    let pointers: Vec<String> = ["b", "h", "i"]
+        .iter()
+        .map(|p| format!("/properties/{p}/pattern"))
+        .collect();
     assert_eq!(
         notes_of(&schema),
-        vec![
-            (
-                NoteCode::PatternUnicodeClass,
-                "/properties/a/pattern".to_string()
-            ),
-            (
-                NoteCode::PatternUnicodeClass,
-                "/properties/b/pattern".to_string()
-            ),
-            (
-                NoteCode::PatternUnicodeClass,
-                "/properties/h/pattern".to_string()
-            ),
-        ]
+        pointers
+            .into_iter()
+            .map(|p| (NoteCode::PatternUnicodeClass, p))
+            .collect::<Vec<_>>()
     );
 }
 
 #[test]
-fn the_memory_one_pattern_can_hold_is_bounded_and_estimated() {
-    // 128 patterns, 4 threads: 128 * (2 * 256 KiB + 4 * 2 * 256 KiB) = 320 MiB (an upper
-    // estimate of the programs plus the lazy DFA caches, not a measurement)
+fn the_memory_the_configured_limits_bound_is_estimated() {
+    // 128 patterns, 4 threads: 128 * (2 * 256 KiB + 4 * 2 * 256 KiB) = 320 MiB (an estimate of
+    // the programs plus the lazy DFA caches, the parts the two limits bound; not a measurement)
     assert_eq!(limits::regex_memory_bound(128, 4), 320 * 1024 * 1024);
     assert_eq!(limits::regex_memory_bound(0, 4), 0);
     assert!(limits::regex_memory_bound(128, 1) > limits::regex_memory_bound(64, 1));

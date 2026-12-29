@@ -26,7 +26,8 @@
       { "description": "all match", "instance": { "a": "abab", "b": "xdx", "c": "\u00e9" }, "expect": "valid" },
       { "description": "a does not", "instance": { "a": "aba" }, "expect": { "keyword": "pattern", "pointer": "/a" } },
       { "description": "b does not", "instance": { "b": "xyz" }, "expect": { "keyword": "pattern", "pointer": "/b" } },
-      { "description": "c has two characters", "instance": { "c": "\u00e9\u20ac" }, "expect": { "keyword": "pattern", "pointer": "/c" } }
+      { "description": "c has two characters", "instance": { "c": "\u00e9\u20ac" }, "expect": { "keyword": "pattern", "pointer": "/c" } },
+      { "description": "a dot is not a carriage return", "instance": { "c": "\r" }, "expect": { "keyword": "pattern", "pointer": "/c" } }
     ]
   },
   {

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 /// The corpus must not shrink by accident. Raise it when cases are added.
-pub const MIN_CASES: usize = 154;
+pub const MIN_CASES: usize = 155;
 
 #[derive(Debug)]
 pub struct Group {
@@ -128,21 +128,35 @@ pub fn compatible_with_2020(compatibility: Option<&str>) -> bool {
     })
 }
 
-/// Every group of `tests/corpus/suite/*.json` that applies to draft 2020-12, and how many were
-/// left out because they are for other drafts.
-pub fn load_suite() -> (Vec<SuiteGroup>, usize) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/suite");
-    let mut files: Vec<PathBuf> = fs::read_dir(&root)
-        .unwrap_or_else(|e| panic!("{}: {e}", root.display()))
+/// The `*.json` files of one directory, in file name order.
+fn json_files(dir: &PathBuf) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     files.sort();
-    assert!(!files.is_empty(), "no suite files in {}", root.display());
+    assert!(!files.is_empty(), "no suite files in {}", dir.display());
+    files
+}
+
+/// Every group of `tests/corpus/suite/*.json` and `tests/corpus/suite/optional/*.json` that
+/// applies to draft 2020-12, and how many were left out because they are for other drafts. The
+/// file of an optional group is named `optional/<name>.json`.
+pub fn load_suite() -> (Vec<SuiteGroup>, usize) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/suite");
+    let files = json_files(&root)
+        .into_iter()
+        .map(|path| (String::new(), path))
+        .chain(
+            json_files(&root.join("optional"))
+                .into_iter()
+                .map(|path| ("optional/".to_string(), path)),
+        );
     let mut groups = Vec::new();
     let mut other_dialects = 0;
-    for file in files {
-        let name = file.file_name().unwrap().to_string_lossy().to_string();
+    for (prefix, file) in files {
+        let name = format!("{prefix}{}", file.file_name().unwrap().to_string_lossy());
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         for group in parsed["tests"].as_array().unwrap() {
