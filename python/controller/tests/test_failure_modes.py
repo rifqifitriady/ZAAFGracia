@@ -808,3 +808,53 @@ def test_a_secret_read_that_ends_after_forget_keeps_no_key_material(tmp_path: Pa
             assert c.secrets.loaded() == 1
 
     run(scenario())
+
+
+LEDGER_PATH = f"/api/v1/namespaces/{NS}/configmaps/zaaf-gracia-ledger"
+
+
+def after_the_ledger_is_read(c: Cluster, then: Any) -> None:
+    """Runs `then` right after the ledger's ConfigMap has been read, the moment the reconcile is waiting on."""
+    api = c.ledger._api
+    real = api.get
+
+    async def get(resource: Any, name: str) -> Any:
+        result = await real(resource, name)
+        if name == "zaaf-gracia-ledger":
+            then()
+        return result
+
+    api.get = get  # type: ignore[method-assign]
+
+
+def test_a_lease_lost_while_the_ledger_is_read_again_writes_patches_and_installs_nothing(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            c.fake.apply(GATEWAYS, raw_gateway())
+            c.ledger.unload()
+            after_the_ledger_is_read(c, lambda: setattr(c, "leader", False))
+            await c.reconcile()
+            assert c.ledger.loaded and c.ledger.entries() == {} and c.dist.installed(SET) is None
+            assert not [r for r in c.fake.requests if r.method in ("PUT", "PATCH", "POST")], "nothing is written while the Lease is gone"
+            assert c.fake.get_object(GATEWAYS, NS, "public").get("status") is None
+
+    run(scenario())
+
+
+def test_a_term_that_changes_while_the_ledger_is_read_again_raises_a_retry_and_the_retry_installs_without_a_second_ledger_write(tmp_path: Path, gatewayd: str) -> None:
+    async def scenario() -> None:
+        async with Cluster(tmp_path, gatewayd) as c:
+            c.fake.apply(GATEWAYS, raw_gateway())
+            c.ledger.unload()
+            after_the_ledger_is_read(c, c.dist.forget_view)  # the Lease was lost and won back while the read was under way: a new term
+            with pytest.raises(Retry):
+                await c.reconcile()
+            assert c.dist.installed(SET) is None, "the pass of the earlier term installs nothing"
+            written = [r for r in c.fake.requests if r.method == "PUT" and r.path == LEDGER_PATH]
+            assert len(written) == 1 and c.entry().generation == 1
+            await c.reconcile()
+            installed = c.dist.installed(SET)
+            assert installed is not None and installed.generation == 1
+            assert len([r for r in c.fake.requests if r.method == "PUT" and r.path == LEDGER_PATH]) == 1, "the retry finds the entry written and allocates nothing"
+
+    run(scenario())

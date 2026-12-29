@@ -234,6 +234,19 @@ class Ledger:
             if not self.loaded and self._may_write():
                 await self.load()
 
+    async def reload(self) -> None:
+        """Reads the ConfigMap again whether or not it looks loaded, under the writers' lock (a replica that
+        became the leader must not trust a copy it read in an earlier term). Raises `LedgerUnavailable`."""
+        async with self._lock:
+            await self.load()
+
+    def unload(self) -> None:
+        """Forgets what was read: a replica that stops leading never writes from an old view."""
+        self._object, self._entries, self._corrupt = None, {}, set()
+        self._last.clear()
+        self._behind.clear()
+        self.loaded = False
+
     def _take(self, obj: dict[str, Any]) -> None:
         self._object = obj
         entries: dict[UUID, Entry] = {}

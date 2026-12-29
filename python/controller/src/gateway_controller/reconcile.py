@@ -80,7 +80,13 @@ class Stores(Protocol):
 
 
 class Retry(Exception):
-    """A condition that can heal (the ledger, the validator, a lost race): the queue retries the key with backoff."""
+    """A condition that can heal (the ledger, the validator, a lost race): the queue retries the key with backoff.
+    `counted` says the reconciler already counted it under a reason of its own, so the controller does not count it
+    again as an exception."""
+
+    def __init__(self, message: str, *, counted: bool = False) -> None:
+        super().__init__(message)
+        self.counted = counted
 
 
 class Reconciler:
@@ -128,7 +134,7 @@ class Reconciler:
                 await self._ledger.ensure_loaded()
             except LedgerUnavailable as error:
                 self._metrics.reconcile_errors.inc(reason="ledger_unavailable")
-                raise Retry("the ledger could not be read") from error
+                raise Retry("the ledger could not be read", counted=True) from error
         if not self._dist.serving():
             return  # the Lease ended while the ledger was read
         if kind == "Gateway":
@@ -266,7 +272,7 @@ class Reconciler:
             await self._secrets.refresh(namespace, names)
             if not self._secrets.known(namespace, names):
                 self._metrics.reconcile_errors.inc(reason="secret_unavailable")
-                raise Retry("a TLS Secret could not be read")
+                raise Retry("a TLS Secret could not be read", counted=True)
         loaded: dict[str, Loaded] = {}
         refs: dict[str, SecretState] = {}
         for name, state in self._secrets.states(namespace, names).items():
@@ -286,7 +292,7 @@ class Reconciler:
             verdict = await self._validator.check(adapted.content)
         except CheckFailure as failure:
             self._metrics.reconcile_errors.inc(reason="validator_unavailable")
-            raise Retry(f"the node check could not run ({failure.kind})") from failure
+            raise Retry(f"the node check could not run ({failure.kind})", counted=True) from failure
         if verdict.valid:
             self._verified[set_id] = adapted.sha256
             return None
@@ -308,11 +314,11 @@ class Reconciler:
             return "lost"
         except LedgerUnavailable as error:  # includes a corrupt entry and a full ConfigMap
             self._metrics.reconcile_errors.inc(reason="ledger_unavailable")
-            raise Retry("the ledger is not available") from error
+            raise Retry("the ledger is not available", counted=True) from error
         except (EpochBound, ForeignEntry) as error:
             self._metrics.reconcile_errors.inc(reason="ledger_unavailable")
             log("ledger_refused", level="error", set_id=set_id, reason=type(error).__name__)
-            raise Retry(type(error).__name__) from error
+            raise Retry(type(error).__name__, counted=True) from error
         snapshot = SetSnapshot(
             set_id, entry.epoch, entry.generation, bytes.fromhex(adapted.sha256), adapted.content, adapted.required,
             self.settings.source_lease_seconds, pins, "kubernetes",

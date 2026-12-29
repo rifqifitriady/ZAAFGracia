@@ -518,3 +518,34 @@ def test_a_retired_set_keeps_its_entry_for_the_retention_and_a_returning_gateway
             assert (await ledger.allocate(PUBLIC, want())).epoch >= int(rig.clock.now)  # a late return starts a new, higher epoch
 
     run(scenario())
+
+
+def test_unload_forgets_what_was_read_and_a_replica_that_stopped_leading_writes_nothing_from_it(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            ledger = await rig.ledger()
+            await ledger.allocate(PUBLIC, want())
+            ledger.unload()
+            assert not ledger.loaded and ledger.entries() == {} and ledger.entry(PUBLIC) is None
+            with pytest.raises(LedgerUnavailable):
+                await ledger.allocate(PUBLIC, want(HASH_B))
+            assert rig.data()[str(PUBLIC)]["content_sha256"] == HASH_A
+
+    run(scenario())
+
+
+def test_reload_reads_the_ledger_again_even_when_it_looks_loaded_and_waits_for_a_writer(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            ledger = await rig.ledger()
+            rig.put_entry(PUBLIC, epoch=int(NOW) + 7)  # changed behind the ledger's back
+            assert ledger.loaded and ledger.entry(PUBLIC) is None
+            async with ledger._lock:
+                waiting = asyncio.create_task(ledger.reload())
+                await asyncio.sleep(0.05)
+                assert not waiting.done(), "the read waits for a write that is under way"
+            await waiting
+            entry = ledger.entry(PUBLIC)
+            assert ledger.loaded and entry is not None and entry.epoch == int(NOW) + 7
+
+    run(scenario())

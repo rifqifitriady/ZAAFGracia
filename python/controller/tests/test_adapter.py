@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import subprocess
 import sys
@@ -336,7 +337,7 @@ def test_two_processes_with_different_hash_seeds_build_the_same_bytes() -> None:
     for seed in ("0", "12345"):
         done = subprocess.run(
             [sys.executable, "-c", _PROCESS_SCRIPT, str(here.parent / "src"), str(here)],
-            env={"PYTHONHASHSEED": seed},
+            env={"PYTHONHASHSEED": seed, **{key: value for key, value in os.environ.items() if key == "PYTHONPATH"}},  # the core is on the path of a source checkout
             capture_output=True,
             text=True,
             check=True,
