@@ -29,6 +29,7 @@ pub use jwt::{
     validate_verified,
 };
 pub use policy_set::{
-    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, policy_fingerprint,
+    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, UNREADABLE_BEARER,
+    authorization_text, policy_fingerprint,
 };
 pub use rate_limit::{Admission, MAX_TRACKED_KEYS, RateLimiter};

@@ -1,15 +1,18 @@
 //! A route's `client_cert` policy through `PolicySet`: the order of the
 //! steps, and what happens when a route binds another authenticator.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gateway_config::Policy;
 use gateway_policy::{
-    AuthMethod, ClientCertEvidence, ClientCertInfo, ClientCertReason, Now, PolicySet, Rejection,
-    RequestFacts, TrustStamp,
+    AuthMethod, ClientCertEvidence, ClientCertInfo, ClientCertReason, KeySet, MAX_TOKEN_BYTES, Now,
+    PolicySet, Rejection, RequestFacts, TrustStamp, UNREADABLE_BEARER, authorization_text,
 };
+use openssl::pkey::{PKey, Private};
 use serde_json::json;
 
 const NOW: u64 = 1_800_000_000;
@@ -24,7 +27,15 @@ fn policies() -> Vec<Policy> {
         {"id": "limit", "kind": "local_rate_limit", "rate_per_second": 1, "burst": 1, "key": "consumer"},
         {"id": "other", "kind": "jwt", "algorithm": "RS256", "issuer": "https://i.example.test",
          "audience": "a", "jwks_url": "https://i.example.test/jwks", "refresh_seconds": 300,
-         "max_stale_seconds": 900, "clock_skew_seconds": 30}
+         "max_stale_seconds": 900, "clock_skew_seconds": 30},
+        {"id": "other_private", "kind": "jwt", "algorithm": "RS256", "issuer": "https://i.example.test",
+         "audience": "a", "jwks_url": "https://i.example.test/jwks", "refresh_seconds": 300,
+         "max_stale_seconds": 900, "clock_skew_seconds": 30, "forward_credential": false},
+        {"id": "mtls_revoked", "kind": "client_cert", "revoked": [{"cert_sha256": CERT}],
+         "mappings": [{"spki_sha256": KEY, "consumer": "orders"}]},
+        {"id": "mtls_other", "kind": "client_cert", "mappings": [
+            {"spki_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+             "consumer": "billing"}]}
     ]))
     .expect("policies")
 }
@@ -164,15 +175,159 @@ fn a_certificate_that_is_present_and_wrong_is_refused_in_either_order() {
     }
 }
 
+/// The policies with their JWKS loaded from `key`, as a running gateway holds
+/// them after the first fetch.
+fn keyed(key: &PKey<Private>) -> PolicySet {
+    let set = PolicySet::new(&policies());
+    for source in set.jwks_sources() {
+        let keys = KeySet::parse(&common::jwks(&[common::jwk(key, "k1")])).unwrap();
+        source.cache.store(keys, Instant::now());
+    }
+    set
+}
+
+fn bearer(key: &PKey<Private>, exp: u64) -> String {
+    let claims = json!({"iss": "https://i.example.test", "aud": "a", "sub": "alice", "exp": exp});
+    let header = json!({"alg": "RS256", "kid": "k1"});
+    format!("Bearer {}", common::sign(&header, &claims, key))
+}
+
+const ORDERS: [[&str; 2]; 2] = [["other", "mtls"], ["mtls", "other"]];
+
 #[test]
 fn a_valid_certificate_does_not_hide_a_token_that_is_present_and_wrong() {
-    let set = PolicySet::new(&policies());
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
     let evidence = cert(NOW + 60);
-    for order in [["other", "mtls"], ["mtls", "other"]] {
-        let refused = run(&set, &order, Some(&evidence), &["Bearer not.a.token"]);
-        assert!(refused.rejection.is_some(), "{order:?}");
-        assert_eq!(refused.identity, None, "{order:?}");
+    let stranger = common::rsa_key(2048);
+    let forged = bearer(&stranger, NOW + 300);
+    let expired = bearer(&key, NOW - 600);
+    for order in ORDERS {
+        for token in [forged.as_str(), expired.as_str(), "Bearer not.a.token"] {
+            let refused = run(&set, &order, Some(&evidence), &[token]);
+            assert_eq!(
+                refused.rejection,
+                Some(Rejection::InvalidToken),
+                "{order:?}"
+            );
+            assert_eq!(refused.identity, None, "{order:?}");
+            assert_eq!(refused.rejection.unwrap().status(), 401, "{order:?}");
+        }
     }
+}
+
+#[test]
+fn a_bearer_credential_that_cannot_be_read_is_presented_and_refused_beside_a_valid_certificate() {
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
+    let evidence = cert(NOW + 60);
+    let good = bearer(&key, NOW + 300);
+    let oversize = format!("Bearer {}", "a".repeat(MAX_TOKEN_BYTES + 1));
+    let unreadable = authorization_text(b"Bearer caf\xc3\xa9");
+    assert_eq!(unreadable, UNREADABLE_BEARER);
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("two headers", vec![good.as_str(), good.as_str()]),
+        (
+            "two headers, one other scheme",
+            vec![good.as_str(), "Basic abc"],
+        ),
+        ("a space in the token", vec!["Bearer abc def"]),
+        ("a bad character", vec!["Bearer abc!def"]),
+        ("trailing space", vec!["Bearer abc "]),
+        ("an empty token", vec!["Bearer "]),
+        ("no token at all", vec!["Bearer"]),
+        ("over the size limit", vec![oversize.as_str()]),
+        ("not visible ASCII", vec![unreadable]),
+    ];
+    for order in ORDERS {
+        for (name, auth) in &cases {
+            let refused = run(&set, &order, Some(&evidence), auth);
+            assert_eq!(
+                refused.rejection,
+                Some(Rejection::InvalidToken),
+                "{name} {order:?}"
+            );
+            assert_eq!(refused.identity, None, "{name} {order:?}");
+            assert!(!refused.drop_authorization, "{name} {order:?}");
+        }
+    }
+}
+
+#[test]
+fn another_scheme_is_not_a_bearer_credential_and_a_valid_certificate_admits_it() {
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
+    let evidence = cert(NOW + 60);
+    for order in ORDERS {
+        for auth in [&["Basic dXNlcjpwYXNz"][..], &[""][..]] {
+            let found = run(&set, &order, Some(&evidence), auth);
+            assert_eq!(found.rejection, None, "{order:?}");
+            assert_eq!(
+                found.identity.expect("identity").method,
+                AuthMethod::ClientCert
+            );
+        }
+    }
+}
+
+#[test]
+fn a_valid_token_alone_is_enough_in_either_order() {
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
+    let token = bearer(&key, NOW + 300);
+    for order in ORDERS {
+        let found = run(&set, &order, None, &[token.as_str()]);
+        assert_eq!(found.rejection, None, "{order:?}");
+        let identity = found.identity.expect("identity");
+        assert_eq!(identity.method, AuthMethod::Jwt, "{order:?}");
+        assert_eq!(identity.subject, "alice");
+    }
+}
+
+#[test]
+fn a_valid_token_does_not_hide_a_certificate_that_is_present_and_wrong() {
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
+    let token = bearer(&key, NOW + 300);
+    let expired = cert(NOW);
+    let wrong: [(&str, &ClientCertEvidence, ClientCertReason); 3] = [
+        ("mtls", &expired, ClientCertReason::Expired),
+        ("mtls_other", &cert(NOW + 60), ClientCertReason::Unmapped),
+        ("mtls_revoked", &cert(NOW + 60), ClientCertReason::Revoked),
+    ];
+    for (policy, evidence, reason) in wrong {
+        for order in [["other", policy], [policy, "other"]] {
+            let refused = run(&set, &order, Some(evidence), &[token.as_str()]);
+            assert_eq!(
+                refused.rejection,
+                Some(Rejection::ClientCert(reason)),
+                "{order:?}"
+            );
+            assert_eq!(refused.identity, None, "{order:?}");
+        }
+    }
+}
+
+#[test]
+fn a_token_policy_that_does_not_forward_drops_the_credential_whoever_the_identity_is() {
+    let key = common::rsa_key(2048);
+    let set = keyed(&key);
+    let evidence = cert(NOW + 60);
+    let token = bearer(&key, NOW + 300);
+    for order in [["other_private", "mtls"], ["mtls", "other_private"]] {
+        let found = run(&set, &order, Some(&evidence), &[token.as_str()]);
+        assert_eq!(found.rejection, None, "{order:?}");
+        // The certificate is the identity in one order, the token in the
+        // other; the token still must not reach the upstream.
+        assert!(found.identity.is_some(), "{order:?}");
+        assert!(found.drop_authorization, "{order:?}");
+        // The certificate alone carries no token to drop.
+        let alone = run(&set, &order, Some(&evidence), &[]);
+        assert!(!alone.drop_authorization, "{order:?}");
+    }
+    // A token policy that forwards leaves the header alone.
+    let kept = run(&set, &["mtls", "other"], Some(&evidence), &[token.as_str()]);
+    assert!(!kept.drop_authorization);
 }
 
 #[test]

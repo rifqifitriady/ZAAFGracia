@@ -236,6 +236,11 @@ impl ClientCertRules {
         if !info.trust.is_current() {
             return Err(ClientCertReason::Untrusted);
         }
+        // The listener refuses such a certificate when it is read; the bound
+        // holds here too, so a looser listener cannot map an oversized one.
+        if info.san_uris.len() > MAX_SANS || info.san_dns.len() > MAX_SANS {
+            return Err(ClientCertReason::Malformed);
+        }
         if now_unix >= info.not_after_unix {
             return Err(ClientCertReason::Expired);
         }
@@ -382,6 +387,36 @@ mod tests {
         assert_eq!(
             check(&by_uri(), other).unwrap_err(),
             ClientCertReason::Unmapped
+        );
+    }
+
+    #[test]
+    fn a_certificate_with_more_names_than_the_bound_is_malformed() {
+        let r = by_uri();
+        let mut cert = info();
+        cert.san_dns = (0..=MAX_SANS).map(|i| format!("h{i}.acme.test")).collect();
+        assert_eq!(check(&r, cert).unwrap_err(), ClientCertReason::Malformed);
+        let mut at_bound = info();
+        at_bound.san_dns = (0..MAX_SANS).map(|i| format!("h{i}.acme.test")).collect();
+        assert!(check(&r, at_bound).is_ok());
+    }
+
+    #[test]
+    fn expired_beats_revoked_and_a_stale_stamp_beats_expiry() {
+        let revoked = rules(json!({"id": "mtls", "revoked": [{"cert_sha256": CERT}],
+            "mappings": [{"san_uri": "spiffe://acme/orders", "consumer": "orders"}]}));
+        let mut cert = info();
+        cert.not_after_unix = 1_000;
+        assert_eq!(
+            check(&revoked, cert.clone()).unwrap_err(),
+            ClientCertReason::Expired
+        );
+        cert.trust
+            .current
+            .store(8, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            check(&revoked, cert).unwrap_err(),
+            ClientCertReason::Untrusted
         );
     }
 

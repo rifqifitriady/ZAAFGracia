@@ -102,6 +102,9 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
+    /// A verified JWT policy says `forward_credential: false`, whatever the
+    /// identity: the `Authorization` header must not reach the upstream.
+    drop_authorization: bool,
     /// Identity headers dropped for size when they were set (E2b1).
     identity_headers_dropped: u8,
     /// What the route's native policies decided; `None` when it binds none.
@@ -168,6 +171,7 @@ impl RequestCtx {
             rewrite: None,
             header_mutations: Vec::new(),
             identity: None,
+            drop_authorization: false,
             identity_headers_dropped: 0,
             policy_outcome: None,
             plugin_outcome: None,
@@ -386,6 +390,7 @@ impl ProxyHttp for GatewayProxy {
         // The identity is kept for a request refused after authentication,
         // so the access log says who was refused.
         ctx.identity = evaluation.identity;
+        ctx.drop_authorization = evaluation.drop_authorization;
         if let Some(rejection) = evaluation.rejection {
             ctx.policy_outcome = Some(policy_outcome(&rejection));
             let headers = rejection.headers();
@@ -547,6 +552,7 @@ impl ProxyHttp for GatewayProxy {
         let dropped = identity_headers::finish_upstream_request(
             upstream_request,
             ctx.identity.as_ref(),
+            ctx.drop_authorization,
             |request| {
                 shape_upstream_request(
                     &ctx.snapshot,
