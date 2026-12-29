@@ -5,6 +5,7 @@ import { loadDemoConfig } from '../../draft/demo';
 import { useDraft } from '../../draft/DraftProvider';
 import type { DraftAction } from '../../draft/reducer';
 import { loadExampleConfig } from '../../draft/example';
+import { RuntimeProvider } from '../../local/Runtime';
 import { fakeApi, liveTraffic } from '../../test/fakeApi';
 import { renderApp } from '../../test/renderApp';
 import { renderWithDraft } from '../../test/renderWithDraft';
@@ -239,6 +240,99 @@ describe('Traffic map', () => {
       expect(run).not.toBeNull();
       expect(Number(run![1]) * Number(run![2])).toBeLessThanOrEqual(5);
       expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.live\s*\{[^}]*animation:\s*none/);
+    });
+  });
+
+  describe('the traffic load card', () => {
+    const card = () => screen.getByRole('region', { name: 'Traffic load' });
+    const row = (id: string) => screen.getByRole('region', { name: 'Topology' }).querySelector(`tr[data-route="${id}"]`) as HTMLElement;
+
+    it('sits between the map and the topology table and shows the example history in example mode', () => {
+      renderWithDraft(<TrafficMapPage />, trafficFixture());
+      const map = screen.getByRole('region', { name: 'Traffic map diagram' });
+      const table = screen.getByRole('region', { name: 'Topology' });
+      const load = card();
+      expect(map.compareDocumentPosition(load) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(load.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(load).getAllByRole('gridcell')).toHaveLength(168);
+      expect(within(load).getByRole('combobox', { name: 'Route' })).toHaveValue('');
+    });
+
+    it('is not drawn in the managed console, which has no measured numbers', () => {
+      renderWithDraft(<TrafficMapPage managed />, trafficFixture());
+      expect(screen.queryByRole('region', { name: 'Traffic load' })).toBeNull();
+    });
+
+    it('asks for no history at all when managed, even with a console behind it', async () => {
+      const api = fakeApi({ getTraffic: vi.fn(async () => liveTraffic()) });
+      renderWithDraft(
+        <RuntimeProvider api={api}>
+          <TrafficMapPage managed />
+        </RuntimeProvider>,
+        trafficFixture(),
+      );
+      await waitFor(() => expect(api.getTraffic).toHaveBeenCalled());
+      expect(screen.queryByRole('region', { name: 'Traffic load' })).toBeNull();
+      expect(api.getTrafficHistory).not.toHaveBeenCalled();
+    });
+
+    it('asks the console for the history in local mode, and again for a route chosen in the select', async () => {
+      const api = fakeApi({
+        getTraffic: vi.fn(async () => liveTraffic()),
+        getTrafficHistory: vi.fn(async () => ({ available: true as const, days: 35, now_ms: Date.now(), hours: [], routes: ['echo-route', 'old-route'] })),
+      });
+      const { user } = renderApp('/traffic', api);
+      await within(await screen.findByRole('region', { name: 'Traffic load' })).findByRole('combobox', { name: 'Route' });
+      expect(api.getTrafficHistory).toHaveBeenCalledWith(undefined);
+      const select = within(card()).getByRole('combobox', { name: 'Route' });
+      await user.selectOptions(select, 'old-route');
+      await waitFor(() => expect(api.getTrafficHistory).toHaveBeenLastCalledWith('old-route'));
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('old-route');
+      // A route the draft does not have selects no row.
+      expect(screen.getByRole('region', { name: 'Topology' }).querySelector('[aria-current="true"]')).toBeNull();
+    });
+
+    it('follows the table: selecting a row sets the select, a second click or Esc sets it back', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('orders');
+      await user.click(row('orders'));
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('');
+      await user.click(row('site'));
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('site');
+      await user.keyboard('{Escape}');
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('');
+    });
+
+    it('ignores an Esc that something else already handled', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.click(row('orders'));
+      const handled = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      handled.preventDefault();
+      expect(handled.defaultPrevented).toBe(true);
+      act(() => {
+        document.dispatchEvent(handled);
+      });
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('orders');
+      await user.keyboard('{Escape}');
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+      expect(within(card()).getByRole('combobox', { name: 'Route' })).toHaveValue('');
+    });
+
+    it('is followed by the table: choosing a draft route in the select selects its row', async () => {
+      const { user } = renderWithDraft(<TrafficMapPage />, trafficFixture());
+      await user.selectOptions(within(card()).getByRole('combobox', { name: 'Route' }), 'orders');
+      expect(row('orders')).toHaveAttribute('aria-current', 'true');
+      await user.selectOptions(within(card()).getByRole('combobox', { name: 'Route' }), 'All routes');
+      expect(row('orders')).not.toHaveAttribute('aria-current');
+    });
+
+    it('keeps the live-traffic notice and the card’s own reason apart', async () => {
+      renderApp('/traffic', fakeApi());
+      expect(await screen.findByText('Traffic needs telemetry.metrics_address in the configuration the gateway runs.')).toBeInTheDocument();
+      expect(await screen.findByText('The traffic load needs telemetry.metrics_address in the configuration the gateway runs.')).toBeInTheDocument();
+      expect(screen.getByRole('note')).toHaveTextContent(NOTICE);
     });
   });
 
