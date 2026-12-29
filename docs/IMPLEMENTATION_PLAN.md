@@ -336,6 +336,17 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 - [ ] Resource Kubernetes read-only; jangan mengubah source of truth melalui form CP. Tampilkan namespace/name/UID/generation dan conditions yang benar.
 - [ ] Uji no permission, deleted resource, stale event, multi-node partial apply, telemetry outage dan responsive/a11y pada view tersebut.
 
+### U5 — Traffic Map: keterbacaan, grup client dan beban trafik
+
+**Depends:** U3 (Traffic Map, live traffic V7); U5c memerlukan gate capability C2/C3; U5d memerlukan V7. **Produces:** peta yang tetap terbaca dengan banyak koneksi, tabel topologi, grafik beban mingguan dan grup client.
+
+Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026, belum diimplementasikan).
+
+- [ ] U5a: jarak kolom 120 px (melebar sampai 240 px), grup listener HTTPS / HTTP / gRPC, tabel topologi berkelompok per listener dengan pencarian dan seleksi yang tersambung ke peta.
+- [ ] U5b: riwayat beban per jam di console lokal (35 hari, hanya id route dan jumlah) dan grafik hari × jam (rata-rata 35 hari, request atau error rate, filter route).
+- [ ] U5c: field `clients` pada route (web, mobile, application, partner), capability `route_clients`, multi-select di editor route dan grup client pada peta.
+- [ ] U5d: kelas client teramati dari User-Agent (perkiraan, bukan kontrol keamanan), metrik `client_requests_total{route,client_class}` dan angka live per grup client.
+
 ## 8. Tranche ekstensi dari analisis materi unggahan
 
 Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat unsupported config ditolak; tidak ada fallback keamanan diam-diam. NFR-12 berlaku pada setiap task. [Analisis gap](CAPABILITY_GAP_ANALYSIS.md) menjelaskan asal dan batasnya.

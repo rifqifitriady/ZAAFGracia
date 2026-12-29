@@ -1,5 +1,9 @@
 # Changelog dokumentasi
 
+## Rancangan U5 — Traffic Map — 29 Desember 2026
+
+- Rancangan baru `docs/design/specs/2026-12-29-traffic-map-design.md`: jarak kolom dan grup listener pada peta, tabel topologi menggantikan daftar bertingkat, grafik beban trafik hari × jam (rata-rata 35 hari) dari riwayat per jam di console lokal, field `clients` pada route dan kelas client teramati dari User-Agent. `docs/IMPLEMENTATION_PLAN.md` mendapat bagian U5 dengan empat kotak.
+
 ## CI: pemindaian image gateway mingguan — 28 Desember 2026
 
 - Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.
