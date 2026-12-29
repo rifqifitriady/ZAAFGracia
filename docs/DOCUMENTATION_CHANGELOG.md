@@ -1,5 +1,16 @@
 # Changelog dokumentasi
 
+## E2d-1 — sertifikat klien (mTLS downstream), pemetaan statis — 29 Desember 2026
+
+- Listener HTTPS mendapat blok `client_auth` (`mode` `optional` atau `required`, `ca_file` atau `ca_ref`, `max_chain_depth` 1 sampai 8, bawaan 3) dan policy baru `client_cert` memetakan sertifikat klien yang lolos handshake ke consumer lewat SAN URI, SAN DNS atau pin kunci publik, dengan daftar `revoked` per sertifikat atau per kunci. Kedaluwarsa, revocation dan perubahan trust bundle diperiksa pada setiap request, termasuk pada koneksi keep-alive yang sudah terbuka; resumption sesi TLS dimatikan pada listener dengan `client_auth`.
+- Jawaban O1 dan O2 spec (diuji terhadap Pingora 0.9.1): trust bundle dapat diganti tanpa restart (store verifikasi diatur per koneksi di `certificate_callback`); `mode`, `max_chain_depth` dan ada tidaknya blok `client_auth` tetap `RESTART_REQUIRED`. Sertifikat tanpa ekstensi EKU diterima (RFC 5280); `max_chain_depth` menghitung CA perantara.
+- Aturan beberapa authenticator pada satu route (spec 7.2) berlaku untuk `jwt` dan `client_cert`: setiap kredensial yang dikirim harus lolos dan setidaknya satu harus dikirim.
+- Kapabilitas baru `client_auth` dan `client_cert` (control plane memintanya hanya untuk dokumen yang memakainya); `ca_ref` adalah referensi secret berjenis `ca_bundle` dan ditolak oleh node standalone; `ca_file` pada node managed dibatasi ke `files.allowed_roots`.
+- Nilai baru `untrusted` (sambungan yang diverifikasi di bawah trust bundle yang sudah tidak berlaku) pada `auth_reason` dan label `reason` `gatewayd_auth_rejections_total`; gauge baru `gatewayd_listener_client_ca_not_after_seconds{listener}`.
+- Konfigurasi demo `examples/standalone/gateway-demo.json` kini memuat 33 policy (dua `client_cert`) dan dua listener dengan `client_auth`; peringatan `AUTHORIZATION_NOT_BOUND` tetap 11.
+- Diselaraskan: OPERATIONS (bagian baru "Downstream client certificates (E2d)", metrik, kolom log, batasan), README, ACCEPTANCE_MATRIX (FR-35), IMPLEMENTATION_PLAN (kotak E2 belum dicentang: sisa E2d-2), catatan rilis v0.3.0 (draf) dan spec E2 (8.2, 8.4, 8.5, 12, 18 mengikuti yang dibangun).
+- Belum: key set `client_cert` dari control plane dan ukuran latensi revocation (E2d-2, setelah E2b2).
+
 ## Rancangan U5 — Traffic Map — 29 Desember 2026
 
 - Rancangan baru `docs/design/specs/2026-12-29-traffic-map-design.md`: jarak kolom dan grup listener pada peta, tabel topologi menggantikan daftar bertingkat, grafik beban trafik hari × jam (rata-rata 35 hari) dari riwayat per jam di console lokal, field `clients` pada route dan kelas client teramati dari User-Agent. `docs/IMPLEMENTATION_PLAN.md` mendapat bagian U5 dengan empat kotak.
