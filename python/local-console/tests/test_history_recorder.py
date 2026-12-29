@@ -328,7 +328,7 @@ def test_an_unexpected_error_has_its_own_message_and_its_own_hour_marker(
         assert "unexpected" in messages[0] and "could not be written" not in messages[0]
         # A write failure in the same hour is still reported: the two do not share a marker.
         rig.recorder._log_once_per_hour(  # noqa: SLF001
-            int(rig.wall // HOUR) * HOUR, "write", "The traffic history could not be written (%s); it is tried again every minute.", "x"
+            "write", int(rig.wall // HOUR) * HOUR, "The traffic history could not be written (%s); it is tried again every minute.", "x"
         )
         assert len([r for r in caplog.records if r.name == "zaaf_console.history"]) == 2
 

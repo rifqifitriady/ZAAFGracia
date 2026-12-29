@@ -34,6 +34,35 @@ def test_the_file_is_created_private_and_a_looser_file_is_tightened(tmp_path: Pa
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+def test_a_history_file_that_is_a_symlink_is_refused_and_its_target_is_left_alone(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere.txt"
+    target.write_bytes(b"not a history file")
+    os.chmod(target, 0o644)
+    path = tmp_path / "traffic-history.sqlite"
+    path.symlink_to(target)
+    store = HistoryStore(path)
+    with pytest.raises(HistoryUnavailable):
+        store.add(H, {"a": Increase(1, 0, 0)}, 60)
+    with pytest.raises(HistoryUnavailable):
+        store.read(0, TOTAL_ROUTE)
+    assert target.read_bytes() == b"not a history file"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_a_journal_that_is_a_symlink_is_not_written_through(tmp_path: Path) -> None:
+    path = tmp_path / "traffic-history.sqlite"
+    store = HistoryStore(path)
+    store.add(H, {"a": Increase(1, 0, 0)}, 60)
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"keep me")
+    os.chmod(victim, 0o644)
+    (tmp_path / "traffic-history.sqlite-journal").symlink_to(victim)
+    with pytest.raises(HistoryUnavailable):
+        store.add(H, {"a": Increase(1, 0, 0)}, 60)
+    assert victim.read_bytes() == b"keep me"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+
 def test_an_interval_is_stored_for_its_route_and_in_the_total_row(store: HistoryStore) -> None:
     store.add(H, {"orders": Increase(10, 2, 1), "site": Increase(5, 0, 0)}, 60)
     assert store.read(0, TOTAL_ROUTE) == [HourRow(H, 15, 2, 1, 60)]
