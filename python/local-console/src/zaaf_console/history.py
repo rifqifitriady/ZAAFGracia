@@ -92,12 +92,13 @@ class HistoryStore:
                 yield db
             finally:
                 db.close()
-        except (sqlite3.Error, OSError) as error:
+        except (sqlite3.Error, OSError, OverflowError, UnicodeError) as error:
             raise HistoryUnavailable(type(error).__name__) from error
 
     def add(self, hour_utc: int, increases: Mapping[str, Increase], covered_s: int) -> None:
         """Adds one counted interval to `hour_utc`: its length to the coverage and its increases to the routes."""
         with self._connection() as db, db:  # `with db` is one transaction
+            db.execute("BEGIN IMMEDIATE")  # the cap check and the writes share this write transaction
             known = {
                 route
                 for (route,) in db.execute(

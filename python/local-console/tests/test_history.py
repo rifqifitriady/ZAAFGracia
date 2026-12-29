@@ -85,8 +85,19 @@ def test_routes_over_the_hourly_limit_fold_into_the_other_id_and_the_total_stays
     ids = store.routes(0)
     assert len(ids) == MAX_ROUTES_PER_HOUR + 1
     assert OTHER_ROUTE in ids
+    assert "r0999" in ids and "r1000" not in ids
+    assert store.read(0, "r1000")[0].requests == 0
     assert store.read(0, OTHER_ROUTE) == [HourRow(H, 5, 0, 0, 60)]
     assert store.read(0, TOTAL_ROUTE)[0].requests == MAX_ROUTES_PER_HOUR + 5
+
+
+def test_busiest_routes_keep_their_own_row_when_the_limit_is_reached(store: HistoryStore) -> None:
+    many = {f"r{i:04d}": Increase(1, 0, 0) for i in range(MAX_ROUTES_PER_HOUR)}
+    many["zzzz"] = Increase(500, 0, 0)
+    store.add(H, many, 60)
+    assert store.read(0, "zzzz")[0].requests == 500
+    assert store.read(0, "r0999")[0].requests == 0
+    assert store.read(0, OTHER_ROUTE) == [HourRow(H, 1, 0, 0, 60)]
 
 
 def test_a_route_already_in_the_hour_keeps_its_own_row_when_the_limit_is_reached(store: HistoryStore) -> None:
@@ -98,8 +109,33 @@ def test_a_route_already_in_the_hour_keeps_its_own_row_when_the_limit_is_reached
 
 def test_the_limit_is_per_hour(store: HistoryStore) -> None:
     store.add(H, {f"r{i:04d}": Increase(1, 0, 0) for i in range(MAX_ROUTES_PER_HOUR)}, 60)
+    assert OTHER_ROUTE not in store.routes(0)  # exactly the limit folds nothing
     store.add(H + HOUR, {"fresh": Increase(1, 0, 0)}, 60)
     assert store.read(H + HOUR, "fresh") == [HourRow(H + HOUR, 1, 0, 0, 60)]
+
+
+def test_the_total_row_and_the_fold_id_do_not_count_toward_the_limit(store: HistoryStore) -> None:
+    store.add(H, {f"r{i:04d}": Increase(1, 0, 0) for i in range(MAX_ROUTES_PER_HOUR - 2)}, 60)
+    store.add(H, {"n1": Increase(1, 0, 0), "n2": Increase(1, 0, 0)}, 60)
+    assert OTHER_ROUTE not in store.routes(0)
+    assert store.read(0, "n1")[0].requests == 1
+    assert store.read(0, "n2")[0].requests == 1
+    assert len(store.routes(0)) == MAX_ROUTES_PER_HOUR
+
+
+def test_an_existing_fold_row_does_not_use_up_a_slot(store: HistoryStore) -> None:
+    store.add(H, {OTHER_ROUTE: Increase(1, 0, 0)}, 60)
+    store.add(H, {f"r{i:04d}": Increase(1, 0, 0) for i in range(MAX_ROUTES_PER_HOUR)}, 60)
+    assert len(store.routes(0)) == MAX_ROUTES_PER_HOUR + 1  # 1000 own ids plus the fold id
+    assert store.read(0, OTHER_ROUTE)[0].requests == 1  # nothing extra folded
+
+
+def test_a_count_or_route_id_the_database_cannot_hold_is_unavailable_and_stores_nothing(store: HistoryStore) -> None:
+    with pytest.raises(HistoryUnavailable):
+        store.add(H, {"a": Increase(2**70, 0, 0)}, 60)  # OverflowError from sqlite3
+    with pytest.raises(HistoryUnavailable):
+        store.add(H, {"\ud800": Increase(1, 0, 0)}, 60)  # UnicodeEncodeError from sqlite3
+    assert store.read(0, TOTAL_ROUTE) == []
 
 
 def test_the_two_reserved_ids_never_become_a_route_of_their_own(store: HistoryStore) -> None:
