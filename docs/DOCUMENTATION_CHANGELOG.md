@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## U5a — Traffic Map: jarak kolom, grup listener dan tabel topologi — 29 Desember 2026
+
+- Jarak antara kolom Clients, Listeners, Gateway dan Routes pada peta kini 120 px dan melebar 8 px per edge di atas empat, sampai 240 px, dihitung per celah dari jumlah edge-nya; jarak ke Upstreams tetap 120 px. Listener digambar di dalam kotak grup berlabel HTTPS, HTTP dan gRPC / HTTP/2, diurutkan menurut alamat.
+- "Topology as a list" diganti tabel "Topology": route di bawah baris judul listener, kolom pencarian dengan hitungan "N of M routes", chip pipeline, bar bobot upstream dan angka live (tanda "—" bila tidak diukur, tidak pernah 0), lalu kartu per upstream. Menyorot atau memfokuskan baris route menyorot jalurnya pada peta (urutan: pointer, lalu fokus keyboard, lalu seleksi); klik memilih route (klik kedua atau Esc melepas); di bawah 900 px tiap route menjadi blok bertumpuk, dan pada mode warna paksa (forced colors) baris terpilih dan baris yang menyala ditandai dengan warna sistem.
+- Diselaraskan: `docs/ui/REDESIGN_2026-12.md` (bagian 9) dan `docs/IMPLEMENTATION_PLAN.md` (kotak U5a).
+
 ## Rancangan U5 — Traffic Map — 29 Desember 2026
 
 - Rancangan baru `docs/design/specs/2026-12-29-traffic-map-design.md`: jarak kolom dan grup listener pada peta, tabel topologi menggantikan daftar bertingkat, grafik beban trafik hari × jam (rata-rata 35 hari) dari riwayat per jam di console lokal, field `clients` pada route dan kelas client teramati dari User-Agent. `docs/IMPLEMENTATION_PLAN.md` mendapat bagian U5 dengan empat kotak.
