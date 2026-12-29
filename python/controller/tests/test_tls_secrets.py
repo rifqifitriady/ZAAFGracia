@@ -14,10 +14,11 @@ from fake_kube import FakeKube
 from tls_material import make_ca, server_pair
 
 from gateway_controller.adapter import CERTIFICATE_INVALID, SECRET_FORBIDDEN, SecretRefs, secret_base
-from gateway_controller.kube import KubeClient, TokenSource
+from gateway_controller.kube import LEASES, PODS, SECRET_POOL_SIZE, KubeClient, TokenSource
+from gateway_controller.kube import SECRETS as KUBE_SECRETS
 from gateway_controller.metrics import ControllerMetrics
 from gateway_controller.settings import ConfigError, parse_settings
-from gateway_controller.tls_secrets import MAX_BUNDLE_BYTES, MAX_VALUE_BYTES, HeldPin, Loaded, TlsSecrets, bundle_within_limit, oversized, parse, shape
+from gateway_controller.tls_secrets import MAX_BUNDLE_BYTES, MAX_PARALLEL_READS, MAX_VALUE_BYTES, HeldPin, Loaded, TlsSecrets, bundle_within_limit, oversized, parse, shape
 
 SECRETS = "/api/v1/secrets"
 CANARY = "CANARY-7f3a91c2d4e5"
@@ -271,6 +272,39 @@ def test_a_failing_callback_does_not_stop_the_other_reads_and_is_logged_by_type(
     asyncio.run(scenario())
     logged = capsys.readouterr().err
     assert "RuntimeError" in logged and CANARY not in logged
+
+
+def test_a_burst_of_slow_secret_reads_never_delays_a_lease_or_a_list(tmp_path: Path, pair: tuple[bytes, bytes]) -> None:
+    certificate, key = pair
+    reads = MAX_PARALLEL_READS * 2
+
+    async def scenario() -> None:
+        names = tuple(f"s{i}" for i in range(reads))
+        async with Rig(tmp_path, *names[:32]) as rig:
+            for name in names:
+                rig.fake.apply(SECRETS, secret(name, certificate, key))
+            rig.fake.apply("/apis/coordination.k8s.io/v1/leases", {"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": "leader", "namespace": "gateway-system"}, "spec": {}})
+            rig.fake.hold("/api/v1/namespaces/gateway-system/secrets/")
+            burst = [asyncio.ensure_future(rig.client.get(KUBE_SECRETS.at("gateway-system"), name)) for name in names]
+            try:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 10
+                while len([r for r in rig.fake.seen("GET") if "/secrets/" in r.path]) < SECRET_POOL_SIZE:
+                    assert loop.time() < deadline, "the Secret reads did not start"
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)
+                assert len([r for r in rig.fake.seen("GET") if "/secrets/" in r.path]) == SECRET_POOL_SIZE  # the rest wait for a connection of their own pool
+                assert not any(task.done() for task in burst)
+                # a Lease renewal (control pool) and a list (watch pool) are served at once while every Secret read is stuck
+                lease = await asyncio.wait_for(rig.client.get(LEASES.at("gateway-system"), "leader"), 2)
+                page = await asyncio.wait_for(rig.client.list(PODS), 2)
+                assert lease["metadata"]["name"] == "leader" and page.items == []
+            finally:
+                rig.fake.release()
+                await asyncio.gather(*burst, return_exceptions=True)
+
+    assert MAX_PARALLEL_READS == SECRET_POOL_SIZE
+    asyncio.run(scenario())
 
 
 def test_an_outage_keeps_the_last_state_and_a_secret_that_goes_away_is_reported(tmp_path: Path, pair: tuple[bytes, bytes]) -> None:
