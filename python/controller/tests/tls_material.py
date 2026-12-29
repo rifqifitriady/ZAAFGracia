@@ -36,15 +36,22 @@ def make_ca(directory: Path, name: str) -> Ca:
     return Ca(cert, key)
 
 
-def server_context(directory: Path, ca: Ca) -> ssl.SSLContext:
-    """A server context whose certificate names 127.0.0.1 and localhost and is signed by `ca`."""
-    key, request, cert, extensions = (directory / n for n in ("server.key", "server.csr", "server.crt", "server.ext"))
+def server_pair(directory: Path, ca: Ca, name: str = "server") -> tuple[bytes, bytes]:
+    """The PEM certificate (naming 127.0.0.1 and localhost) and the PEM private key of a server, signed by `ca`."""
+    directory.mkdir(parents=True, exist_ok=True)
+    key, request, cert, extensions = (directory / f"{name}.{suffix}" for suffix in ("key", "csr", "crt", "ext"))
     extensions.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
     _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", str(key), "-out", str(request), "-subj", "/CN=localhost")
     _openssl(
         "x509", "-req", "-in", str(request), "-CA", str(ca.cert), "-CAkey", str(ca.key), "-CAcreateserial",
         "-out", str(cert), "-days", "1", "-extfile", str(extensions),
     )  # fmt: skip
+    return cert.read_bytes(), key.read_bytes()
+
+
+def server_context(directory: Path, ca: Ca) -> ssl.SSLContext:
+    """A server context whose certificate names 127.0.0.1 and localhost and is signed by `ca`."""
+    server_pair(directory, ca)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(str(cert), str(key))
+    context.load_cert_chain(str(directory / "server.crt"), str(directory / "server.key"))
     return context

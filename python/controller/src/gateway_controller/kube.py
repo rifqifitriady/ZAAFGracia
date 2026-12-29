@@ -71,6 +71,7 @@ GATEWAYS = Resource("gateway.networking.k8s.io", "v1", "gateways")
 PODS = Resource("", "v1", "pods")
 LEASES = Resource("coordination.k8s.io", "v1", "leases")
 CONFIG_MAPS = Resource("", "v1", "configmaps")
+SECRETS = Resource("", "v1", "secrets")
 
 
 class ApiError(Exception):
