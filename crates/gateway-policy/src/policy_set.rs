@@ -776,8 +776,11 @@ impl Evaluation {
 /// True for an `Authorization` value that is empty or names a scheme other
 /// than `Bearer`. The scheme ends at the first space or tab, so a Bearer
 /// credential with a tab after the scheme still counts as presented (and is
-/// then refused as malformed).
+/// then refused as malformed). Leading spaces and tabs are skipped, because
+/// an upstream reads the value without them (HTTP/2 keeps them on the wire):
+/// a Bearer credential behind them is presented, and refused as malformed.
 fn not_bearer(value: &str) -> bool {
+    let value = value.trim_start_matches([' ', '\t']);
     let scheme = value
         .split_once([' ', '\t'])
         .map_or(value, |(scheme, _)| scheme);
@@ -794,7 +797,9 @@ pub const UNREADABLE_BEARER: &str = "Bearer \u{fffd}";
 /// returned as `UNREADABLE_BEARER`: a broken credential must never read as
 /// "not presented" and let another authenticator admit the request. A value
 /// of another scheme stays an empty string, which counts as an
-/// `Authorization` header that is not Bearer.
+/// `Authorization` header that is not Bearer. Leading spaces and tabs are
+/// skipped before the scheme is read, because an upstream reads the value
+/// without them (HTTP/2 keeps them on the wire).
 pub fn authorization_text(raw: &[u8]) -> &str {
     let visible = |b: &u8| (0x20..0x7f).contains(b) || *b == b'\t';
     if raw.iter().all(visible)
@@ -802,6 +807,11 @@ pub fn authorization_text(raw: &[u8]) -> &str {
     {
         return text;
     }
+    let start = raw
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(raw.len());
+    let raw = &raw[start..];
     let scheme_end = raw
         .iter()
         .position(|b| matches!(b, b' ' | b'\t'))

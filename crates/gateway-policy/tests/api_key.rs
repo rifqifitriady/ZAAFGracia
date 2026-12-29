@@ -485,6 +485,88 @@ fn a_tab_after_bearer_or_a_non_ascii_token_is_presented_and_refused_beside_a_val
 }
 
 #[test]
+fn leading_spaces_and_tabs_before_bearer_are_presented_and_refused_beside_a_valid_key() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let set = jwt_ready_set(&registry, t);
+    let key = key_text();
+    // An upstream reads the value without its leading whitespace (HTTP/2 keeps
+    // it on the wire), so a Bearer credential behind it must not read as
+    // "no bearer presented" next to a valid key.
+    let non_ascii = authorization_text(b" Bearer caf\xc3\xa9");
+    let non_ascii_tab = authorization_text(b"\t Bearer caf\xc3\xa9");
+    let cases: [(&str, &str); 8] = [
+        ("a leading space and a token", " Bearer abc.def.ghi"),
+        ("a leading tab and a token", "\tBearer abc.def.ghi"),
+        (
+            "a leading space and tab and a token",
+            " \tBearer abc.def.ghi",
+        ),
+        (
+            "a leading tab and space and a token",
+            "\t Bearer abc.def.ghi",
+        ),
+        (
+            "a leading space and a forged token",
+            " Bearer forged.token.value",
+        ),
+        (
+            "a leading tab and a forged token",
+            "\tBearer forged.token.value",
+        ),
+        ("a leading space and a non-ASCII token", non_ascii),
+        (
+            "a leading tab and space and a non-ASCII token",
+            non_ascii_tab,
+        ),
+    ];
+    for order in [["key", "jwt"], ["jwt", "key"]] {
+        for (what, value) in cases {
+            let eval = decide(&set, &order, &[&key], &[value], at(t, 1));
+            assert_eq!(
+                eval.rejection,
+                Some(Rejection::InvalidToken),
+                "{what}, {order:?}"
+            );
+            assert!(eval.identity.is_none(), "{what}, {order:?}");
+            assert!(!eval.drop_authorization, "{what}, {order:?}");
+        }
+    }
+}
+
+#[test]
+fn leading_whitespace_before_another_scheme_or_nothing_is_still_not_a_bearer() {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let set = jwt_ready_set(&registry, t);
+    let key = key_text();
+    // The converter skips leading spaces and tabs before it reads the scheme.
+    assert_eq!(
+        authorization_text(b" Bearer caf\xc3\xa9"),
+        UNREADABLE_BEARER
+    );
+    assert_eq!(authorization_text(b"\t \tbearer \xff"), UNREADABLE_BEARER);
+    assert_eq!(authorization_text(b" Basic caf\xc3\xa9"), "");
+    assert_eq!(authorization_text(b" \t\xff"), "");
+    assert_eq!(authorization_text(b" Bearer abc"), " Bearer abc");
+    let unreadable_basic = authorization_text(b" Basic \xff");
+    for value in [
+        " Basic dXNlcjpwYXNz",
+        "\tDigest abc",
+        " \t",
+        "  ",
+        "\t",
+        unreadable_basic,
+    ] {
+        let eval = decide(&set, &["key", "jwt"], &[&key], &[value], at(t, 1));
+        assert_eq!(eval.rejection, None, "{value:?}");
+        assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
+    }
+}
+
+#[test]
 fn a_non_ascii_authorization_value_beside_a_valid_key_is_refused_only_when_it_names_bearer() {
     let registry = CredentialRegistry::new();
     let t = Instant::now();
