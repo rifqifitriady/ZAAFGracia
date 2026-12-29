@@ -37,3 +37,10 @@ def test_lists_are_rendered_as_lists_of_strings_and_none_is_dropped(capsys: pyte
 def test_the_field_list_has_no_free_text_names() -> None:
     forbidden = {"message", "body", "payload", "token", "secret", "pem", "error"}
     assert not forbidden & set(FIELDS)
+
+
+def test_the_k1c_fields_are_allowed(capsys: pytest.CaptureFixture[str]) -> None:
+    log("ledger_allocated", set_id="6f1c1b7e-2f0a-4c55-9d43-0d1f5a3b9e21", epoch=1798070400, generation=7, content_sha256="ab" * 32, error_codes=["EPOCH_STALE"], trigger="nack")
+    record = json.loads(capsys.readouterr().err)
+    assert (record["epoch"], record["generation"], record["trigger"]) == (1798070400, 7, "nack")
+    assert record["error_codes"] == ["EPOCH_STALE"] and record["content_sha256"] == "ab" * 32
