@@ -1,0 +1,243 @@
+import { Search } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Link } from 'react-router';
+import { strings } from '../../i18n/strings';
+import { routePath } from '../../paths';
+import {
+  formatNumber,
+  formatShare,
+  groupListeners,
+  listenerGroup,
+  routeMatchesQuery,
+  type ListenerGroupKey,
+  type PipelineStep,
+  type Topology,
+  type TopoListener,
+  type TopoRoute,
+  type TrafficFeed,
+  type TrafficMetrics,
+} from '../../traffic/topology';
+import { Badge, type BadgeTone } from '../../ui/Badge';
+import styles from './TopologyTable.module.css';
+
+const t = strings.traffic;
+
+/** More pipeline chips than this fold into one "+N" chip. */
+const MAX_PIPELINE_CHIPS = 3;
+const MAX_METHOD_CHIPS = 3;
+const GROUP_TONE: Record<ListenerGroupKey, BadgeTone> = { https: 'success', http: 'neutral', grpc: 'primary' };
+
+function PipelineChips({ steps }: { steps: PipelineStep[] }) {
+  if (steps.length === 0) return <span className={styles.quiet}>{t.noPipeline}</span>;
+  const shown = steps.slice(0, MAX_PIPELINE_CHIPS);
+  const rest = steps.slice(MAX_PIPELINE_CHIPS);
+  const describe = (step: PipelineStep) => t.pipelineStep(t.pipeline[step.kind], step.ids);
+  return (
+    <span className={styles.chips}>
+      {shown.map((step, i) => (
+        <span key={`${step.kind}-${i}`} title={describe(step)}>
+          <Badge>{t.pipeline[step.kind]}</Badge>
+        </span>
+      ))}
+      {rest.length > 0 && (
+        <span title={rest.map(describe).join('; ')}>
+          <Badge>{t.pipelineMore(rest.length)}</Badge>
+        </span>
+      )}
+    </span>
+  );
+}
+
+function liveParts(metrics: TrafficMetrics | undefined): string[] {
+  if (!metrics) return [];
+  const parts: string[] = [];
+  if (metrics.requestsPerSecond !== undefined) parts.push(t.liveRps(formatNumber(metrics.requestsPerSecond)));
+  if (metrics.errorRate !== undefined) parts.push(t.live5xx(formatNumber(metrics.errorRate * 100)));
+  if (metrics.p95LatencyMs !== undefined) parts.push(t.liveP95(formatNumber(metrics.p95LatencyMs), metrics.p95Capped === true));
+  return parts;
+}
+
+function LiveCell({ metrics }: { metrics: TrafficMetrics | undefined }) {
+  const parts = liveParts(metrics);
+  if (parts.length === 0) {
+    return (
+      <>
+        <span aria-hidden="true">—</span>
+        <span className="visually-hidden">{t.notMeasured}</span>
+      </>
+    );
+  }
+  return (
+    <span className={styles.live}>
+      {parts.map((part) => (
+        <span key={part}>{part}</span>
+      ))}
+    </span>
+  );
+}
+
+function RouteRow({ route, feed }: { route: TopoRoute; feed?: TrafficFeed }) {
+  const host = route.hostnames.length > 0 ? route.hostnames.join(', ') : t.anyHost;
+  const methods = route.methods.slice(0, MAX_METHOD_CHIPS);
+  const moreMethods = route.methods.length - methods.length;
+  return (
+    <tr data-route={route.id} className={styles.routeRow}>
+      <th scope="row" data-label={t.column.route} className={styles.routeCell}>
+        <Link to={routePath(route.id)} className={styles.link}>
+          {route.id}
+        </Link>
+      </th>
+      <td data-label={t.column.match}>
+        <span className={styles.match}>
+          <span className={styles.chips}>
+            {methods.map((method) => (
+              <Badge key={method}>{method}</Badge>
+            ))}
+            {moreMethods > 0 && <Badge>{t.methodMore(moreMethods)}</Badge>}
+          </span>
+          <span className={styles.host}>{host}</span>
+          <span className={`mono ${styles.path}`} title={route.match}>
+            {route.match}
+          </span>
+        </span>
+      </td>
+      <td data-label={t.column.pipeline}>
+        <PipelineChips steps={route.pipeline} />
+      </td>
+      <td data-label={t.column.upstreams}>
+        <ul className={styles.upstreams}>
+          {route.backends.map((ref, i) => (
+            <li key={`${ref.backendId}-${i}`}>
+              <span className={`mono ${styles.upstreamId}`}>{ref.backendId}</span>
+              <span className={styles.bar} data-bar aria-hidden="true">
+                <span className={styles.barFill} style={{ inlineSize: `${Math.round(ref.share * 100)}%` }} />
+              </span>
+              <span className={styles.share}>{formatShare(ref.share)}</span>
+            </li>
+          ))}
+        </ul>
+      </td>
+      <td data-label={t.column.live}>
+        <LiveCell metrics={feed?.routes?.[route.id]} />
+      </td>
+    </tr>
+  );
+}
+
+function listenerRate(routes: TopoRoute[], feed?: TrafficFeed): number | undefined {
+  let total: number | undefined;
+  for (const route of routes) {
+    const rate = feed?.routes?.[route.id]?.requestsPerSecond;
+    if (rate !== undefined) total = (total ?? 0) + rate;
+  }
+  return total;
+}
+
+function ListenerHeader({ listener, routes, feed }: { listener: TopoListener; routes: TopoRoute[]; feed?: TrafficFeed }) {
+  const group = listenerGroup(listener);
+  const rate = listenerRate(routes, feed);
+  return (
+    <tr className={styles.listenerRow}>
+      <th scope="rowgroup" colSpan={5}>
+        <span className={styles.listenerHead}>
+          <span className={styles.listenerId}>{listener.id}</span>
+          <Badge tone={GROUP_TONE[group]}>{t.protocolChip[group]}</Badge>
+          <span className="mono">{listener.address}</span>
+          <span className={styles.meta}>
+            {listener.streams.length > 0 ? listener.streams.map((kind) => t.streams[kind]).join(', ') : t.noStreamKinds}
+          </span>
+          <span className={styles.meta}>{t.routeTotal(routes.length)}</span>
+          {rate !== undefined && <span className={styles.meta}>{t.listenerRate(formatNumber(rate))}</span>}
+        </span>
+      </th>
+    </tr>
+  );
+}
+
+/**
+ * The topology as a table: routes under listener header rows (in the order HTTPS, HTTP, gRPC / HTTP/2), and the
+ * diagram's full text alternative, live numbers included.
+ */
+export function TopologyTable({ topology, feed }: { topology: Topology; feed?: TrafficFeed }) {
+  const [query, setQuery] = useState('');
+  const searching = query.trim() !== '';
+  const visible = useMemo(() => topology.routes.filter((route) => routeMatchesQuery(route, query)), [topology.routes, query]);
+  const listeners = useMemo(() => groupListeners(topology.listeners).flatMap((group) => group.listeners), [topology.listeners]);
+  const unknownIds = [...new Set(topology.routes.filter((r) => !r.listenerKnown).map((r) => r.listenerId))];
+  const empty = topology.listeners.length === 0 && topology.routes.length === 0;
+  const nothingShown = searching && visible.length === 0;
+
+  return (
+    <section className={styles.card} aria-labelledby="topology-title">
+      <h2 id="topology-title" className={styles.title}>
+        {t.tableTitle}
+      </h2>
+      <p className={styles.intro}>{t.tableIntro}</p>
+
+      <div className={styles.toolbar}>
+        <label className={styles.search}>
+          <Search aria-hidden="true" />
+          <span className="visually-hidden">{t.search}</span>
+          <input type="search" value={query} placeholder={t.searchPlaceholder} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        <p className={styles.count} role="status">
+          {t.routeCount(visible.length, topology.routes.length)}
+        </p>
+      </div>
+
+      {empty ? (
+        <p className={styles.quiet}>{t.nothing}</p>
+      ) : nothingShown ? (
+        <p className={styles.quiet}>{t.noMatch}</p>
+      ) : (
+        <div className={styles.tableWrap}>
+          <table className={styles.table}>
+            <caption className="visually-hidden">{t.tableCaption}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t.column.route}</th>
+                <th scope="col">{t.column.match}</th>
+                <th scope="col">{t.column.pipeline}</th>
+                <th scope="col">{t.column.upstreams}</th>
+                <th scope="col">{t.column.live}</th>
+              </tr>
+            </thead>
+            {listeners.map((listener) => {
+              const all = topology.routes.filter((r) => r.listenerKnown && r.listenerId === listener.id);
+              const shown = visible.filter((r) => r.listenerKnown && r.listenerId === listener.id);
+              if (searching && shown.length === 0) return null;
+              return (
+                <tbody key={listener.id}>
+                  <ListenerHeader listener={listener} routes={all} feed={feed} />
+                  {all.length === 0 ? (
+                    <tr className={styles.emptyRow}>
+                      <td colSpan={5}>{t.noRoutesRow}</td>
+                    </tr>
+                  ) : (
+                    shown.map((route) => <RouteRow key={route.id} route={route} feed={feed} />)
+                  )}
+                </tbody>
+              );
+            })}
+            {unknownIds.map((id) => {
+              const shown = visible.filter((r) => !r.listenerKnown && r.listenerId === id);
+              if (shown.length === 0) return null;
+              return (
+                <tbody key={`unknown-${id}`}>
+                  <tr className={`${styles.listenerRow} ${styles.unknown}`}>
+                    <th scope="rowgroup" colSpan={5}>
+                      {t.unknownListenerRow(id)}
+                    </th>
+                  </tr>
+                  {shown.map((route) => (
+                    <RouteRow key={route.id} route={route} feed={feed} />
+                  ))}
+                </tbody>
+              );
+            })}
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}

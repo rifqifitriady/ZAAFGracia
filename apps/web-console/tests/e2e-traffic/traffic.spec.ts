@@ -107,7 +107,7 @@ test('the traffic map draws the measured numbers on its edges', async ({ page })
   try {
     await page.goto('/traffic');
     await expect(page.getByText('Live · last 5 min')).toBeVisible({ timeout: 30_000 });
-    const list = page.getByRole('region', { name: 'Topology as a list' });
+    const list = page.getByRole('region', { name: 'Topology' });
     await expect(list.getByText(/^Live: [\d.]+ req\/s · [\d.]+% errors · [\d.]+% 4xx · p95 /).first()).toBeVisible();
     await expect(list.getByText(/% upstream failures/).first()).toBeVisible();
     // WCAG 2.2.2: the dashes on live edges move for at most 5 s (4 x 1.2 s), never forever.

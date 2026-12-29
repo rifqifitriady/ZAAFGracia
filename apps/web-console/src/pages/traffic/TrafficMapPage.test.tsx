@@ -50,9 +50,11 @@ describe('Traffic map', () => {
     expect(api.getTraffic).toHaveBeenLastCalledWith('5m');
     expect(screen.queryByText(NOTICE)).toBeNull();
     expect(screen.getByText('Live · last 5 min')).toBeInTheDocument();
-    const list = screen.getByRole('region', { name: 'Topology as a list' });
-    expect(within(list).getByText('Live: 20 req/s · 4% errors · 6% 4xx · p95 19.4 ms')).toBeInTheDocument();
-    expect(within(list).getByText('Live: 19.2 req/s · 2% errors · 5% 4xx · 10% upstream failures · p95 9.7 ms')).toBeInTheDocument();
+    const list = screen.getByRole('region', { name: 'Topology' });
+    const row = list.querySelector('tr[data-route="echo-route"] td[data-label="Live"]')!;
+    expect(row).toHaveTextContent('20 req/s');
+    expect(row).toHaveTextContent('4% 5xx');
+    expect(row).toHaveTextContent('p95 19.4 ms');
   });
 
   it('keeps the notice in local mode and says why live traffic is missing', async () => {
@@ -79,24 +81,23 @@ describe('Traffic map', () => {
     expect(within(diagram).queryByText('HTTP')).toBeNull();
   });
 
-  it('gives the same topology as nested lists', () => {
+  it('gives the same topology as a table', () => {
     renderWithDraft(<TrafficMapPage />, trafficFixture());
-    const list = screen.getByRole('region', { name: 'Topology as a list' });
-    expect(within(list).getByText('Streams: gRPC, WebSocket, SSE')).toBeInTheDocument();
-    expect(within(list).getByText('Pipeline: JWT (login) → Rate limit (per-user) → Lua (add-header)')).toBeInTheDocument();
-    expect(within(list).getByText('Listener gone (not in the draft)')).toBeInTheDocument();
+    const list = screen.getByRole('region', { name: 'Topology' });
+    expect(within(list).getByText('gRPC, WebSocket, SSE')).toBeInTheDocument();
+    expect(within(list).getByTitle('JWT: login')).toBeInTheDocument();
+    expect(within(list).getByTitle('Lua: add-header')).toBeInTheDocument();
+    expect(within(list).getByText('Unknown listener gone')).toBeInTheDocument();
     expect(within(list).getByRole('link', { name: 'legacy' })).toHaveAttribute('href', '/routes/legacy');
-    expect(within(list).getByText('Not used by any route')).toBeInTheDocument();
   });
 
-  it('names Lua and Python plugins in the pipeline, and counts several of one kind', () => {
+  it('names Lua and Python plugins in the pipeline chips', () => {
     const draft = loadDemoConfig();
     renderWithDraft(<TrafficMapPage />, draft);
-    const list = screen.getByRole('region', { name: 'Topology as a list' });
-    expect(within(list).getByText('Pipeline: JWT (shop-jwt) → Rate limit (per-user-strict) → Python (py-tier)')).toBeInTheDocument();
-    expect(
-      within(list).getByText('Pipeline: JWT (partner-jwt) → Rate limit (per-user-partner) → Lua (lua-partner-tag) → Python (py-partner-tier)'),
-    ).toBeInTheDocument();
+    const list = screen.getByRole('region', { name: 'Topology' });
+    expect(within(list).getByTitle('Python: py-tier')).toBeInTheDocument();
+    // Four steps: three chips and "+1", whose tooltip names the fourth.
+    expect(within(list).getByTitle('Python: py-partner-tier')).toHaveTextContent('+1');
     const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
     expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(3);
     expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(3);
@@ -112,10 +113,8 @@ describe('Traffic map', () => {
     for (const backend of draft.spec.backends) {
       expect(within(diagram).getByRole('link', { name: `Service ${backend.id}` })).toHaveAttribute('href', `/upstreams/${backend.id}/edit`);
     }
-    const list = screen.getByRole('region', { name: 'Topology as a list' });
-    for (const listener of draft.spec.listeners) expect(within(list).getByText(listener.id)).toBeInTheDocument();
-    // The listeners without a route are still drawn, and the unused upstream says so.
-    expect(within(list).getAllByText('Not used by any route')).toHaveLength(1);
+    const list = screen.getByRole('region', { name: 'Topology' });
+    for (const listener of draft.spec.listeners) expect(within(list).getAllByText(listener.id).length).toBeGreaterThanOrEqual(1);
     expect(diagram).toHaveAttribute('tabindex', '0');
   });
 

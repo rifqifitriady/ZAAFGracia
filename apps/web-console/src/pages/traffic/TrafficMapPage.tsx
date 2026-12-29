@@ -10,7 +10,7 @@ import { useTraffic } from '../../traffic/useTraffic';
 import { Badge } from '../../ui/Badge';
 import { PageHeader } from '../../ui/PageHeader';
 import { MapCanvas } from './MapCanvas';
-import { TopologyList } from './TopologyList';
+import { TopologyTable } from './TopologyTable';
 import styles from './TrafficMap.module.css';
 
 const t = strings.traffic;
@@ -69,7 +69,7 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
       )}
 
       <div className={styles.below}>
-        <TopologyList topology={topology} feed={feed} />
+        <TopologyTable topology={topology} feed={feed} />
         <details className={styles.planned}>
           <summary>
             <ChevronRight aria-hidden="true" className={styles.summaryIcon} />

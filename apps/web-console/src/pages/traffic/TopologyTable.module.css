@@ -1,0 +1,186 @@
+/* The topology table (replaces the nested list). Existing tokens only. */
+.card {
+  margin: 0;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+.title {
+  font-size: 18px;
+}
+.intro {
+  margin: var(--space-1) 0 var(--space-4);
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.quiet {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  min-width: min(100%, 320px);
+}
+.search svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  outline: none;
+}
+.search:focus-within {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.count {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.tableWrap {
+  overflow-x: auto;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table thead th {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+.table td,
+.table tbody th[scope='row'] {
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+  text-align: left;
+}
+.listenerRow th {
+  padding: var(--space-3) var(--space-3);
+  background: var(--color-surface-subtle);
+  text-align: left;
+  font-weight: 500;
+}
+.listenerHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.listenerId {
+  font-weight: 600;
+}
+.meta {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.unknown th {
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.emptyRow td {
+  color: var(--color-muted);
+  font-style: italic;
+}
+.routeCell {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.link {
+  color: var(--color-primary-hover);
+  font-weight: 600;
+}
+.chips {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.match {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.host {
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+.path {
+  display: block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.upstreams {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.upstreams li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 4ch;
+  align-items: center;
+  gap: var(--space-2);
+}
+.upstreamId {
+  overflow-wrap: anywhere;
+}
+.bar {
+  display: block;
+  block-size: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  overflow: hidden;
+}
+.barFill {
+  display: block;
+  block-size: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--color-primary);
+}
+.share {
+  color: var(--color-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.live {
+  display: grid;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
