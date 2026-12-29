@@ -67,11 +67,37 @@ fn a_case_that_names_a_compile_verdict_gets_it() {
                     problems.iter().any(|p| p.code == code),
                     "{id}: expected {code}, got {problems:?}"
                 );
+                // Where the vector gives a pointer, it is the pointer of the first problem.
+                if let Some(pointer) = case.get("compile_pointer").and_then(Value::as_str) {
+                    assert_eq!(
+                        (problems[0].code, problems[0].pointer.as_str()),
+                        (code, pointer),
+                        "{id}: the first problem is {:?}",
+                        problems[0]
+                    );
+                }
             }
         }
         checked += 1;
     }
     assert!(checked >= 8);
+}
+
+#[test]
+fn every_case_that_refuses_at_compile_time_names_the_pointer() {
+    let file = cases_file();
+    for case in file["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let refuses = case
+            .get("compile")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v != "accept");
+        assert_eq!(
+            refuses,
+            case.get("compile_pointer").is_some(),
+            "{id}: a compile refusal carries a pointer, and nothing else does"
+        );
+    }
 }
 
 #[test]

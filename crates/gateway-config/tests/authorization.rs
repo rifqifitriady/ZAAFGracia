@@ -582,3 +582,281 @@ fn a_python_plugin_cannot_own_an_identity_header_in_any_spelling() {
         );
     }
 }
+
+fn cert_policy(id: &str, row: Value) -> Value {
+    let mut mapping = json!({"san_uri": "spiffe://acme/orders", "consumer": "orders"});
+    for (key, value) in row.as_object().unwrap() {
+        mapping[key] = value.clone();
+    }
+    json!({ "id": id, "kind": "client_cert", "mappings": [mapping] })
+}
+
+/// A document whose only listener is HTTPS and asks for client certificates.
+fn cert_doc(policies: Value, bound: &[&str]) -> Value {
+    let mut document = doc(policies, bound);
+    document["spec"]["listeners"][0] = json!({
+        "id": "http", "address": "127.0.0.1:8443", "protocol": "HTTPS", "http2": false,
+        "tls": {"certificate_file": "/etc/gateway/tls/server.pem", "private_key_file": "/etc/gateway/tls/server.key"},
+        "client_auth": {"ca_file": "/etc/gateway/tls/clients.pem"}
+    });
+    document
+}
+
+fn authz_at(j: usize) -> (&'static str, String) {
+    (
+        codes::MISSING_DEPENDENCY,
+        format!("/spec/routes/0/policy_ids/{j}"),
+    )
+}
+
+#[test]
+fn a_rule_a_client_cert_policy_cannot_feed_is_refused_and_one_it_can_feed_is_accepted() {
+    // (what the rule reads, the mapping row that would provide it)
+    let reads: [(Value, &str, Value); 5] = [
+        (
+            json!({"require": {"scopes_any": ["orders:read"]}}),
+            "scopes",
+            json!({"scopes": ["orders:read"]}),
+        ),
+        (
+            json!({"deny": {"scopes_all": ["admin"]}}),
+            "scopes",
+            json!({"scopes": ["admin"]}),
+        ),
+        (
+            json!({"require": {"roles_any": ["ops"]}}),
+            "roles",
+            json!({"roles": ["ops"]}),
+        ),
+        (
+            json!({"deny": {"roles_any": ["ops"]}}),
+            "roles",
+            json!({"roles": ["ops"]}),
+        ),
+        (
+            json!({"require": {"tenants_any": ["acme"]}}),
+            "a tenant",
+            json!({"tenant": "acme"}),
+        ),
+    ];
+    for (body, what, provides) in reads {
+        let bare = json!([cert_policy("mtls", json!({})), authz("authz", body.clone())]);
+        assert_eq!(
+            problems(&cert_doc(bare, &["mtls", "authz"])),
+            [authz_at(1)],
+            "{body}: nothing provides {what}"
+        );
+        let fed = json!([cert_policy("mtls", provides), authz("authz", body.clone())]);
+        assert_eq!(
+            problems(&cert_doc(fed, &["mtls", "authz"])),
+            [],
+            "{body}: a row provides {what}"
+        );
+    }
+    // One row among several is enough.
+    let mut policy = cert_policy("mtls", json!({}));
+    policy["mappings"].as_array_mut().unwrap().push(
+        json!({"san_uri": "spiffe://acme/billing", "consumer": "billing", "scopes": ["orders:read"]}),
+    );
+    let policies = json!([
+        policy,
+        authz("authz", json!({"require": {"scopes_any": ["orders:read"]}}))
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &["mtls", "authz"])), []);
+}
+
+#[test]
+fn a_rule_that_reads_a_claim_is_refused_on_a_client_cert_only_route() {
+    let row = json!({"scopes": ["s"], "roles": ["r"], "tenant": "acme"});
+    let policies = json!([
+        cert_policy("mtls", row),
+        authz(
+            "authz",
+            json!({"require": {"claims": [{"name": "dept", "one_of": ["hr"]}]}})
+        )
+    ]);
+    assert_eq!(
+        problems(&cert_doc(policies, &["mtls", "authz"])),
+        [authz_at(1)]
+    );
+}
+
+#[test]
+fn on_a_route_with_both_one_authenticator_that_feeds_the_rule_is_enough() {
+    let rule = authz("authz", json!({"require": {"roles_any": ["ops"]}}));
+    let bound = ["jwt", "mtls", "authz"];
+    // Only the certificate can feed it.
+    let policies = json!([
+        jwt("jwt", "https://issuer.example.test", Some(json!({}))),
+        cert_policy("mtls", json!({"roles": ["ops"]})),
+        rule.clone()
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &bound)), []);
+    // Only the JWT policy can feed it.
+    let policies = json!([
+        jwt(
+            "jwt",
+            "https://issuer.example.test",
+            Some(json!({"role_claim": ["roles"]}))
+        ),
+        cert_policy("mtls", json!({})),
+        rule.clone()
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &bound)), []);
+    // Neither can.
+    let policies = json!([
+        jwt("jwt", "https://issuer.example.test", Some(json!({}))),
+        cert_policy("mtls", json!({})),
+        rule
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &bound)), [authz_at(2)]);
+    // A claim only the JWT policy can read.
+    let policies = json!([
+        jwt(
+            "jwt",
+            "https://issuer.example.test",
+            Some(json!({"claims": ["dept"]}))
+        ),
+        cert_policy("mtls", json!({})),
+        authz(
+            "authz",
+            json!({"require": {"claims": [{"name": "dept", "one_of": ["hr"]}]}})
+        )
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &bound)), []);
+}
+
+#[test]
+fn a_consumer_must_name_a_method_the_route_authenticates() {
+    for method in ["jwt", "api_key", "introspection"] {
+        for side in ["require", "deny"] {
+            let entry = format!("{method}:alice");
+            let policies = json!([
+                cert_policy("mtls", json!({})),
+                authz("authz", json!({ side: {"consumers_any": [entry]} }))
+            ]);
+            assert_eq!(
+                problems(&cert_doc(policies, &["mtls", "authz"])),
+                [authz_at(1)],
+                "{side} {method} on a client_cert-only route"
+            );
+        }
+    }
+    for side in ["require", "deny"] {
+        let policies = json!([
+            cert_policy("mtls", json!({})),
+            authz(
+                "authz",
+                json!({ side: {"consumers_any": ["client_cert:orders"]} })
+            )
+        ]);
+        assert_eq!(problems(&cert_doc(policies, &["mtls", "authz"])), []);
+    }
+    // With both authenticators bound, jwt and client_cert consumers are live and api_key is not.
+    for (entries, expected) in [
+        (json!(["jwt:mallory", "client_cert:orders"]), vec![]),
+        (json!(["api_key:alice"]), vec![authz_at(2)]),
+    ] {
+        let policies = json!([
+            jwt("jwt", "https://issuer.example.test", None),
+            cert_policy("mtls", json!({})),
+            authz("authz", json!({"deny": {"consumers_any": entries}}))
+        ]);
+        assert_eq!(
+            problems(&cert_doc(policies, &["jwt", "mtls", "authz"])),
+            expected
+        );
+    }
+}
+
+#[test]
+fn an_authorization_policy_on_a_client_cert_only_route_needs_no_issuer() {
+    let policies = json!([
+        cert_policy("mtls", json!({"scopes": ["orders:read"]})),
+        authz("authz", json!({"require": {"scopes_any": ["orders:read"]}}))
+    ]);
+    assert_eq!(problems(&cert_doc(policies, &["mtls", "authz"])), []);
+}
+
+#[test]
+fn a_policy_shared_by_a_client_cert_route_and_a_jwt_route_checks_issuers_among_the_jwt_routes_only()
+{
+    let mut document = cert_doc(
+        json!([
+            cert_policy("mtls", json!({"scopes": ["x"]})),
+            jwt("jwt-a", "https://a.example.test", Some(json!({}))),
+            jwt("jwt-b", "https://b.example.test", Some(json!({}))),
+            authz("authz", json!({"deny": {"scopes_any": ["x"]}}))
+        ]),
+        &["mtls", "authz"],
+    );
+    let routes = document["spec"]["routes"].as_array_mut().unwrap();
+    for (n, ids) in [["jwt-a", "authz"], ["jwt-b", "authz"]].iter().enumerate() {
+        let mut next = routes[0].clone();
+        next["id"] = json!(format!("route-{n}"));
+        next["hostnames"] = json!([format!("r{n}.localhost")]);
+        next["policy_ids"] = json!(ids);
+        routes.push(next);
+    }
+    // The certificate-only route adds no issuer; the two JWT routes still conflict.
+    assert_eq!(
+        problems(&document),
+        [(
+            codes::CONFLICTING_POLICIES,
+            "/spec/routes/2/policy_ids/1".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_client_cert_route_without_authorization_needs_the_explicit_flag() {
+    let at = (
+        codes::MISSING_DEPENDENCY,
+        "/spec/routes/0/policy_ids".to_string(),
+    );
+    for flag in [None, Some(false)] {
+        let mut policy = cert_policy("mtls", json!({}));
+        if let Some(flag) = flag {
+            policy["allow_any_authenticated"] = json!(flag);
+        }
+        assert_eq!(
+            problems(&cert_doc(json!([policy]), &["mtls"])),
+            std::slice::from_ref(&at),
+            "{flag:?}"
+        );
+    }
+    let mut policy = cert_policy("mtls", json!({}));
+    policy["allow_any_authenticated"] = json!(true);
+    assert_eq!(problems(&cert_doc(json!([policy]), &["mtls"])), []);
+}
+
+#[test]
+fn a_consumer_rate_limit_needs_an_authenticator_and_a_client_cert_policy_is_one() {
+    let at = (
+        codes::MISSING_DEPENDENCY,
+        "/spec/routes/0/policy_ids/0".to_string(),
+    );
+    let alone = json!([limit("per-consumer", "consumer")]);
+    assert_eq!(
+        problems(&cert_doc(alone, &["per-consumer"])),
+        std::slice::from_ref(&at)
+    );
+    let mut policy = cert_policy("mtls", json!({}));
+    policy["allow_any_authenticated"] = json!(true);
+    let with_cert = json!([policy, limit("per-consumer", "consumer")]);
+    assert_eq!(
+        problems(&cert_doc(with_cert, &["mtls", "per-consumer"])),
+        []
+    );
+    // A subject key still needs a JWT policy.
+    let mut policy = cert_policy("mtls", json!({}));
+    policy["allow_any_authenticated"] = json!(true);
+    let by_subject = json!([policy, limit("by-subject", "jwt_subject")]);
+    assert_eq!(
+        problems(&cert_doc(by_subject, &["mtls", "by-subject"])),
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+}
