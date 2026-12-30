@@ -6,7 +6,11 @@
 //! A generation that declares a key set holds the handle in its policy state
 //! and drops it with the generation. The registry itself keeps the handles
 //! the control-plane channel created, and `collect` releases one that a
-//! generation once used and none uses any more.
+//! generation once used and none uses any more. A handle that nothing uses,
+//! that holds no set and whose tombstones have all expired is idle: it is
+//! left out of the persisted file and is the first to go when the registry
+//! is full, so the ids the control plane never reuses cannot fill the
+//! registry over a node's life.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,9 +121,21 @@ fn dummy_key() -> &'static PKey<Private> {
 
 /// Most key sets one node keeps a handle for. A document names at most 16
 /// (spec 10.2); the rest is room for sets the control plane sends before the
-/// snapshot that declares them. A message for another id is refused, so a
-/// confused or hostile sender cannot grow the registry or the fence file.
+/// snapshot that declares them. When the registry is full, a message for a
+/// new id takes the place of an idle handle; with none idle it is refused,
+/// so a confused or hostile sender cannot grow the registry or the fence
+/// file.
 pub const MAX_KEY_SETS: usize = 32;
+
+/// The detail of the refusal when the registry is full and nothing in it is
+/// idle.
+pub const TOO_MANY_KEY_SETS: &str = "the node holds too many key sets";
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
 
 pub struct KeySetHandle {
     id: String,
@@ -283,6 +299,24 @@ impl KeySetHandle {
             consumer: consumer.clone(),
             credential_id: Arc::from(api_key::lookup_text(&credential.lookup_id)),
         })
+    }
+
+    /// Nothing uses this handle and nothing in it still protects anything:
+    /// only the registry holds it (no generation declares the set and no
+    /// message is being applied to it), it holds no set, and every tombstone
+    /// of its fence has expired. Such a handle can be dropped: its id comes
+    /// back only from a restored database, and the administrative fence
+    /// required after a restore raises the epoch anyway. Called with the
+    /// registry map locked, which is the only place the map's `Arc` is
+    /// cloned, so the count cannot grow while it is read.
+    fn idle(self: &Arc<Self>, now_unix: i64) -> bool {
+        Arc::strong_count(self) == 1
+            && self.held.load().is_none()
+            && self
+                .fence()
+                .tombstones
+                .values()
+                .all(|until| *until <= now_unix)
     }
 
     fn why_not(&self, held: &Held, id: &LookupId) -> KeyFailure {
@@ -527,24 +561,43 @@ impl CredentialRegistry {
     }
 
     /// `channel` for an id that arrived on the wire: a slug, and a new handle
-    /// only while fewer than `MAX_KEY_SETS` exist.
+    /// only while fewer than `MAX_KEY_SETS` exist or one of them is idle,
+    /// which then makes room. The check, the eviction and the insert happen
+    /// under one lock, so two callers cannot both take the last place.
     pub fn try_channel(&self, id: &str) -> Result<Arc<KeySetHandle>, Nack> {
         if !crate::identity::is_slug(id) {
             return Err(Nack::SetInvalid("the key set id is not a slug"));
         }
-        let known = self
-            .sets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(id);
-        if !known && self.len() >= MAX_KEY_SETS {
-            return Err(Nack::SetInvalid("the node holds too many key sets"));
+        let mut sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = sets.get(id) {
+            return Ok(Arc::clone(handle));
         }
-        Ok(self.channel(id))
+        if sets.len() >= MAX_KEY_SETS {
+            let now_unix = unix_now();
+            // The smallest idle id goes, so the choice does not depend on the
+            // order of the map.
+            let idle = sets
+                .iter()
+                .filter(|(_, handle)| handle.idle(now_unix))
+                .map(|(key, _)| key.clone())
+                .min();
+            let Some(idle) = idle else {
+                return Err(Nack::SetInvalid(TOO_MANY_KEY_SETS));
+            };
+            sets.remove(&idle);
+        }
+        let handle = Arc::new(KeySetHandle::with_gate(id, Arc::clone(&self.persist_gate)));
+        sets.insert(id.to_string(), Arc::clone(&handle));
+        Ok(handle)
     }
 
-    fn len(&self) -> usize {
+    /// How many key sets have a handle.
+    pub fn len(&self) -> usize {
         self.sets.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Every key set held in memory, as `(id, epoch, generation)`.
@@ -571,15 +624,15 @@ impl CredentialRegistry {
     /// sets' last persisted fences the latest ones: no other set is between
     /// its write and its store. They are never locked across a call out, and
     /// no other set's apply lock is taken, so two sets persisting at once
-    /// cannot wait for each other.
+    /// cannot wait for each other. An idle handle is left out: its fence
+    /// protects nothing, and keeping it would bring the handle back at every
+    /// start.
     pub fn fences_with(&self, id: &str, replacement: &Fence) -> BTreeMap<String, Fence> {
         let sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let unix = unix_now();
         let mut out: BTreeMap<String, Fence> = sets
             .values()
-            .filter(|h| h.id != id)
+            .filter(|h| h.id != id && !h.idle(unix))
             .map(|h| {
                 // A tombstone past its expiry protects nothing: the key it
                 // names expired by itself.
@@ -594,11 +647,13 @@ impl CredentialRegistry {
     }
 
     /// Releases the keys of a set that a generation once used and no
-    /// generation uses now. The handle stays with its fence: the epoch, the
-    /// generation and the tombstones are what keep a restored database from
-    /// reviving a revoked key if the set is declared again, and they leave
-    /// the persisted file only when the tombstones expire. Returns how many
-    /// sets were released.
+    /// generation uses now. The handle stays with its fence: the tombstones
+    /// are what keep a restored database from reviving a revoked key if the
+    /// set is declared again. Once the set is released, the handle is idle
+    /// as soon as its last tombstone expires (at once if it has none): from
+    /// then on its fence is no longer persisted, and the handle is dropped
+    /// when the registry needs its place. Returns how many sets were
+    /// released.
     pub fn collect(&self) -> usize {
         let sets = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         let mut released = 0;
@@ -904,15 +959,148 @@ mod tests {
         let registry = CredentialRegistry::new();
         assert!(registry.try_channel("Not-A-Slug").is_err());
         assert!(registry.try_channel("").is_err());
-        for n in 0..MAX_KEY_SETS {
-            registry.try_channel(&format!("set-{n}")).unwrap();
-        }
+        // Every handle is in use (a message is being applied to it), so none
+        // can make room.
+        let in_use: Vec<_> = (0..MAX_KEY_SETS)
+            .map(|n| registry.try_channel(&format!("set-{n}")).unwrap())
+            .collect();
         assert_eq!(
             registry.try_channel("one-more").unwrap_err(),
-            Nack::SetInvalid("the node holds too many key sets")
+            Nack::SetInvalid(TOO_MANY_KEY_SETS)
         );
         // A set already known is still reachable at the cap.
         assert!(registry.try_channel("set-3").is_ok());
+        assert_eq!(registry.len(), MAX_KEY_SETS);
+        drop(in_use);
+    }
+
+    fn empty_set(generation: u64) -> FullSet {
+        FullSet {
+            epoch: 1,
+            generation,
+            issued_at: 1_000,
+            data: SetData::default(),
+            content_sha256: SetData::default().digest(),
+        }
+    }
+
+    fn live_tombstone() -> Fence {
+        Fence {
+            epoch: 1,
+            generation: 2,
+            tombstones: BTreeMap::from([([1; 10], unix_now() + 3_600)]),
+        }
+    }
+
+    /// Ids the control plane never reuses must not fill the registry: once a
+    /// generation used a set and dropped it, its place can be taken.
+    #[test]
+    fn a_full_registry_makes_room_by_dropping_an_idle_handle() {
+        let registry = CredentialRegistry::new();
+        let now = Instant::now();
+        for n in 0..MAX_KEY_SETS {
+            let id = format!("set-{n:02}");
+            let generation = registry.attach(&id);
+            registry
+                .try_channel(&id)
+                .unwrap()
+                .apply_full(empty_set(3), &mut ok, now)
+                .unwrap();
+            drop(generation);
+        }
+        assert_eq!(registry.collect(), MAX_KEY_SETS);
+        assert_eq!(registry.len(), MAX_KEY_SETS);
+        let new = registry.try_channel("set-new").unwrap();
+        new.apply_full(empty_set(1), &mut ok, now).unwrap();
+        assert_eq!(registry.len(), MAX_KEY_SETS, "one idle handle made room");
+        assert_eq!(registry.held(), [("set-new".to_string(), 1, 1)]);
+        // The smallest idle id went.
+        assert!(registry.statuses(now).iter().all(|s| s.key_set != "set-00"));
+        // Idle fences are not persisted: the file names only the new set.
+        let file = registry.fences_with("set-new", &new.fence());
+        assert_eq!(file.keys().collect::<Vec<_>>(), ["set-new"]);
+    }
+
+    /// A file written before idle fences were left out can name a full
+    /// registry of ids that nothing uses: after a restart they still make
+    /// room, and the next file no longer names them.
+    #[test]
+    fn restored_fences_of_unused_sets_make_room_after_a_restart() {
+        let registry = CredentialRegistry::new();
+        for n in 0..MAX_KEY_SETS {
+            registry
+                .try_channel(&format!("old-{n:02}"))
+                .unwrap()
+                .restore(Fence {
+                    epoch: 1,
+                    generation: 7,
+                    tombstones: BTreeMap::from([([2; 10], 3_000)]),
+                });
+        }
+        assert_eq!(registry.len(), MAX_KEY_SETS);
+        let new = registry.try_channel("new").unwrap();
+        let mut file = BTreeMap::new();
+        new.apply_full(
+            empty_set(1),
+            &mut |f: &Fence| {
+                file = registry.fences_with("new", f);
+                true
+            },
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(file.keys().collect::<Vec<_>>(), ["new"]);
+
+        // The next start restores only what the file names.
+        let restarted = CredentialRegistry::new();
+        for (id, fence) in &file {
+            restarted.try_channel(id).unwrap().restore(fence.clone());
+        }
+        assert_eq!(restarted.len(), 1);
+        assert_eq!(restarted.try_channel("new").unwrap().fence().generation, 1);
+    }
+
+    /// A handle a generation declares, one that holds a set, and one whose
+    /// tombstones still protect a revoked key are never dropped; with only
+    /// such handles the registry refuses a new id.
+    #[test]
+    fn a_handle_in_use_or_with_a_live_tombstone_keeps_its_place() {
+        let registry = CredentialRegistry::new();
+        let now = Instant::now();
+        let declared = registry.attach("declared");
+        registry
+            .try_channel("held")
+            .unwrap()
+            .apply_full(empty_set(1), &mut ok, now)
+            .unwrap();
+        for n in 0..MAX_KEY_SETS - 2 {
+            registry
+                .try_channel(&format!("revoked-{n:02}"))
+                .unwrap()
+                .restore(live_tombstone());
+        }
+        assert_eq!(
+            registry.try_channel("one-more").unwrap_err(),
+            Nack::SetInvalid(TOO_MANY_KEY_SETS)
+        );
+        // Their fences survive a restart.
+        let file = registry.fences_with("held", &Fence::default());
+        assert_eq!(
+            file.len(),
+            MAX_KEY_SETS - 1,
+            "every set but the pending one"
+        );
+        assert!(file.contains_key("revoked-00"));
+        // Once the generation drops the declared set, it makes room.
+        drop(declared);
+        assert!(registry.try_channel("one-more").is_ok());
+        assert_eq!(registry.len(), MAX_KEY_SETS);
+        assert!(
+            registry
+                .statuses(now)
+                .iter()
+                .all(|s| s.key_set != "declared")
+        );
     }
 
     #[test]

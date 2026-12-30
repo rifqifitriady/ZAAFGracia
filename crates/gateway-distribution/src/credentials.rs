@@ -12,7 +12,7 @@ use std::time::Instant;
 use gateway_policy::credential_set::{
     ConsumerRecord, CredentialRecord, Delta, Digest, FullSet, Nack, SetData, VerifierKey,
 };
-use gateway_policy::registry::{CredentialRegistry, Fence, KeySetHandle};
+use gateway_policy::registry::{CredentialRegistry, Fence, KeySetHandle, TOO_MANY_KEY_SETS};
 use prost::Message;
 use serde_json::json;
 
@@ -304,6 +304,15 @@ impl Lane<'_> {
             json!({ "code": nack.code() })
         };
         (self.events)(EventLevel::Warn, "credential_set_rejected", fields);
+        if nack == Nack::SetInvalid(TOO_MANY_KEY_SETS) {
+            // Every place is taken by a set in use or one whose tombstones
+            // still protect a revoked key. The count is all it says.
+            (self.events)(
+                EventLevel::Warn,
+                "credential_key_sets_full",
+                json!({ "count": self.registry.len() }),
+            );
+        }
         self.result(key_set, epoch, generation, Err(nack))
     }
 
@@ -833,5 +842,152 @@ mod tests {
         let answer = lane.on_set(&full_set(1), Instant::now());
         assert_eq!(answer.status, proto::ApplyStatus::Ack as i32);
         assert_eq!(registry.statuses(Instant::now()).len(), 1);
+    }
+
+    /// A message that converts but is refused (a bad digest, a delta with
+    /// no base) leaves a handle with nothing in it. Such handles make room
+    /// for a valid set instead of filling the registry for good.
+    #[test]
+    fn refused_messages_do_not_keep_a_key_set_slot() {
+        use gateway_policy::registry::MAX_KEY_SETS;
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        for n in 0..MAX_KEY_SETS {
+            let answer = if n % 2 == 0 {
+                let mut set = full_set(1);
+                set.key_set_id = format!("set-{n}");
+                set.content_sha256[0] ^= 1;
+                lane.on_set(&set, Instant::now())
+            } else {
+                let delta = proto::CredentialDelta {
+                    key_set_id: format!("set-{n}"),
+                    epoch: 1,
+                    base_generation: 1,
+                    generation: 2,
+                    result_sha256: vec![0; 32],
+                    ..Default::default()
+                };
+                lane.on_delta(&delta, Instant::now())
+            };
+            assert_eq!(answer.status, proto::ApplyStatus::Nack as i32);
+        }
+        assert_eq!(registry.len(), MAX_KEY_SETS);
+        let answer = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Ack as i32, "{answer:?}");
+        assert_eq!(registry.held().len(), 1);
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("credential_key_sets_full"))
+        );
+    }
+
+    /// A node that was sent a full registry of sets and restarts gets them
+    /// back from the file with nothing in memory and every tombstone
+    /// expired: a new set takes a place, and the next file names only it.
+    #[test]
+    fn a_full_fence_file_makes_room_after_a_restart() {
+        use gateway_policy::registry::MAX_KEY_SETS;
+        let dir = std::env::temp_dir().join(format!("zaaf-lane-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let (quiet, _) = sink();
+        let cache = Arc::new(
+            Cache::open(
+                &dir,
+                "edge-1",
+                "0.2.0",
+                vec!["credential_sets".into()],
+                TestClock::new(1_000) as Arc<dyn Clock>,
+                quiet,
+            )
+            .unwrap(),
+        );
+        let (events, _) = sink();
+        let first = CredentialRegistry::new();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &first,
+            cache: Some(&cache),
+            events: &events,
+        };
+        for n in 0..MAX_KEY_SETS {
+            let mut set = full_set(2);
+            set.key_set_id = format!("old-{n:02}");
+            assert_eq!(
+                lane.on_set(&set, Instant::now()).status,
+                proto::ApplyStatus::Ack as i32
+            );
+        }
+        // Every set is held, so every fence is in the file.
+        assert_eq!(cache.load_credentials().len(), MAX_KEY_SETS);
+
+        let second = CredentialRegistry::new();
+        restore_fences(&cache, &second);
+        assert_eq!(second.len(), MAX_KEY_SETS);
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &second,
+            cache: Some(&cache),
+            events: &events,
+        };
+        let answer = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Ack as i32, "{answer:?}");
+        let file = cache.load_credentials();
+        assert_eq!(file.keys().collect::<Vec<_>>(), ["partners"]);
+
+        let third = CredentialRegistry::new();
+        restore_fences(&cache, &third);
+        assert_eq!(third.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With every place taken by a set whose tombstones still protect a
+    /// revoked key, a new id is refused and the node says so once per
+    /// refusal, with a count and no id.
+    #[test]
+    fn a_registry_with_no_idle_place_refuses_and_warns() {
+        use gateway_policy::registry::MAX_KEY_SETS;
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3_600;
+        for n in 0..MAX_KEY_SETS {
+            registry
+                .try_channel(&format!("kept-{n}"))
+                .unwrap()
+                .restore(Fence {
+                    epoch: 1,
+                    generation: 1,
+                    tombstones: BTreeMap::from([([3; 10], far)]),
+                });
+        }
+        let answer = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(answer.errors[0].code, "CREDENTIAL_SET_INVALID");
+        assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
+        let text = seen.lock().unwrap().join("\n");
+        assert!(
+            text.contains(&format!(
+                r#"credential_key_sets_full {{"count":{MAX_KEY_SETS}}}"#
+            )),
+            "{text}"
+        );
     }
 }
