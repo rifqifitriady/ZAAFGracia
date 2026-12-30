@@ -1,5 +1,5 @@
 //! How an `introspection` policy sits in a `PolicySet`: what `decide` does
-//! without the runtime's answer, what `decide_with_bearer` does with one, what a
+//! without the runtime's answer, what `decide_with_keys_and_bearer` does with one, what a
 //! reload keeps, and how `token_profile` and `required_claims` interact with the
 //! JWKS cache that a reload carries over.
 
@@ -62,6 +62,15 @@ fn facts<'a>() -> RequestFacts<'a> {
     }
 }
 
+/// A request that presents no credential at all.
+fn bare<'a>() -> RequestFacts<'a> {
+    RequestFacts {
+        authorization: &[],
+        client_ip: Some("10.0.0.7".parse::<IpAddr>().unwrap()),
+        client_cert: None,
+    }
+}
+
 fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
@@ -80,7 +89,7 @@ fn a_route_with_an_introspection_policy_is_refused_unless_the_runtime_supplied_a
     assert_eq!(refused.rejection, Some(Rejection::IntrospectionUnavailable));
     assert!(refused.identity.is_none());
     let alice = Bearer::Verified(Box::new(identity("alice")));
-    let allowed = set.decide_with_bearer(&bound, facts(), now(), Some(&alice));
+    let allowed = set.decide_with_keys_and_bearer(&bound, facts(), &[], Some(&alice), now());
     assert_eq!(allowed.rejection, None);
     assert_eq!(
         allowed.identity.unwrap().consumer.as_deref(),
@@ -95,7 +104,7 @@ fn a_credential_that_was_not_presented_is_missing_and_one_that_failed_keeps_its_
     // `missing`. A credential that was presented and refused is refused as it failed.
     let set = PolicySet::new(&[introspection(json!({}))]);
     let bound = ids(&["intro"]);
-    let absent = set.decide_with_bearer(&bound, facts(), now(), Some(&Bearer::Absent));
+    let absent = set.decide_with_keys_and_bearer(&bound, bare(), &[], Some(&Bearer::Absent), now());
     assert_eq!(absent.rejection, Some(Rejection::MissingToken));
     for failure in [
         Rejection::MalformedToken,
@@ -106,8 +115,13 @@ fn a_credential_that_was_not_presented_is_missing_and_one_that_failed_keeps_its_
             retry_after_secs: 7,
         },
     ] {
-        let refused =
-            set.decide_with_bearer(&bound, facts(), now(), Some(&Bearer::Failed(failure)));
+        let refused = set.decide_with_keys_and_bearer(
+            &bound,
+            facts(),
+            &[],
+            Some(&Bearer::Failed(failure)),
+            now(),
+        );
         assert_eq!(refused.rejection, Some(failure));
         assert!(refused.identity.is_none());
     }
@@ -223,13 +237,13 @@ fn the_authenticator_of_an_introspection_decision_is_named_for_the_log_and_the_m
     let bound = ids(&["intro"]);
     let named = |attempt: Option<gateway_policy::Attempt>| attempt.map(|a| (a.policy_id, a.method));
     let alice = Bearer::Verified(Box::new(identity("alice")));
-    let verified = set.decide_with_bearer(&bound, facts(), now(), Some(&alice));
+    let verified = set.decide_with_keys_and_bearer(&bound, facts(), &[], Some(&alice), now());
     assert_eq!(
         named(verified.attempt),
         Some(("intro".to_string(), AuthMethod::Introspection))
     );
     for bearer in [Bearer::Absent, Bearer::Failed(Rejection::InactiveToken)] {
-        let refused = set.decide_with_bearer(&bound, facts(), now(), Some(&bearer));
+        let refused = set.decide_with_keys_and_bearer(&bound, bare(), &[], Some(&bearer), now());
         assert_eq!(
             named(refused.attempt),
             Some(("intro".to_string(), AuthMethod::Introspection)),
@@ -257,7 +271,8 @@ fn the_authorization_header_is_dropped_unless_the_policy_forwards_it() {
             panic!("expected an active answer");
         };
         let bearer = Bearer::Verified(Box::new(identity));
-        let evaluation = set.decide_with_bearer(&bound, facts(), now(), Some(&bearer));
+        let evaluation =
+            set.decide_with_keys_and_bearer(&bound, facts(), &[], Some(&bearer), now());
         assert_eq!(evaluation.rejection, None);
         evaluation.drop_authorization
     };

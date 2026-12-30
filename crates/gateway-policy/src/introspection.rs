@@ -85,7 +85,7 @@ pub fn opaque_bearer<'a>(values: &[&'a str]) -> Result<&'a str, TokenRefusal> {
 }
 
 /// What an `introspection` policy made of the credential of one request: the
-/// input of `PolicySet::decide_with_bearer` (spec 7.2, several authenticators
+/// input of `PolicySet::decide_with_keys_and_bearer` (spec 7.2, several authenticators
 /// on one route).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bearer {

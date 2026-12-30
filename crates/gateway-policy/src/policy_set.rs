@@ -67,7 +67,7 @@ enum PolicyState {
     Authorization(Authorization),
     /// An `introspection` policy: the answer cache, the in-flight bound and
     /// the miss limiter. The call is made by the runtime before the decision,
-    /// which receives its result (`decide_with_bearer`).
+    /// which receives its result (`decide_with_keys_and_bearer`).
     Introspection(Arc<Introspection>),
     /// An `api_key` policy. The key set is not owned here: `set` is the
     /// process-level handle the control-plane channel writes to.
@@ -183,7 +183,7 @@ fn keys_fingerprint(policy: &Policy) -> u64 {
 }
 
 /// A policy whose runtime state a reload rebuilt because its settings
-/// changed. `kind` is `rate_limit` or `jwks`.
+/// changed. `kind` is `rate_limit`, `jwks` or `introspection`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateReset {
     pub kind: &'static str,
@@ -470,29 +470,19 @@ impl PolicySet {
         self.decide_with_keys_and_bearer(policy_ids, request, keys, None, now)
     }
 
-    /// `decide`, for a route whose `introspection` policy the runtime has
-    /// already asked: `bearer` is what the policy made of the request's
-    /// credential. See `decide_with_keys_and_bearer`.
-    pub fn decide_with_bearer(
-        &self,
-        policy_ids: &[String],
-        request: RequestFacts<'_>,
-        now: Now,
-        bearer: Option<&Bearer>,
-    ) -> Evaluation {
-        self.decide_with_keys_and_bearer(policy_ids, request, &[], bearer, now)
-    }
-
     /// `decide_with`, for a route that may also bind an `introspection`
     /// policy: `bearer` is what that policy made of the request's credential.
     /// It is one more authenticator under the rule above: a credential that
     /// was presented and refused (`Bearer::Failed`) refuses the request at once,
     /// also when another authenticator would have vouched for it; one that was
     /// not presented (`Bearer::Absent`) leaves the request to the route's other
-    /// authenticators and is `MissingToken` when there are none. With no
-    /// `bearer` at all (the runtime did not ask) a presented Bearer credential
-    /// is refused (`IntrospectionUnavailable`), so a step that forgot to ask
-    /// cannot let a request through; a request that presents none is `Absent`.
+    /// authenticators and is `MissingToken` when there are none. `Absent`, and
+    /// no `bearer` at all (the runtime did not ask), are both checked against
+    /// the request's headers: a presented Bearer credential is refused
+    /// (`IntrospectionUnavailable`), so a step that forgot to ask or misread the
+    /// headers cannot let a request through; a request that presents none is
+    /// `Absent`. This is the one entry the runtime calls: it carries the key
+    /// headers and the verdict together.
     pub fn decide_with_keys_and_bearer(
         &self,
         policy_ids: &[String],
@@ -539,9 +529,12 @@ impl PolicySet {
                     AuthMethod::Introspection,
                     match bearer {
                         Some(Bearer::Verified(found)) => Presented::Verified(found.clone()),
-                        Some(Bearer::Absent) => Presented::Absent,
                         Some(Bearer::Failed(rejection)) => Presented::Failed(*rejection),
-                        None => match opaque_bearer(request.authorization) {
+                        // `Absent` is the runtime's word that no Bearer credential was
+                        // presented, and it is checked against the headers: a runtime
+                        // that misread them must not let a request through beside
+                        // another authenticator.
+                        Some(Bearer::Absent) | None => match opaque_bearer(request.authorization) {
                             Err(TokenRefusal::Missing) => Presented::Absent,
                             _ => Presented::Failed(Rejection::IntrospectionUnavailable),
                         },
