@@ -1,7 +1,11 @@
 -- ZAAF Gracia control plane: client certificate key sets (E2 spec 8.3 and 5.2). A key set may now be of
 -- kind `client_cert`: its credentials match a certificate by a URI name, a DNS name or a public key hash, so
 -- they have no secret half and no verifier key, and they live in a table of their own. A revocation can also
--- name a certificate or key hash that was never registered. Adds tables; nothing that exists changes meaning.
+-- name a certificate or key hash that was never registered. It adds two tables. On tables that exist it changes
+-- exactly this: `key_sets` accepts the kind `client_cert` (its kind check is widened, the kind can no longer
+-- change, and a unique constraint on id and kind is added); `credentials` and `verifier_keys` refuse a row of a
+-- key set that is not of kind `api_key` (a trigger on insert); `credential_changes` accepts three more operations
+-- and a reference of up to 128 characters (two checks widened). No row, column or other rule of those tables moves.
 -- Never edit after release: the runner refuses a database whose recorded checksum differs from this file.
 
 ALTER TABLE key_sets DROP CONSTRAINT key_sets_kind_check;

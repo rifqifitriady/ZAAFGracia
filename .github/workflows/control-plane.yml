@@ -138,7 +138,8 @@ jobs:
           python/control-plane/.venv/bin/python -m pytest -q tests/integration/test_distribution.py tests/integration/test_fencing.py \
             tests/integration/test_rollout.py tests/integration/test_cp_outage.py tests/integration/test_secret_bootstrap.py \
             tests/integration/test_secret_bundle.py tests/integration/test_python_plugin_managed.py \
-            tests/integration/test_api_key.py tests/integration/test_credential_redaction.py
+            tests/integration/test_api_key.py tests/integration/test_credential_redaction.py \
+            tests/integration/test_client_cert_managed.py
       - name: Upload end-to-end logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
