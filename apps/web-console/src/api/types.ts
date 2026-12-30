@@ -371,3 +371,22 @@ export type TrafficResponse =
     };
 
 export type TrafficWindow = '1m' | '5m' | '15m';
+
+/** One hour of the history the local console keeps: counts only, no addresses, paths or User-Agents. */
+export interface TrafficHistoryHour {
+  /** Start of the UTC hour, in epoch milliseconds. */
+  t_ms: number;
+  requests: number;
+  r4xx: number;
+  r5xx: number;
+  /** Seconds of this hour the recorder actually observed; 0 never appears (such hours are left out). */
+  covered_s: number;
+}
+
+/**
+ * GET /api/runtime/traffic/history. `reason` when unavailable: history_unavailable (the file cannot be used),
+ * or one of the traffic reasons when no history exists yet and the gateway cannot be scraped.
+ */
+export type TrafficHistoryResponse =
+  | { available: false; reason: string }
+  | { available: true; days: number; now_ms: number; hours: TrafficHistoryHour[]; routes: string[] };

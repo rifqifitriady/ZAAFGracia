@@ -142,7 +142,7 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 | Column | What it shows | Source |
 |---|---|---|
 | Clients | One pill | — |
-| Listeners | Transport (`HTTP/1.1`, `HTTP · h2c`, `HTTPS · HTTP/1.1`, `HTTPS · h2`), ID and address, and stream chips only where they apply | `listeners[]`; stream rules below |
+| Listeners | Transport (`HTTP/1.1`, `HTTP · h2c`, `HTTPS · HTTP/1.1`, `HTTPS · h2`), ID and address, and stream chips only where they apply, drawn inside labelled group boxes (HTTPS, HTTP, gRPC / HTTP/2; sorted by address inside a group) | `listeners[]`; stream rules below |
 | Gateway | The ZAAF Gracia logo mark | — |
 | Routes | Route ID, first host and match, and pipeline chips in the gateway's order: JWT, Rate limit, Lua (×n) | `routes[]`, `policy_ids`, `plugin_ids`; order from the V4/V5 spec ("route → JWT → local rate limit → Lua `before_upstream`") |
 | Load balancing | One edge per backend reference, labelled "weight N · share" | `action.backend_refs` |
@@ -156,7 +156,9 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 **Rendering.** SVG built by a small layout function (`src/traffic/layout.ts`); no graph library was added.
 - Columns are stacked and centred, and edges are horizontal S-curves.
 - On narrow workspaces (the 1200 px rail band, tablets) the drawing scrolls sideways inside its own labelled region; the page itself never overflows.
-- On phones (< 768 px) the list view is the whole map.
+- On phones (< 768 px) the table is the whole map.
+- Column gaps are 120 px between Clients, Listeners, Gateway and Routes, and widen by 8 px per edge over four, up to 240 px, each gap from its own edge count. The gap to the upstreams stays 120 px.
+- The text alternative is a table named "Topology": routes under listener header rows, with a search box, a "N of M routes" count, pipeline chips, weight bars and live numbers, then a card per upstream. Hovering or focusing a route row lights its path on the map; clicking the row selects it and keeps the highlight until a second click or Esc. Below 900 px each route becomes a stacked block.
 
 **Links and keyboard.**
 - Route nodes link to the routes inspector, and service headers to the upstream editor.
@@ -164,11 +166,17 @@ Adapted from the Traefik proxy diagram the owner sent: dark pill nodes on a ligh
 - The descriptive text over a node is outside the link, hidden from assistive tech and from pointer events.
 - Focus draws a primary ring around the node. Listener, gateway and instance shapes are not interactive and are hidden from assistive tech.
 
-**Text alternative.** "Topology as a list" gives the same topology as nested lists:
-- each listener, with its transport, its stream kinds and its routes (host, methods, match, pipeline with policy IDs, and where it sends traffic, with weights);
-- then each upstream, with its TLS/SNI, the routes that use it and its instances.
+**Text alternative.** The "Topology" table gives the same topology as text:
+- each listener is a header row with its ID, group chip, address, transport, stream kinds and route count, in the order of the group boxes; under it, one row per route (host, every method, every match path, pipeline chips with policy IDs in the tooltip and as hidden text for screen readers, where it sends traffic with weight bars and shares, and its live numbers; "—" when nothing is measured, never 0);
+- then one card per upstream, with its TLS/SNI, the routes that use it and its instances.
 
-Routes on a listener that is not in the draft are listed under that listener's ID.
+Routes on a listener that is not in the draft sit under an "Unknown listener X" header row.
+
+**Traffic load.** A card between the map and the table shows the load as a 7 × 24 grid (Monday first, hours 0 to 23 in the browser's time zone): the average of the last 35 days of the recorded history, as requests per hour or as the share of 5xx responses. Colours are mixes of `--color-surface-subtle` with `--color-primary` (requests: five steps by share of the busiest cell) or `--color-danger` (error rate: fixed steps 0, < 0.1 %, < 1 %, < 5 %, ≥ 5 %). A cell without data is an outlined empty cell, never a zero. The route select follows the table selection and the other way round; a route that is only in the history (not in the draft) can be chosen in the select and then selects no row. Hovering or focusing a cell writes its value under the grid; the grid moves with the arrow keys, Home and End, and the same numbers are in a table hidden for screen readers. In forced colours the steps are told apart by system colours and a frame that grows with the step. The managed console does not draw the card.
+
+**Highlight precedence.** When several things point at a route, pointer hover wins, then keyboard focus, then the selection. A focused node that the highlight would dim stays at full strength.
+
+**Forced colours.** The selected row gets a thick start border in the system `Highlight` colour and a lit or hovered row a dashed `CanvasText` outline, because shadows and backgrounds are dropped.
 
 **Live traffic.**
 - `TrafficMetrics` (optional `requestsPerSecond`, `errorRate`, `p95LatencyMs`) and `TrafficFeed` (per route and per upstream, with `observedAt` and `windowSeconds`) are the typed shape for the future feed.

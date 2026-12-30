@@ -149,6 +149,17 @@
 .arrowHead {
   fill: var(--color-muted);
 }
+/* A highlighted route (table hover, focus or selection): its path stays, everything else steps back.
+   A node holding keyboard focus stays at full strength so its focus ring keeps its contrast. */
+g[data-lit='false']:not(:focus-within) {
+  opacity: 0.3;
+}
+.edge[data-lit='false'] {
+  opacity: 0.2;
+}
+.edge[data-lit='true'] {
+  stroke: var(--color-primary);
+}
 /* A halo in the card colour keeps edge text readable where a curve passes under it. */
 .edgeLabel,
 .metricsLabel {
@@ -253,6 +264,20 @@
   stroke-dasharray: 2 5;
   stroke-linecap: round;
 }
+
+/* The labelled box around the listeners of one group (HTTPS, HTTP, gRPC / HTTP/2). */
+.listenerGroup {
+  fill: var(--color-canvas);
+  stroke: var(--color-control-border);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 5;
+  stroke-linecap: round;
+}
+.listenerGroupLabel {
+  fill: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
 .groupTitle {
   fill: var(--color-ink);
   font-size: 14px;
@@ -296,15 +321,13 @@
   opacity: 1;
 }
 
-/* Below the map: the list view (text alternative) and the planned capabilities. */
+/* Below the map: the topology table (text alternative) and the planned capabilities. */
 .below {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
-  align-items: start;
   margin-top: var(--space-5);
 }
-.listCard,
 .planned {
   padding: var(--space-6);
   border-radius: var(--radius-card);
@@ -312,50 +335,9 @@
   box-shadow: var(--shadow-card);
   min-width: 0;
 }
-.cardTitle {
-  font-size: 18px;
-}
 .cardIntro {
   margin: var(--space-1) 0 var(--space-4);
   color: var(--color-muted);
-  font-size: 14px;
-}
-.listHeading {
-  margin: var(--space-5) 0 var(--space-2);
-  font-size: 15px;
-}
-.list {
-  margin: 0;
-  padding-left: var(--space-5);
-  display: grid;
-  gap: var(--space-3);
-}
-.listNested {
-  margin: var(--space-1) 0 0;
-  padding-left: var(--space-5);
-  display: grid;
-  gap: var(--space-1);
-  font-size: 14px;
-  color: var(--color-muted);
-}
-.listNested .listNested {
-  color: var(--color-muted);
-}
-.listName {
-  font-weight: 600;
-}
-.listLink {
-  color: var(--color-primary-hover);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.listMeta {
-  color: var(--color-muted);
-  font-size: 14px;
-  overflow-wrap: anywhere;
-}
-.listMissing {
-  color: var(--color-danger);
   font-size: 14px;
 }
 .planned summary {
@@ -408,12 +390,7 @@
   font-family: var(--font-mono);
 }
 
-@media (max-width: 1199px) {
-  .below {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-/* Phones: the list view is the map. */
+/* Phones: the table is the whole map. */
 @media (max-width: 767px) {
   .mapCard {
     display: none;

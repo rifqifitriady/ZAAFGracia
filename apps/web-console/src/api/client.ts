@@ -12,6 +12,7 @@ import type {
   HistoryResponse,
   RuntimeResponse,
   SessionInfo,
+  TrafficHistoryResponse,
   TrafficResponse,
   TrafficWindow,
   ValidationResult,
@@ -116,6 +117,8 @@ export interface ConsoleApi {
   adoptLive(appliedSeq: number, operationId: string): Promise<AdoptResult>;
   /** Live rates, error shares and p95 from the gateway's loopback `/metrics` (U3c). */
   getTraffic(window: TrafficWindow): Promise<TrafficResponse>;
+  /** Hourly request counts of the last 35 days for the weekday x hour chart; `route` narrows to one route id. */
+  getTrafficHistory(route?: string): Promise<TrafficHistoryResponse>;
 }
 
 export interface ActivityQuery {
@@ -262,5 +265,13 @@ export function createHttpConsoleApi(fetchImpl: Fetch = (...args) => fetch(...ar
       ),
     getTraffic: (window) =>
       call<TrafficResponse>('GET', `/api/runtime/traffic?window=${encodeURIComponent(window)}`, undefined, {}, TRAFFIC_REQUEST_TIMEOUT_MS),
+    getTrafficHistory: (route) =>
+      call<TrafficHistoryResponse>(
+        'GET',
+        route === undefined ? '/api/runtime/traffic/history' : `/api/runtime/traffic/history?route=${encodeURIComponent(route)}`,
+        undefined,
+        {},
+        TRAFFIC_REQUEST_TIMEOUT_MS,
+      ),
   };
 }
