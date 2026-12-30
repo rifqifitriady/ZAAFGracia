@@ -529,6 +529,34 @@ def test_collect_leaves_the_entries_of_another_installation_or_cluster_alone(tmp
     run(scenario())
 
 
+def test_collect_never_writes_back_an_entry_that_changed_while_it_ran(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            leader = await rig.ledger()
+            await leader.allocate(PUBLIC, want(name="public"))
+            await leader.allocate(OTHER, want(name="other"))
+            first, second = sorted([PUBLIC, OTHER], key=str)  # the order collect visits them in
+            operator = await rig.ledger(may_write=lambda: True)  # the `fence` command: its own reader, no Lease
+            real_update = leader._api.update
+            fenced: list[Any] = []
+
+            async def update(resource: Any, name: str, body: dict[str, Any]) -> Any:
+                if not fenced:  # the operator fences the second set while collect writes the first
+                    fenced.append(await operator.fence(second, leader.entry(second).epoch + 5, (NS, "x")))  # type: ignore[union-attr]
+                return await real_update(resource, name, body)
+
+            leader._api.update = update  # type: ignore[method-assign]
+            await leader.collect([])
+            stored = rig.data()[str(second)]
+            assert (stored["epoch"], stored["generation"]) == (fenced[0].epoch, 1), "the operator's write survives"
+            assert "retired_at" not in stored
+            await leader.collect([])  # the next pass retires both from what it reads now
+            data = rig.data()
+            assert data[str(first)]["retired_at"] and data[str(second)]["retired_at"] and data[str(second)]["epoch"] == fenced[0].epoch
+
+    run(scenario())
+
+
 def test_a_retired_set_keeps_its_entry_for_the_retention_and_a_returning_gateway_continues_it(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with Rig(tmp_path) as rig:

@@ -465,15 +465,23 @@ class Ledger:
 
     async def collect(self, live: Iterable[UUID]) -> int:
         """Marks the entries of sets that are gone (`retired_at`) and removes those retired for longer than
-        the retention. Returns the number of entries removed."""
+        the retention. Returns the number of entries removed.
+
+        Each entry is taken again from the ledger as last read right before it is written: after a write
+        conflict the ConfigMap was read again, and an entry that changed since the pass began (an operator's
+        `fence`, a GitOps edit) is left for the next pass, never overwritten with the copy the pass began with."""
         keep = set(live)
         removed = 0
         async with self._lock:
             now = self._wall()
-            for set_id, entry in sorted(self._entries.items(), key=lambda item: str(item[0])):
-                if set_id in keep or entry.installation != self._installation or entry.cluster_id != self._cluster_id:
+            for set_id, seen in sorted(self._entries.items(), key=lambda item: str(item[0])):
+                if set_id in keep or seen.installation != self._installation or seen.cluster_id != self._cluster_id:
                     continue  # a set that is served, or an entry that another installation owns, is not touched
                 await self._ready()
+                entry = self._entries.get(set_id)
+                if entry != seen:
+                    continue  # it changed or went away since the pass began
+                assert entry is not None
                 if entry.retired_at is None:
                     if await self._write(set_id, replace(entry, retired_at=_iso(now), updated_at=_iso(now))):
                         log("ledger_entry_retired", set_id=set_id)
