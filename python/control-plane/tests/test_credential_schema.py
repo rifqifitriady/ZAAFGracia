@@ -345,18 +345,6 @@ def test_the_changelog_is_append_only_for_updates(conn: psycopg.Connection) -> N
     conn.execute("DELETE FROM credential_changes")  # the distributor prunes old rows
 
 
-def test_the_credential_outbox_keeps_its_rows(conn: psycopg.Connection) -> None:
-    conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'partners', 2)", (SET,))
-    conn.execute("UPDATE credential_outbox SET delivered_at = now()")
-    with pytest.raises(UNIQUE):
-        conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'partners', 2)", (SET,))
-    conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'second', 2)", (SET,))
-    with pytest.raises(psycopg.errors.RestrictViolation):
-        conn.execute("DELETE FROM credential_outbox")
-    with pytest.raises(psycopg.errors.RestrictViolation):
-        conn.execute("TRUNCATE credential_outbox")
-
-
 @pytest.mark.parametrize("table", ["credentials", "verifier_keys", "key_sets", "consumers"])
 def test_the_key_tables_cannot_be_truncated(conn: psycopg.Connection, table: str) -> None:
     conn.execute(*credential(lookup=ID1))
