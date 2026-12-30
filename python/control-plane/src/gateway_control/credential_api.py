@@ -511,11 +511,24 @@ async def _newest_key(conn: Connection, key_wrap: FileKeyWrap, set_id: UUID, key
         raise Problem(503, "secrets_unavailable", "The verifier key cannot be opened.") from None
 
 
-def _lifetime_ok(expires_at: datetime, key_set: store.KeySetRow, now: datetime, field: str = "expires_at") -> datetime:
+MAX_REVOCATION_DAYS = 1_830  # the longest any key set may have (spec 4.4)
+
+
+def _until_ok(until: datetime, now: datetime) -> datetime:
+    """A revocation of a certificate must not lapse while the certificate is valid, and the certificate's `notAfter` can
+    be later than the key set's `max_lifetime_days`: only the absolute maximum bounds it."""
+    if until < now + MIN_LIFETIME or until > now + timedelta(days=MAX_REVOCATION_DAYS):
+        raise Problem(422, "request_invalid", "The request body is not valid.",
+                      errors=[{"code": "expires_at_range", "pointer": "/until",
+                               "message": f"until must be between 1 minute and {MAX_REVOCATION_DAYS} days ahead"}])
+    return until.astimezone(UTC)
+
+
+def _lifetime_ok(expires_at: datetime, key_set: store.KeySetRow, now: datetime) -> datetime:
     if expires_at < now + MIN_LIFETIME or expires_at > now + timedelta(days=key_set.max_lifetime_days):
         raise Problem(422, "request_invalid", "The request body is not valid.",
-                      errors=[{"code": "expires_at_range", "pointer": f"/{field}",
-                               "message": f"{field} must be between 1 minute and {key_set.max_lifetime_days} days ahead"}])
+                      errors=[{"code": "expires_at_range", "pointer": "/expires_at",
+                               "message": f"expires_at must be between 1 minute and {key_set.max_lifetime_days} days ahead"}])
     return expires_at.astimezone(UTC)
 
 
@@ -728,7 +741,7 @@ async def create_cert_revocation(
     """Revokes a certificate or a key by its hash, registered or not: what to do when a leaf leaks. `until` is when the
     revocation stops mattering: the certificate's `notAfter` (or later) for `cert_sha256`; for `spki_sha256` the time
     after which no certificate of that key can still be accepted, which the operator chooses. It is bound as an entry's
-    expiry is (at least a minute, at most the key set's lifetime ahead). Revoking again is idempotent and can only make
+    expiry is (at least a minute ahead), at most 1,830 days ahead, whatever the key set's `max_lifetime_days`. Revoking again is idempotent and can only make
     the revocation last longer."""
     services = get_services(request)
     entry = _entry(request, access, "cert_revocation.create", key_set)
@@ -743,8 +756,8 @@ async def create_cert_revocation(
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
-            row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_CLIENT_CERT)
-            until = _lifetime_ok(body.until, row_set, now, "until")
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_CLIENT_CERT)
+            until = _until_ok(body.until, now)
             existing = await store.get_cert_revocation(conn, set_id, key_set, body.kind, body.value)
             created = existing is None
             if existing is None:

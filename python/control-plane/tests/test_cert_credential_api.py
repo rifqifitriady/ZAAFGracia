@@ -247,14 +247,31 @@ def test_a_revocation_can_be_made_to_last_longer_and_never_shorter(world: World,
     assert rows(database, "SELECT count(*) FROM cert_revocations") == [(1,)]
 
 
-def test_a_revocation_lasts_until_a_time_ahead_within_the_key_set_lifetime(world: World) -> None:
-    for until in ((datetime.now(UTC) + timedelta(seconds=10)).isoformat(), (datetime.now(UTC) - timedelta(days=1)).isoformat(), soon(400)):
+def test_a_revocation_lasts_until_a_time_ahead_within_1830_days(world: World) -> None:
+    for until in ((datetime.now(UTC) + timedelta(seconds=10)).isoformat(), (datetime.now(UTC) - timedelta(days=1)).isoformat(), soon(1900)):
         response = world.revocation(until=until)
         assert response.status_code == 422 and response.json()["errors"][0]["pointer"] == "/until"
+        assert response.json()["errors"][0]["code"] == "expires_at_range"
     assert world.api.post(
         f"{world.base}/partner-certs/cert-revocations", json={"kind": "cert_sha256", "value": CERT_HASH}, headers=world.roles["publisher"]
     ).status_code == 422
     assert world.revocation(kind="mtls").status_code == 422
+    assert world.revocation(until=soon(1829)).status_code == 201
+
+
+def test_a_revocation_may_outlast_the_key_set_lifetime(world: World) -> None:
+    """A certificate's notAfter can be later than the set's max_lifetime_days, and a revocation must not lapse first."""
+    assert world.api.post(world.base, json={"id": "short-lived", "kind": "client_cert", "max_lifetime_days": 10}, headers=world.roles["admin"]).status_code == 201
+    url = f"{world.base}/short-lived/cert-revocations"
+    publisher = world.roles["publisher"]
+    for kind, days in (("cert_sha256", 400), ("spki_sha256", 1800)):
+        body = {"kind": kind, "value": CERT_HASH, "until": soon(days)}
+        assert world.api.post(url, json=body, headers=publisher).status_code == 201, kind
+    assert world.api.post(url, json={"kind": "cert_sha256", "value": "ab" * 32, "until": soon(1900)}, headers=publisher).status_code == 422
+    # An entry is still bound by the set's own lifetime.
+    world.api.post(f"{world.base}/short-lived/consumers", json={"id": "orders"}, headers=publisher)
+    entry = {"consumer": "orders", "match_kind": "san_dns", "match_value": "a.test", "expires_at": soon(400)}
+    assert world.api.post(f"{world.base}/short-lived/cert-credentials", json=entry, headers=publisher).status_code == 422
 
 
 def test_the_cap_of_the_set_counts_revocations_and_answers_409(world: World, database: str) -> None:
