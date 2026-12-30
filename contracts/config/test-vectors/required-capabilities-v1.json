@@ -759,6 +759,24 @@
           }
         }
       ]
+    },
+    {
+      "name": "client_cert_set_declared_before_a_policy_names_it",
+      "why": "a node without client certificate set support is never offered a set of that kind, even while no policy binds it yet",
+      "policies": [],
+      "route_policy_ids": [],
+      "credential_sets": [
+        {
+          "id": "partner-certs",
+          "kind": "client_cert"
+        }
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "credential_sets",
+        "client_cert_sets"
+      ]
     }
   ]
 }

@@ -34,6 +34,7 @@ POLL_SECONDS = 5.0
 STATE_MAX_AGE_SECONDS = 3_600.0  # a loaded state is reused for the generation it was built for, and no longer than this
 MAX_KEY_SETS_PER_STREAM = 16  # the cap on declared key sets (spec 5.2)
 MAX_REPORTED_KEY_SETS = 64  # what a Hello is read for: a node holds at most the declared ones
+CAPABILITY_CLIENT_CERT_SETS = "client_cert_sets"  # what a node reports to be sent a key set of kind client_cert
 CLOSE_NACK = "credential_nack"
 CLOSE_TIMEOUT = "credential_apply_timeout"
 
@@ -65,6 +66,7 @@ class CredentialConsumer:
         self.clock, self.wall = clock, wall
         self.gate = FullGate()
         self.heads: dict[tuple[UUID, str], Head] = {}
+        self.kinds: dict[tuple[UUID, str], str] = {}  # the kind of each key set in `heads`
         self._states: dict[tuple[UUID, str], tuple[KeySetState, float]] = {}
         self._locks: dict[tuple[UUID, str], asyncio.Lock] = {}
         self._moved: dict[tuple[UUID, str], float] = {}  # when a state load last moved a head forward (after the load)
@@ -93,11 +95,17 @@ class CredentialConsumer:
     async def declare(self, session: Session, snapshots: Sequence[SetSnapshot]) -> None:
         """The key sets this stream is sent: those its newest snapshot or its node's desired one declares (spec 5.2 step
         7). A key set whose generation is not known yet is read first, so the generation a snapshot waits for is not a
-        stale one."""
+        stale one.
+
+        A key set of kind `client_cert` is declared only for a node that reports `client_cert_sets`: a node without it
+        is not sent the set, and nothing is recorded for it (the revision that needs the set is kept from that node by
+        its capabilities; the node's own refusal of the kind stays the second guard)."""
         lanes = lanes_of(session)
         needs = {key_set for snapshot in snapshots for key_set in snapshot.needs}
         if lanes.enabled and any(self.head(session.set_id, ks) is None for ks in needs):
             await self.refresh()
+        if CAPABILITY_CLIENT_CERT_SETS not in session.hello.capabilities:
+            needs = {ks for ks in needs if self.kinds.get((session.set_id, ks)) != store.KIND_CLIENT_CERT}
         for key_set in lanes.declare(needs, {ks: self.head(session.set_id, ks) for ks in needs}):
             self.gate.release((self._owner(session), key_set))  # a place in the queue for a key set no longer declared
         if lanes.lanes:
@@ -166,6 +174,7 @@ class CredentialConsumer:
             set_ids = sorted({s.set_id for s in self.sessions.by_node.values()}, key=str)
             if not set_ids:
                 self.heads.clear()
+                self.kinds.clear()
                 self._states.clear()
                 self._locks.clear()
                 self._moved.clear()
@@ -173,7 +182,7 @@ class CredentialConsumer:
             started = self.clock()
             async with self.db.connection() as conn, conn.transaction():
                 cursor = await conn.execute(
-                    """SELECT k.set_id, k.id, k.generation, e.epoch FROM key_sets k JOIN set_epochs e ON e.set_id = k.set_id
+                    """SELECT k.set_id, k.id, k.kind, k.generation, e.epoch FROM key_sets k JOIN set_epochs e ON e.set_id = k.set_id
                        WHERE k.set_id = ANY(%s) AND k.deleted_at IS NULL""",
                     (set_ids,),
                 )
@@ -183,6 +192,7 @@ class CredentialConsumer:
             for row in rows:
                 key = (row["set_id"], row["id"])
                 seen.add(key)
+                self.kinds[key] = row["kind"]
                 old = self.heads.get(key)
                 new = Head(int(row["epoch"]), int(row["generation"]), started)
                 moved = self._moved.get(key)
@@ -194,6 +204,7 @@ class CredentialConsumer:
                     changed.append((row["set_id"], row["id"], new.generation))
             for key in [k for k in self.heads if k not in seen]:
                 del self.heads[key]
+                self.kinds.pop(key, None)
                 self._moved.pop(key, None)
             for key in [k for k in self._states if k not in self.heads]:
                 del self._states[key]

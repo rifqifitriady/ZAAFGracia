@@ -103,6 +103,21 @@ def test_required_capabilities_follow_the_document() -> None:
     assert capabilities.required_capabilities(DOCUMENT, max_stale_seconds=0) == ["routing", "managed"]
 
 
+def test_client_certificate_sets_are_required_by_either_the_policy_field_or_the_declaration() -> None:
+    """A node without `client_cert_sets` is shown incompatible for a policy that names a key set, and as well for a
+    declared set of that kind that no policy binds yet, so it is never offered such a set."""
+    by_policy = {"spec": {"policies": [{"kind": "client_cert", "credential_set": "certs"}]}}
+    assert capabilities.required_capabilities(by_policy) == ["routing", "managed", "client_cert", "client_cert_sets"]
+    declared = {"spec": {"credential_sets": [{"id": "certs", "kind": "client_cert"}]}}
+    assert capabilities.required_capabilities(declared) == ["routing", "managed", "credential_sets", "client_cert_sets"]
+    keys_only = {"spec": {"credential_sets": [{"id": "partners", "kind": "api_key"}]}}
+    assert capabilities.required_capabilities(keys_only) == ["routing", "managed", "credential_sets"]
+    static_form = {"spec": {"policies": [{"kind": "client_cert", "mappings": []}]}}
+    assert "client_cert_sets" not in capabilities.required_capabilities(static_form)
+    for odd in ("x", None, [None], [{"id": "certs"}], [{"id": "certs", "kind": 7}]):
+        assert "client_cert_sets" not in capabilities.required_capabilities({"spec": {"credential_sets": odd}}), odd
+
+
 def test_a_backend_health_block_requires_upstream_health() -> None:
     """E3 merge note 6: a node without `upstream_health` is shown incompatible, never sent the document."""
     with_health = {"spec": {"backends": [{"id": "a"}, {"id": "b", "health": {"active": {"path": "/healthz"}}}]}}

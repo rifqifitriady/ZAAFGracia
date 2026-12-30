@@ -105,9 +105,11 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("api_key")
     # A `client_cert` policy with `credential_set` reads a key set of certificates: the field is unknown to a node
     # without the dynamic form, and the set needs the channel, which `credential_sets` already requires.
+    # A declared set of that kind is offered to a node only when it can hold it, so the declaration alone requires the
+    # name even while no policy binds the set yet.
     if any(
         policy.get("kind") == "client_cert" and "credential_set" in policy for policy in _objects(spec.get("policies"))
-    ):
+    ) or any(declared.get("kind") == "client_cert" for declared in _objects(spec.get("credential_sets"))):
         required.append("client_cert_sets")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]
