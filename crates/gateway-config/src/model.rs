@@ -57,7 +57,7 @@ pub struct Spec {
     /// Sizing of the process-wide response cache (E4). Absent: no cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_cache_store: Option<ResponseCacheStore>,
-    /// The key sets this document uses and how stale each may get (E2b2).
+    /// The key sets this document uses and how stale each may get.
     /// Never written when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_sets: Vec<CredentialSetDecl>,
@@ -670,7 +670,7 @@ pub const DEFAULT_CREDENTIAL_MAX_STALE_SECONDS: u64 = 900;
 /// `credential_sets[].stale_grace_seconds` when absent.
 pub const DEFAULT_CREDENTIAL_STALE_GRACE_SECONDS: u64 = 86_400;
 
-/// `kind: api_key` (E2b2): authenticates a caller by an API key issued by the
+/// `kind: api_key`: authenticates a caller by an API key issued by the
 /// control plane and verified against the node's copy of one key set.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -708,7 +708,7 @@ pub struct ApiKeyIdentity {
     pub forward: Option<bool>,
 }
 
-/// `spec.credential_sets[]` (E2b2): one key set the document uses, and what
+/// `spec.credential_sets[]`: one key set the document uses, and what
 /// a node does when its copy of the set gets old. The posture lives here and
 /// nowhere else, so it rolls out, rolls back and is audited as a revision.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

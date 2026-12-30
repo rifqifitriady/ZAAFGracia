@@ -1,5 +1,5 @@
 //! Checks of `api_key` policies and `credential_sets` that need the whole
-//! document (E2b2): the key header, the key set a policy names, and the
+//! document: the key header, the key set a policy names, and the
 //! request-header filters that would touch a bound key header.
 
 use std::collections::{HashMap, HashSet};

@@ -19,7 +19,7 @@ message NodeMessage {
     Hello hello = 1;
     ApplyResult apply_result = 2;
     Heartbeat heartbeat = 3;
-    // The answer to a credential_set or credential_delta (E2b2).
+    // The answer to a credential_set or credential_delta.
     CredentialApplyResult credential_result = 4;
   }
 }
@@ -29,7 +29,7 @@ message ControlMessage {
     Snapshot snapshot = 1;
     Heartbeat heartbeat = 2;
     // Credential state travels on its own lane, with its own (epoch,
-    // generation) per key set, outside revisions and rollouts (E2b2).
+    // generation) per key set, outside revisions and rollouts.
     CredentialSet credential_set = 3;
     CredentialDelta credential_delta = 4;
     CredentialSetStatus credential_status = 5;
@@ -45,7 +45,7 @@ message Hello {
   repeated string supported_payload_formats = 4;
   repeated string capabilities = 5;
   Revision active_revision = 6;
-  // The credential sets the node holds in memory (E2b2); empty after a start.
+  // The credential sets the node holds in memory; empty after a start.
   repeated CredentialState credential_state = 7;
 }
 
@@ -127,7 +127,7 @@ message Heartbeat {
 }
 
 
-// ---- Credential channel (E2b2) ----------------------------------------------
+// ---- Credential channel ----------------------------------------------------
 // Each message names a key set and carries that set's own epoch and
 // generation. The epoch is the deployment set's (administrative fence); the
 // generation rises by one per change of the key set.
@@ -135,7 +135,8 @@ message Heartbeat {
 enum CredentialKind {
   CREDENTIAL_KIND_UNSPECIFIED = 0;
   CREDENTIAL_KIND_API_KEY = 1;
-  // Reserved for E2d: a node NACKs it with CREDENTIAL_SET_INVALID until then.
+  // Reserved for client certificates: a node NACKs it with
+  // CREDENTIAL_SET_INVALID until they can be distributed as a set.
   CREDENTIAL_KIND_CLIENT_CERT = 2;
 }
 

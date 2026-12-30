@@ -1,5 +1,5 @@
 //! The disk cache (C3 spec §10.2): the last ACKed snapshot (`snapshot.v1`),
-//! the last control-plane contact (`contact.v1`) and, since E2b2, the
+//! the last control-plane contact (`contact.v1`) and the
 //! non-secret credential fence (`credentials.v1`), so a node restarts
 //! while the control plane is down and keeps its fencing state. Each file
 //! is one header line `zaaf-managed-cache 1 sha256=<hex>` (the SHA-256 of

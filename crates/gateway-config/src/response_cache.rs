@@ -52,7 +52,7 @@ pub struct CompiledCache {
     /// what is sent upstream, so it is part of the route fingerprint.
     pub route_binds_cors: bool,
     /// The request headers that carry an API key on this route (lower case),
-    /// from the `api_key` policies it binds (E2b2). A request that has one is
+    /// from the `api_key` policies it binds. A request that has one is
     /// a request with a credential, so the cache neither answers it nor
     /// stores its answer, whatever the route's header modifier does to it.
     pub credential_headers: Vec<String>,

@@ -105,8 +105,8 @@ pub fn full_from_proto(set: &proto::CredentialSet) -> Result<FullSet, Nack> {
         return Err(Nack::TooLarge);
     }
     if set.kind != proto::CredentialKind::ApiKey as i32 {
-        // Client certificates arrive with E2d; until then a set of that kind
-        // is refused rather than ignored.
+        // Client certificates cannot be distributed as a set yet; until they
+        // can, a set of that kind is refused rather than ignored.
         return Err(Nack::SetInvalid("the kind of the set is not supported"));
     }
     let mut data = SetData::default();

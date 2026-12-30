@@ -14,7 +14,7 @@ pub mod node_message {
         ApplyResult(super::ApplyResult),
         #[prost(message, tag = "3")]
         Heartbeat(super::Heartbeat),
-        /// The answer to a credential_set or credential_delta (E2b2).
+        /// The answer to a credential_set or credential_delta.
         #[prost(message, tag = "4")]
         CredentialResult(super::CredentialApplyResult),
     }
@@ -33,7 +33,7 @@ pub mod control_message {
         #[prost(message, tag = "2")]
         Heartbeat(super::Heartbeat),
         /// Credential state travels on its own lane, with its own (epoch,
-        /// generation) per key set, outside revisions and rollouts (E2b2).
+        /// generation) per key set, outside revisions and rollouts.
         #[prost(message, tag = "3")]
         CredentialSet(super::CredentialSet),
         #[prost(message, tag = "4")]
@@ -60,7 +60,7 @@ pub struct Hello {
     pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "6")]
     pub active_revision: ::core::option::Option<Revision>,
-    /// The credential sets the node holds in memory (E2b2); empty after a start.
+    /// The credential sets the node holds in memory; empty after a start.
     #[prost(message, repeated, tag = "7")]
     pub credential_state: ::prost::alloc::vec::Vec<CredentialState>,
 }
@@ -338,7 +338,8 @@ impl ApplyStatus {
 pub enum CredentialKind {
     Unspecified = 0,
     ApiKey = 1,
-    /// Reserved for E2d: a node NACKs it with CREDENTIAL_SET_INVALID until then.
+    /// Reserved for client certificates: a node NACKs it with
+    /// CREDENTIAL_SET_INVALID until they can be distributed as a set.
     ClientCert = 2,
 }
 impl CredentialKind {
