@@ -4,7 +4,7 @@ A real control plane, a real `gatewayd --managed` and `introspection_server.py`.
 (the client secret is a secret reference), so a standalone node refuses it. The tests cover: active, inactive,
 outage with a cached answer, deadline, overload, redirect, body cap, malformed tokens, the miss limiter (leader
 only, refunded on a failure, its own log reason), a flood of distinct tokens, a stalled endpoint (more stalled
-calls than cores, a stalled handshake, a trickled body), an untrusted certificate, cache eviction, ID, refresh and
+calls than cores, a stalled handshake, a trickled body), an untrusted certificate, a full cache, ID, refresh and
 admin tokens, `required_claims`, what the upstream receives, the response cache, a rotated client secret, a route
 that also binds an API key, a snapshot with an unusable `ca_file`, and the rule that no token or secret reaches
 an output."""
@@ -243,20 +243,31 @@ def test_the_unavailable_event_is_written_once_per_window_and_not_once_per_reque
     gateway.publish([gateway.policy(miss_limit_per_ip=1000)])
     for n in range(20):
         assert gateway.get(f"outage-{n}").status_code == 503
-    first = wait_for(lambda: gateway.node.events("introspection_unavailable"), 10, "the first event")
+    asked = 20
+
+    def refusals_logged() -> int:
+        return sum(1 for line in gateway.node.lines() if line.get("auth_reason") == "unavailable")
+
+    # An event is written while its request is handled and the request's own log line after it: once the line of
+    # the last refusal is read, an event that a refusal wrongly wrote is read too.
+    wait_for(lambda: refusals_logged() == asked, 10, "the log lines of the refusals")
+    first = gateway.node.events("introspection_unavailable")
     assert len(first) == 1, f"twenty refusals inside the window wrote {len(first)} events"
     assert first[0]["policy_id"] == "intro"
     started = time.monotonic()
     # The window is ten seconds: a request after it writes the next event. Keep asking until it does.
     def next_event() -> bool:
+        nonlocal asked
         gateway.get("outage-later")
+        asked += 1
         return len(gateway.node.events("introspection_unavailable")) >= 2
 
     wait_for(next_event, 30, "the event of the next window")
     assert time.monotonic() - started >= 5, "the second event came inside the window"
     for n in range(10):
         gateway.get(f"outage-again-{n}")
-    time.sleep(1)
+    asked += 10
+    wait_for(lambda: refusals_logged() == asked, 10, "the log lines of the burst")
     assert len(gateway.node.events("introspection_unavailable")) == 2, "a burst inside the second window wrote more"
 
 
@@ -268,6 +279,7 @@ def test_a_misbehaving_endpoint_makes_the_route_unavailable(gateway: Gateway, id
     response = gateway.get("tok-a")
     assert response.status_code == 503 and response.json()["code"] == "introspection_unavailable"
     assert idp.redirect_followed == 0, "a redirect is never followed"
+    assert [request["path"] for request in idp.requests] == ["/introspect"], "one call, and no request went anywhere else"
     idp.behaviour = "ok"
     assert gateway.get("tok-a").status_code == 200, "nothing was cached from the failure"
 
@@ -324,7 +336,7 @@ def test_calls_beyond_max_in_flight_get_an_immediate_503_and_other_routes_keep_t
     assert len(results) == 2
 
 
-def test_a_full_cache_evicts_only_expired_entries_and_verifies_new_tokens_uncached(gateway: Gateway, idp: IntrospectionServer) -> None:
+def test_a_full_cache_of_live_entries_keeps_them_and_verifies_a_new_token_uncached(gateway: Gateway, idp: IntrospectionServer) -> None:
     for n in range(102):
         idp.tokens[f"tok-{n}"] = active(f"user-{n}")
     gateway.publish([gateway.policy(max_cache_entries=100, miss_limit_per_ip=1000, cache_ttl_seconds=60)])
@@ -442,7 +454,7 @@ def test_a_certificate_of_another_ca_or_for_another_name_is_never_trusted_and_no
     other_directory.mkdir()
     other = TestCa(other_directory, name="Another CA")
     cases = {"other_ca": other.issue("untrusted", ["localhost"]), "other_name": gateway.ca.issue("misnamed", ["idp.other.example"])}
-    for label, issued in cases.items():
+    for number, (label, issued) in enumerate(cases.items(), start=1):
         server = IntrospectionServer(issued.cert_file, issued.key_file)
         try:
             server.tokens["tok-a"] = active("alice")
@@ -450,7 +462,12 @@ def test_a_certificate_of_another_ca_or_for_another_name_is_never_trusted_and_no
             response = gateway.get("tok-a")
             assert response.status_code == 503 and response.json()["code"] == "introspection_unavailable", label
             assert server.requests == [], f"{label}: the handshake must fail before a token or a secret is sent"
-            wait_for(lambda: any(line.get("auth_reason") == "unavailable" for line in gateway.node.lines()), 10, "the log reason")
+            # One line per case: the line of the first case cannot stand in for the second.
+            wait_for(
+                lambda: sum(1 for line in gateway.node.lines() if line.get("auth_reason") == "unavailable") == number,
+                10,
+                f"the log reason of {label}",
+            )
         finally:
             server.stop()
 
@@ -492,6 +509,9 @@ def test_stalled_calls_beyond_the_core_count_leave_an_open_route_fast(gateway: G
             opened = time.monotonic()
             assert gateway.get(None, "/open/x").status_code == 200
             assert time.monotonic() - opened < 2.0
+        # The probes only prove isolation while the calls are still pending: none has ended at the deadline yet.
+        assert not results, "a stalled call ended before the probes did, so they ran against an idle node"
+        assert idp.in_flight == calls, "the endpoint still holds every call"
     finally:
         idp.hold.set()
         for thread in threads:
@@ -500,7 +520,7 @@ def test_stalled_calls_beyond_the_core_count_leave_an_open_route_fast(gateway: G
 
 
 def test_concurrent_requests_for_one_unknown_token_make_one_call_and_charge_one_miss(gateway: Gateway, idp: IntrospectionServer) -> None:
-    idp.latency = 0.6
+    idp.latency = 1.0
     gateway.publish([gateway.policy(miss_limit_per_ip=2)])
     results: list[httpx.Response] = []
     threads = [threading.Thread(target=lambda: results.append(gateway.get("same-unknown"))) for _ in range(8)]
@@ -510,6 +530,11 @@ def test_concurrent_requests_for_one_unknown_token_make_one_call_and_charge_one_
         thread.join(15)
     assert sorted(r.status_code for r in results) == [401] * 8, "the followers wait for the leader and share its answer"
     assert idp.calls == 1
+    metrics = gateway.node.metrics()
+    # A request that was answered by the negative cache instead would be a `hit`, so this counts the waiters.
+    assert 'gatewayd_introspection_requests_total{policy="intro",outcome="coalesced"} 7' in metrics
+    assert 'gatewayd_introspection_requests_total{policy="intro",outcome="inactive"} 1' in metrics
+    assert 'outcome="hit"' not in metrics
     idp.latency = 0.0
     assert gateway.get("another-unknown").status_code == 401, "one miss was charged of two, so one is left"
 
@@ -530,7 +555,9 @@ def test_the_miss_limiter_is_logged_as_its_own_reason_and_is_not_a_route_rate_li
     assert [r.status_code for r in responses] == [401, 401, 429, 429]
     assert responses[2].json()["code"] == "rate_limited" and int(responses[2].headers["retry-after"]) >= 1
     wait_for(lambda: sum(1 for line in gateway.node.lines() if line.get("auth_reason") == "limited") == 2, 10, "the log reason")
-    assert not [line for line in gateway.node.lines() if line.get("rate_limited") or line.get("rejection") == "rate_limited"]
+    limited = [line for line in gateway.node.lines() if line.get("auth_reason") == "limited"]
+    assert {line.get("policy") for line in limited} == {"auth_rejected"}, "the miss limiter is an authentication refusal"
+    assert not [line for line in gateway.node.lines() if line.get("policy") == "rate_limited"], "a route rate limit was logged"
     metrics = gateway.node.metrics()
     assert 'gatewayd_auth_rejections_total{route="api",reason="limited"} 2' in metrics
     route_limited = [line for line in metrics.splitlines() if line.startswith("gatewayd_rate_limited_total{")]
