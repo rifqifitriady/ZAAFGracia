@@ -606,6 +606,17 @@ pub fn compile_config(
                 "jwks_url must be an https URL with a DNS host name, an optional port, and no user info or fragment",
             ));
         }
+        // The endpoint follows the rules of `jwks_url` (spec 6.3): no IP literal, no user
+        // info, no fragment. It is never derived from a request.
+        if let Policy::Introspection(introspection) = policy
+            && parse_jwks_url(&introspection.endpoint).is_none()
+        {
+            problems.push(Problem::new(
+                codes::INVALID_VALUE,
+                format!("/spec/policies/{i}/endpoint"),
+                "endpoint must be an https URL with a DNS host name, an optional port, and no user info or fragment",
+            ));
+        }
     }
     for (i, r) in spec.routes.iter().enumerate() {
         check_policy_binding(r, i, spec, &policy_ids, &mut problems);

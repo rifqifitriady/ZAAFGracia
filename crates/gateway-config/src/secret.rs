@@ -160,7 +160,8 @@ impl SecretBundle {
 /// Checks a compiled configuration against its bundle: every reference names a
 /// bundled secret, and every bundled secret is named by a reference
 /// (spec 9.3, `SECRET_MISSING` and `SECRET_UNREFERENCED`). The references are
-/// the certificate and key of a listener and the CA of its `client_auth`.
+/// the certificate and key of a listener, the CA of its `client_auth`, and the
+/// client credentials of an `introspection` policy.
 pub fn check_refs(config: &crate::CompiledConfig, bundle: &SecretBundle) -> Vec<crate::Problem> {
     let mut problems = Vec::new();
     let mut referenced = std::collections::BTreeSet::new();
@@ -194,6 +195,22 @@ pub fn check_refs(config: &crate::CompiledConfig, bundle: &SecretBundle) -> Vec<
                 problems.push(crate::Problem::new(
                     SECRET_MISSING,
                     format!("/spec/listeners/{i}/client_auth/ca_ref"),
+                    "the secret this reference names is not in the bundle",
+                ));
+            }
+        }
+    }
+    // The client credentials of an introspection policy are secret references too.
+    for (i, policy) in config.native.spec.policies.iter().enumerate() {
+        let crate::Policy::Introspection(introspection) = policy else {
+            continue;
+        };
+        for (name, id) in introspection.secret_refs() {
+            referenced.insert(id.to_string());
+            if bundle.get(id).is_none() {
+                problems.push(crate::Problem::new(
+                    SECRET_MISSING,
+                    format!("/spec/policies/{i}/client_auth/{name}"),
                     "the secret this reference names is not in the bundle",
                 ));
             }

@@ -542,11 +542,16 @@ fn check_required_claims(c: &mut Checker, p: &str, required: &[ClaimMatch]) {
 }
 
 /// `kind: introspection` (spec 6.3): every number is inside the range of the
-/// spec table. Whether `endpoint` parses as an HTTPS URL with a DNS host is a
-/// compile check (`compile.rs`), like `jwks_url`.
+/// spec table. An endpoint that is not an `https://` URL is `INVALID_VALUE`
+/// (spec 11.2); whether it also has a DNS host, and no user info or fragment,
+/// is a compile check (`compile.rs`), like `jwks_url`.
 fn check_introspection(c: &mut Checker, p: &str, i: &IntrospectionPolicy) {
     if !i.endpoint.starts_with("https://") {
-        c.problem(&format!("{p}/endpoint"), "must start with `https://`");
+        c.problems.push(Problem::new(
+            codes::INVALID_VALUE,
+            format!("{p}/endpoint"),
+            "endpoint must be an https URL",
+        ));
     }
     c.length(&format!("{p}/endpoint"), &i.endpoint, 0, 2048);
     if let Some(ca) = &i.ca_file {
