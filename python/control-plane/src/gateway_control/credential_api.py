@@ -2,14 +2,19 @@
 `Cache-Control: no-store` and never stored: the database holds its verifier only. Every change runs in one
 transaction that also bumps the key set generation, writes the changelog, the audit row and the outbox row.
 
+A key set is of kind `api_key` (credentials are keys, with verifier keys) or `client_cert` (credentials are matches on a
+certificate's names or key hash, plus revocations of certificates nobody registered; nothing secret, no verifier key).
+The endpoints of one kind answer 409 `key_set_kind_mismatch` on a set of the other.
+
 `viewer` reads, `publisher` changes consumers and credentials, `admin` creates and deletes key sets and rotates
 verifier keys: creating a key grants API access, so it is a publishing decision, not an editor's."""
 
 from __future__ import annotations
 
 import re
+import secrets
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import psycopg
@@ -36,6 +41,7 @@ MIN_LIFETIME = timedelta(minutes=1)
 MAX_OVERLAP_SECONDS = 2_592_000
 DEFAULT_OVERLAP_SECONDS = 86_400
 MAX_CLAIM_BYTES = 512
+HASH_PREFIX = 16  # the audit trail names a hash by its first characters only
 
 router = APIRouter(prefix="/api/v1")
 
@@ -45,7 +51,7 @@ Claim = Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,32}$")]  # vis
 class KeySetBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern=KEY_SET_PATTERN)
-    kind: str = Field(default="api_key", pattern="^api_key$")
+    kind: str = Field(default=store.KIND_API_KEY, pattern="^(api_key|client_cert)$")
     max_lifetime_days: int = Field(default=366, ge=1, le=1830, strict=True)
 
 
@@ -80,6 +86,24 @@ class CredentialBody(BaseModel):
     expires_at: AwareDatetime
 
 
+class CertCredentialBody(BaseModel):
+    """A certificate match. The value is checked against the node's grammar for its kind after the body parses."""
+
+    model_config = ConfigDict(extra="forbid")
+    consumer: str = Field(pattern=CONSUMER_PATTERN)
+    match_kind: Literal["san_uri", "san_dns", "spki_sha256"]
+    match_value: str = Field(max_length=512)
+    description: str | None = Field(default=None, max_length=256, pattern=CLEAN_TEXT_PATTERN)
+    expires_at: AwareDatetime
+
+
+class CertRevocationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["cert_sha256", "spki_sha256"]
+    value: str = Field(max_length=64)
+    until: AwareDatetime
+
+
 class RotateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     overlap_seconds: int = Field(default=DEFAULT_OVERLAP_SECONDS, ge=0, le=MAX_OVERLAP_SECONDS, strict=True)
@@ -106,6 +130,46 @@ def _lookup(text: str) -> bytes:
     if found is None:
         raise Problem(404, "credential_not_found", "No such credential.")
     return found
+
+
+def _cert_id(text: str) -> bytes:
+    found = api_keys.lookup_from_text(text) if text.isascii() else None
+    if found is None:
+        raise Problem(404, "credential_not_found", "No such certificate credential.")
+    return found
+
+
+def _is_hash(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _is_san_uri(value: str) -> bool:
+    """A scheme, a colon and visible ASCII only, at most 512 bytes: the node's grammar for a URI name."""
+    scheme, colon, rest = value.partition(":")
+    return (
+        len(value) <= 512 and colon == ":" and rest != "" and scheme[:1].isascii() and scheme[:1].isalpha()
+        and all(c.isascii() and (c.isalnum() or c in "+-.") for c in scheme) and all("!" <= c <= "~" for c in value)
+    )
+
+
+def _is_san_dns(value: str) -> bool:
+    """A lower-case DNS name without a wildcard, a trailing dot or an empty label: the node's grammar."""
+    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
+    return 0 < len(value) <= 253 and all(
+        1 <= len(label) <= 63 and set(label) <= allowed and not label.startswith("-") and not label.endswith("-")
+        for label in value.split(".")
+    )
+
+
+def _check_match(match_kind: str, match_value: str) -> None:
+    ok, rule = {
+        "san_uri": (_is_san_uri, "a URI of at most 512 visible ASCII characters with a scheme"),
+        "san_dns": (_is_san_dns, "a lower-case DNS name without a wildcard, a trailing dot or an empty label"),
+        "spki_sha256": (_is_hash, "64 lower-case hexadecimal characters"),
+    }[match_kind]
+    if not ok(match_value):
+        raise Problem(422, "request_invalid", "The request body is not valid.",
+                      errors=[{"code": "match_value_invalid", "pointer": "/match_value", "message": f"{match_kind} must be {rule}"}])
 
 
 def _check_claims(body: ConsumerCreate | ConsumerReplace) -> None:
@@ -151,6 +215,27 @@ def credential_json(row: store.CredentialRow, now: datetime) -> dict[str, Any]:
     }
 
 
+def cert_credential_state(row: store.CertCredentialRow, now: datetime) -> str:
+    if row.revoked_at is not None:
+        return "revoked"
+    return "expired" if row.expires_at <= now else "active"
+
+
+def cert_credential_json(row: store.CertCredentialRow, now: datetime) -> dict[str, Any]:
+    """Metadata only: nothing here is secret, but the id (not the value) names the entry in consoles, logs and audit."""
+    return {
+        "id": api_keys.lookup_text(row.id), "consumer": row.consumer, "match_kind": row.match_kind, "match_value": row.match_value,
+        "state": cert_credential_state(row, now), "description": row.description, "created_by": row.created_by,
+        "created_at": utc_iso(row.created_at), "expires_at": utc_iso(row.expires_at),
+        "revoked_at": utc_iso(row.revoked_at) if row.revoked_at else None,
+        "replaced_by": api_keys.lookup_text(row.replaced_by) if row.replaced_by else None,
+    }
+
+
+def cert_revocation_json(row: store.CertRevocationRow) -> dict[str, Any]:
+    return {"kind": row.kind, "value": row.value, "until": utc_iso(row.until), "created_by": row.created_by, "created_at": utc_iso(row.created_at)}
+
+
 def _once(body: dict[str, Any], key: str, *, status_code: int = 201) -> JSONResponse:
     return JSONResponse({**body, "key": key}, status_code=status_code, headers={"Cache-Control": "no-store"})
 
@@ -161,6 +246,13 @@ async def _live(conn: Connection, set_id: UUID, key_set: str, *, lock: bool = Fa
     row = await store.get_key_set(conn, set_id, key_set, lock=lock)
     if row is None:
         raise _no_key_set()
+    return row
+
+
+def _require_kind(row: store.KeySetRow, kind: str) -> store.KeySetRow:
+    if row.kind != kind:
+        wanted = "a client certificate" if kind == store.KIND_CLIENT_CERT else "an API key"
+        raise Problem(409, "key_set_kind_mismatch", f"This endpoint is for {wanted} key set; the key set is of kind {row.kind}.")
     return row
 
 
@@ -217,8 +309,9 @@ async def create_key_set(request: Request, access: SetAccess = Depends(set_acces
     services = get_services(request)
     entry = access.audit_entry(request, "key_set.create")
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         body = await read_json(request, KeySetBody)
+        # A client certificate set holds no secret and no verifier key, so it needs no key-encryption key either.
+        key_wrap = _key_wrap(request) if body.kind == store.KIND_API_KEY else None
         entry.details["key_set"] = body.id
         set_id = access.deployment_set.id
         try:
@@ -228,9 +321,10 @@ async def create_key_set(request: Request, access: SetAccess = Depends(set_acces
                 await _lock_set(conn, set_id)
                 if await store.count_key_sets(conn, set_id) >= store.MAX_KEY_SETS_PER_SET:
                     raise Problem(409, "key_set_limit", "The set already holds the most key sets it may.")
-                row = await store.create_key_set(conn, set_id, body.id, body.max_lifetime_days, access.caller.subject)
-                await store.add_verifier_key(conn, set_id, body.id, 1, key_wrap.seal(api_keys.generate_verifier_key(), aad=api_keys.verifier_key_aad(set_id, body.id, 1)))
-                entry.details["credential_generation"] = row.generation  # generation 1 is the set with its first verifier key
+                row = await store.create_key_set(conn, set_id, body.id, body.max_lifetime_days, access.caller.subject, body.kind)
+                if key_wrap is not None:
+                    await store.add_verifier_key(conn, set_id, body.id, 1, key_wrap.seal(api_keys.generate_verifier_key(), aad=api_keys.verifier_key_aad(set_id, body.id, 1)))
+                entry.details["credential_generation"] = row.generation  # generation 1 is the set (with its first verifier key, for keys)
                 await write(conn, entry, "ok")
         except psycopg.errors.UniqueViolation:
             raise Problem(409, "key_set_exists", "A key set with this id exists, or existed, in the set.") from None
@@ -400,7 +494,7 @@ async def delete_consumer(
 async def list_credentials(request: Request, key_set: str, access: SetAccess = Depends(set_access("viewer"))) -> JSONResponse:
     now = datetime.now(UTC)
     async with get_services(request).db.connection() as conn, conn.transaction():
-        await _live(conn, access.deployment_set.id, key_set)
+        _require_kind(await _live(conn, access.deployment_set.id, key_set), store.KIND_API_KEY)
         rows = await store.list_credentials(conn, access.deployment_set.id, key_set)
     return JSONResponse({"credentials": [credential_json(r, now) for r in rows]})
 
@@ -415,6 +509,19 @@ async def _newest_key(conn: Connection, key_wrap: FileKeyWrap, set_id: UUID, key
         return newest.vk_version, key_wrap.open(newest.sealed, aad=api_keys.verifier_key_aad(set_id, key_set, newest.vk_version))
     except KeyWrapError:  # the key-encryption key of this verifier key is not configured, or the row does not open
         raise Problem(503, "secrets_unavailable", "The verifier key cannot be opened.") from None
+
+
+MAX_REVOCATION_DAYS = 1_830  # the longest any key set may have (spec 4.4)
+
+
+def _until_ok(until: datetime, now: datetime) -> datetime:
+    """A revocation of a certificate must not lapse while the certificate is valid, and the certificate's `notAfter` can
+    be later than the key set's `max_lifetime_days`: only the absolute maximum bounds it."""
+    if until < now + MIN_LIFETIME or until > now + timedelta(days=MAX_REVOCATION_DAYS):
+        raise Problem(422, "request_invalid", "The request body is not valid.",
+                      errors=[{"code": "until_range", "pointer": "/until",
+                               "message": f"until must be between 1 minute and {MAX_REVOCATION_DAYS} days ahead"}])
+    return until.astimezone(UTC)
 
 
 def _lifetime_ok(expires_at: datetime, key_set: store.KeySetRow, now: datetime) -> datetime:
@@ -448,13 +555,13 @@ async def create_credential(request: Request, key_set: str, access: SetAccess = 
     services = get_services(request)
     entry = _entry(request, access, "credential.create", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         body = await read_json(request, CredentialBody)
         entry.details["consumer_id"] = body.consumer
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
-            row_set = await _live(conn, set_id, key_set, lock=True)
+            row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)  # after the kind: a certificate set is a 409 whatever the secrets
             expires_at = _lifetime_ok(body.expires_at, row_set, now)
             consumer = await _consumer(conn, set_id, key_set, body.consumer, lock=True)
             if await store.active_count(conn, set_id, key_set, consumer.id) >= store.MAX_ACTIVE_PER_CONSUMER:
@@ -474,14 +581,14 @@ async def rotate_credential(
     services = get_services(request)
     entry = _entry(request, access, "credential.rotate", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         body = await read_json(request, RotateBody)
         old_id = _lookup(credential_id)
         entry.details.update(credential_id=credential_id, overlap_seconds=body.overlap_seconds)
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
-            row_set = await _live(conn, set_id, key_set, lock=True)
+            row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)
             old = await store.get_credential(conn, set_id, key_set, old_id)
             if old is None:
                 raise Problem(404, "credential_not_found", "No such credential.")
@@ -515,7 +622,7 @@ async def revoke_credential(
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
-            await _live(conn, set_id, key_set, lock=True)
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
             row = await store.get_credential(conn, set_id, key_set, lookup_id)
             if row is None:
                 raise Problem(404, "credential_not_found", "No such credential.")
@@ -528,6 +635,154 @@ async def revoke_credential(
     return JSONResponse(credential_json(row, now))
 
 
+# ---- certificate matches and revocations -----------------------------------------------------------------------
+
+
+def _note_hash(entry: Any, value: str) -> None:
+    """A hash is named in the audit trail by its first characters only; a URI or DNS name is not written there at all."""
+    entry.details["hash_prefix"] = value[:HASH_PREFIX]
+
+
+@router.get("/deployment-sets/{set_id}/key-sets/{key_set}/cert-credentials")
+async def list_cert_credentials(request: Request, key_set: str, access: SetAccess = Depends(set_access("viewer"))) -> JSONResponse:
+    now = datetime.now(UTC)
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        _require_kind(await _live(conn, access.deployment_set.id, key_set), store.KIND_CLIENT_CERT)
+        rows = await store.list_cert_credentials(conn, access.deployment_set.id, key_set)
+    return JSONResponse({"cert_credentials": [cert_credential_json(r, now) for r in rows]}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/deployment-sets/{set_id}/key-sets/{key_set}/cert-credentials")
+async def create_cert_credential(
+    request: Request, key_set: str, access: SetAccess = Depends(set_access("publisher", "cert_credential.create"))
+) -> JSONResponse:
+    services = get_services(request)
+    entry = _entry(request, access, "cert_credential.create", key_set)
+    async with audited(services.db, entry):
+        body = await read_json(request, CertCredentialBody)
+        entry.details["match_kind"] = body.match_kind
+        _note_consumer(entry, body.consumer)
+        _check_match(body.match_kind, body.match_value)
+        if body.match_kind == "spki_sha256":
+            _note_hash(entry, body.match_value)  # only a value that is a hash: a refused one is never written down
+        set_id = access.deployment_set.id
+        now = datetime.now(UTC)
+        async with services.db.connection() as conn, conn.transaction():
+            row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_CLIENT_CERT)
+            expires_at = _lifetime_ok(body.expires_at, row_set, now)
+            consumer = await _consumer(conn, set_id, key_set, body.consumer, lock=True)
+            if await store.active_count(conn, set_id, key_set, consumer.id) >= store.MAX_ACTIVE_PER_CONSUMER:
+                raise Problem(409, "credential_limit", "The consumer already holds the most active credentials it may.")
+            cert_id = secrets.token_bytes(10)
+            try:
+                row = await store.insert_cert_credential(
+                    conn, set_id, key_set, cert_id, consumer.id, body.match_kind, body.match_value, body.description, access.caller.subject, expires_at
+                )
+            except psycopg.errors.CheckViolation as error:
+                raise _cap_problem(error) from None
+            await _check_size(conn, set_id, key_set)
+            text = api_keys.lookup_text(cert_id)
+            entry.details.update(credential_id=text, expires_at=utc_iso(expires_at))
+            entry.details["credential_generation"] = await store.commit_change(conn, set_id, key_set, [("upsert_cert_credential", text)])
+            await write(conn, entry, "ok")
+    return JSONResponse(cert_credential_json(row, now), status_code=201, headers={"Cache-Control": "no-store"})
+
+
+def _cap_problem(error: psycopg.errors.CheckViolation) -> Exception:
+    """The cap triggers of the certificate tables raise `credential_set_full` and `credential_limit`; anything else is a bug."""
+    if "credential_set_full" in str(error):
+        return Problem(409, "credential_set_full", "The key set already holds the most credentials and revocations it may.")
+    if "credential_limit" in str(error):
+        return Problem(409, "credential_limit", "The consumer already holds the most active credentials it may.")
+    return error
+
+
+@router.post("/deployment-sets/{set_id}/key-sets/{key_set}/cert-credentials/{credential_id}/revoke")
+async def revoke_cert_credential(
+    request: Request, key_set: str, credential_id: str, access: SetAccess = Depends(set_access("publisher", "cert_credential.revoke"))
+) -> JSONResponse:
+    services = get_services(request)
+    entry = _entry(request, access, "cert_credential.revoke", key_set)
+    async with audited(services.db, entry):
+        cert_id = _cert_id(credential_id)
+        entry.details["credential_id"] = credential_id
+        set_id = access.deployment_set.id
+        now = datetime.now(UTC)
+        async with services.db.connection() as conn, conn.transaction():
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_CLIENT_CERT)
+            row = await store.get_cert_credential(conn, set_id, key_set, cert_id)
+            if row is None:
+                raise Problem(404, "credential_not_found", "No such certificate credential.")
+            entry.details["match_kind"] = row.match_kind
+            _note_consumer(entry, row.consumer)
+            if row.match_kind == "spki_sha256":
+                _note_hash(entry, row.match_value)
+            if row.revoked_at is None:  # idempotent: a second revoke changes nothing and takes no generation
+                await store.revoke_cert_credential(conn, set_id, key_set, cert_id, access.caller.subject)
+                entry.details["credential_generation"] = await store.commit_change(conn, set_id, key_set, [("cert_revoke", credential_id)])
+                row = await store.get_cert_credential(conn, set_id, key_set, cert_id)
+                assert row is not None
+            await write(conn, entry, "ok")
+    return JSONResponse(cert_credential_json(row, now), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/deployment-sets/{set_id}/key-sets/{key_set}/cert-revocations")
+async def list_cert_revocations(request: Request, key_set: str, access: SetAccess = Depends(set_access("viewer"))) -> JSONResponse:
+    async with get_services(request).db.connection() as conn, conn.transaction():
+        _require_kind(await _live(conn, access.deployment_set.id, key_set), store.KIND_CLIENT_CERT)
+        rows = await store.list_cert_revocations(conn, access.deployment_set.id, key_set)
+    return JSONResponse({"cert_revocations": [cert_revocation_json(r) for r in rows]}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/deployment-sets/{set_id}/key-sets/{key_set}/cert-revocations")
+async def create_cert_revocation(
+    request: Request, key_set: str, access: SetAccess = Depends(set_access("publisher", "cert_revocation.create"))
+) -> JSONResponse:
+    """Revokes a certificate or a key by its hash, registered or not: what to do when a leaf leaks. `until` is when the
+    revocation stops mattering: the certificate's `notAfter` (or later) for `cert_sha256`; for `spki_sha256` the time
+    after which no certificate of that key can still be accepted, which the operator chooses. It is bound as an entry's
+    expiry is (at least a minute ahead), at most 1,830 days ahead, whatever the key set's `max_lifetime_days`. Revoking again is idempotent and can only make
+    the revocation last longer."""
+    services = get_services(request)
+    entry = _entry(request, access, "cert_revocation.create", key_set)
+    async with audited(services.db, entry):
+        body = await read_json(request, CertRevocationBody)
+        entry.details["revocation_kind"] = body.kind
+        if _is_hash(body.value):
+            _note_hash(entry, body.value)
+        else:
+            raise Problem(422, "request_invalid", "The request body is not valid.",
+                          errors=[{"code": "value_invalid", "pointer": "/value", "message": "value must be 64 lower-case hexadecimal characters"}])
+        set_id = access.deployment_set.id
+        now = datetime.now(UTC)
+        async with services.db.connection() as conn, conn.transaction():
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_CLIENT_CERT)
+            until = _until_ok(body.until, now)
+            existing = await store.get_cert_revocation(conn, set_id, key_set, body.kind, body.value)
+            created = existing is None
+            if existing is None:
+                try:
+                    row = await store.insert_cert_revocation(conn, set_id, key_set, body.kind, body.value, until, access.caller.subject)
+                except psycopg.errors.CheckViolation as error:
+                    raise _cap_problem(error) from None
+                changed = True
+            elif until > existing.until:
+                try:
+                    row = await store.extend_cert_revocation(conn, set_id, key_set, body.kind, body.value, until)
+                except psycopg.errors.CheckViolation as error:  # a lapsed revocation brought back into a full set
+                    raise _cap_problem(error) from None
+                changed = True
+            else:
+                row, changed = existing, False  # idempotent: nothing changes and no generation is taken
+            if changed:
+                await _check_size(conn, set_id, key_set)
+                prefix = "cert" if body.kind == "cert_sha256" else "spki"
+                entry.details["credential_generation"] = await store.commit_change(conn, set_id, key_set, [("cert_revoke", f"{prefix}:{body.value}")])
+            entry.details["expires_at"] = utc_iso(row.until)
+            await write(conn, entry, "ok")
+    return JSONResponse(cert_revocation_json(row), status_code=201 if created else 200, headers={"Cache-Control": "no-store"})
+
+
 # ---- verifier keys -----------------------------------------------------------------------------------------------
 
 
@@ -538,10 +793,10 @@ async def rotate_verifier_key(
     services = get_services(request)
     entry = _entry(request, access, "verifier_key.rotate", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         set_id = access.deployment_set.id
         async with services.db.connection() as conn, conn.transaction():
-            await _live(conn, set_id, key_set, lock=True)
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)
             keys = await store.verifier_keys(conn, set_id, key_set)
             if sum(1 for k in keys if k.retired_at is None) >= store.MAX_KEY_VERSIONS:
                 raise Problem(409, "verifier_key_limit", "The key set already holds the most verifier key versions it may.")
@@ -567,7 +822,7 @@ async def retire_verifier_key(
         number = int(vk_version)
         set_id = access.deployment_set.id
         async with services.db.connection() as conn, conn.transaction():
-            await _live(conn, set_id, key_set, lock=True)
+            _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
             keys = await store.verifier_keys(conn, set_id, key_set)
             target = next((k for k in keys if k.vk_version == number), None)
             if target is None:

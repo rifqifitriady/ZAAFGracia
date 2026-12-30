@@ -135,9 +135,26 @@ message Heartbeat {
 enum CredentialKind {
   CREDENTIAL_KIND_UNSPECIFIED = 0;
   CREDENTIAL_KIND_API_KEY = 1;
-  // Reserved for client certificates: a node NACKs it with
-  // CREDENTIAL_SET_INVALID until they can be distributed as a set.
+  // A set of client certificates: entries name a SAN or a key hash instead of
+  // carrying a verifier, and there are no verifier keys. A node that does not
+  // know the kind NACKs it with CREDENTIAL_SET_INVALID.
   CREDENTIAL_KIND_CLIENT_CERT = 2;
+}
+
+// What a client-certificate entry matches. A message of another kind never
+// sets it.
+enum CertMatchKind {
+  CERT_MATCH_UNSPECIFIED = 0;
+  CERT_MATCH_SAN_URI = 1;
+  CERT_MATCH_SAN_DNS = 2;
+  CERT_MATCH_SPKI_SHA256 = 3;
+}
+
+// What a revoked certificate fingerprint names.
+enum CertRevokedKind {
+  CERT_REVOKED_UNSPECIFIED = 0;
+  CERT_REVOKED_CERT_SHA256 = 1;
+  CERT_REVOKED_SPKI_SHA256 = 2;
 }
 
 message CredentialState {
@@ -156,6 +173,11 @@ message CredentialConsumer {
 
 // An API key's verifier. `mac` is HMAC-SHA-256 under verifier key
 // `vk_version`; the key itself is never in this message.
+//
+// In a set of kind CLIENT_CERT the same message carries a certificate match:
+// `lookup_id` is the 10-byte id of the entry (so a delta can remove it),
+// `match_kind` and `match_value` say what it matches, and `vk_version` and
+// `mac` stay empty.
 message CredentialEntry {
   // 10 raw bytes.
   bytes lookup_id = 1;
@@ -167,12 +189,28 @@ message CredentialEntry {
   int64 expires_at_unix = 5;
   // The consumer's id (a delta only: indexes shift when consumers change).
   string consumer_id = 6;
+  // Client certificates only. Not CERT_MATCH_UNSPECIFIED there.
+  CertMatchKind match_kind = 7;
+  // UTF-8 for a URI or DNS name, 32 raw bytes for a key hash.
+  bytes match_value = 8;
 }
 
+// A revoked credential: by `lookup_id` (an API key or a registered
+// client-certificate entry), or, in a client-certificate set only, by the
+// fingerprint of a certificate nobody registered (`revoked_kind` and
+// `revoked_value`, 32 raw bytes, with `lookup_id` empty).
 message CredentialRevoked {
   bytes lookup_id = 1;
-  // The original expiry of the revoked credential.
+  // When the revocation stops mattering. For an API key, a registered entry
+  // or a certificate fingerprint (`CERT_REVOKED_CERT_SHA256`), the original
+  // expiry of that credential or the `not_after` of that certificate. For a
+  // key hash (`CERT_REVOKED_SPKI_SHA256`) it is the time after which no
+  // certificate of that key can still be accepted, which no single
+  // certificate's `not_after` decides: the operator chooses it, and a
+  // certificate of the key renewed past it is no longer refused.
   int64 until_unix = 2;
+  CertRevokedKind revoked_kind = 3;
+  bytes revoked_value = 4;
 }
 
 // Sensitive: the key is held in memory only. The generated Debug is skipped

@@ -385,3 +385,568 @@ fn a_route_that_binds_a_certificate_policy_and_receives_no_evidence_is_refused()
     );
     assert_eq!(found.identity, None);
 }
+
+// ---- A policy that names a key set -------------------------------------------------------------
+
+mod dynamic {
+    use super::*;
+    use gateway_config::{CredentialSetDecl, CredentialSetKind, WhenStale};
+    use gateway_policy::credential_set::{
+        CertEntry, ConsumerRecord, Denied, FullSet, MatchKind, SetData,
+    };
+    use gateway_policy::registry::{CredentialRegistry, Fence};
+
+    fn hex32(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, pair) in text.as_bytes().chunks(2).enumerate() {
+            out[i] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        out
+    }
+
+    fn dynamic_policies() -> Vec<Policy> {
+        serde_json::from_value(json!([
+            {"id": "mtls", "kind": "client_cert", "credential_set": "partner-certs"},
+            {"id": "authz", "kind": "authorization", "require": {"scopes_any": ["orders:read"]}},
+            {"id": "other", "kind": "jwt", "algorithm": "RS256", "issuer": "https://i.example.test",
+             "audience": "a", "jwks_url": "https://i.example.test/jwks", "refresh_seconds": 300,
+             "max_stale_seconds": 900, "clock_skew_seconds": 30},
+            {"id": "key", "kind": "api_key", "credential_set": "partner-keys",
+             "allow_any_authenticated": true}
+        ]))
+        .expect("policies")
+    }
+
+    fn decl(id: &str, kind: CredentialSetKind, accept_last_known: bool) -> CredentialSetDecl {
+        CredentialSetDecl {
+            id: id.into(),
+            kind,
+            max_stale_seconds: Some(120),
+            when_stale: accept_last_known.then_some(WhenStale::AcceptLastKnown),
+            stale_grace_seconds: Some(60),
+        }
+    }
+
+    fn set_data(expires_at: i64) -> SetData {
+        let mut data = SetData::client_cert();
+        data.consumers.insert(
+            Arc::from("orders"),
+            ConsumerRecord::new("orders", "acme", vec!["orders:read".into()], vec![]),
+        );
+        let by_key = CertEntry::new(
+            [1; 10],
+            MatchKind::SpkiSha256,
+            hex32(KEY).to_vec(),
+            Arc::from("orders"),
+            expires_at,
+        )
+        .unwrap();
+        data.certs.insert(by_key.id, by_key);
+        data
+    }
+
+    fn install(registry: &CredentialRegistry, data: SetData, at: Instant) {
+        registry
+            .channel("partner-certs")
+            .apply_full(
+                FullSet {
+                    epoch: 1,
+                    generation: 1,
+                    issued_at: NOW as i64,
+                    content_sha256: data.digest(),
+                    data,
+                },
+                &mut |_: &Fence| true,
+                at,
+            )
+            .unwrap();
+    }
+
+    fn policy_set(registry: &CredentialRegistry, accept_last_known: bool) -> PolicySet {
+        PolicySet::carry_over_in(&dynamic_policies(), None, registry)
+            .0
+            .with_credential_sets(
+                &[
+                    decl(
+                        "partner-certs",
+                        CredentialSetKind::ClientCert,
+                        accept_last_known,
+                    ),
+                    decl("partner-keys", CredentialSetKind::ApiKey, false),
+                ],
+                registry,
+            )
+    }
+
+    fn at(t: Instant, offset: u64) -> Now {
+        Now {
+            monotonic: t + Duration::from_secs(offset),
+            wall: UNIX_EPOCH + Duration::from_secs(NOW),
+        }
+    }
+
+    fn decide(
+        set: &PolicySet,
+        ids: &[&str],
+        evidence: Option<&ClientCertEvidence>,
+        now: Now,
+    ) -> gateway_policy::Evaluation {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        set.decide(
+            &ids,
+            RequestFacts {
+                authorization: &[],
+                client_ip: None,
+                client_cert: evidence,
+            },
+            now,
+        )
+    }
+
+    #[test]
+    fn the_dynamic_and_the_static_form_give_the_same_identity() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let dynamic = policy_set(&registry, false);
+        let statics = PolicySet::new(&policies());
+        let evidence = cert(NOW + 60);
+        let from_set = decide(&dynamic, &["mtls"], Some(&evidence), at(t, 1));
+        let from_rows = run(&statics, &["mtls"], Some(&evidence), &[]);
+        let (a, b) = (
+            from_set.identity.expect("dynamic identity"),
+            from_rows.identity.expect("static identity"),
+        );
+        assert_eq!((from_set.rejection, from_rows.rejection), (None, None));
+        assert_eq!(a.method, AuthMethod::ClientCert);
+        assert_eq!(a.consumer.as_deref(), Some("client_cert:orders"));
+        assert_eq!(a.consumer, b.consumer);
+        assert_eq!(a.subject, b.subject);
+        assert_eq!(a.credential_id, b.credential_id);
+        // The consumer's data comes from the set.
+        assert_eq!(&*a.tenant, "acme");
+        assert_eq!(&a.scopes[..], ["orders:read"]);
+    }
+
+    #[test]
+    fn a_dynamic_set_before_the_first_full_set_is_503_credentials_unavailable() {
+        let registry = CredentialRegistry::new();
+        let set = policy_set(&registry, false);
+        let evidence = cert(NOW + 60);
+        let t = Instant::now();
+        for presented in [Some(&evidence), None] {
+            let refused = decide(&set, &["mtls"], presented, at(t, 0))
+                .rejection
+                .expect("refused");
+            assert_eq!(refused, Rejection::CredentialsUnavailable);
+            assert_eq!(
+                (refused.status(), refused.code()),
+                (503, "credentials_unavailable")
+            );
+            assert_eq!(refused.auth_reason(), Some("unavailable"));
+        }
+    }
+
+    #[test]
+    fn a_dynamic_set_that_is_stale_is_503_credentials_stale() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, false);
+        let evidence = cert(NOW + 60);
+        // Fresh for 120 s: still served at 120, stale after.
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&evidence), at(t, 120)).rejection,
+            None
+        );
+        for presented in [Some(&evidence), None] {
+            let refused = decide(&set, &["mtls"], presented, at(t, 121))
+                .rejection
+                .expect("refused");
+            assert_eq!(refused, Rejection::CredentialsStale);
+            assert_eq!(
+                (refused.status(), refused.code()),
+                (503, "credentials_stale")
+            );
+            assert_eq!(refused.auth_reason(), Some("stale_set"));
+        }
+    }
+
+    #[test]
+    fn a_certificate_is_never_an_identity_while_the_set_is_stale() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, false);
+        let evidence = cert(NOW + 60);
+        // The row matches, and the 503 still wins; so it does over an expired
+        // or an unmapped certificate, which the set could not have judged.
+        let stale = decide(&set, &["mtls", "authz"], Some(&evidence), at(t, 500));
+        assert_eq!(stale.rejection, Some(Rejection::CredentialsStale));
+        assert_eq!(stale.identity, None);
+        let expired = cert(NOW);
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&expired), at(t, 500)).rejection,
+            Some(Rejection::CredentialsStale)
+        );
+        // A certificate the handshake itself refused does not need the set.
+        let untrusted = ClientCertEvidence::Refused(ClientCertReason::Untrusted);
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&untrusted), at(t, 500)).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Untrusted))
+        );
+    }
+
+    /// A certificate the listener refused is refused for its own reason, a 401,
+    /// whatever the set; the 503 is for a request with no certificate or one
+    /// that passed the handshake.
+    #[test]
+    fn a_certificate_the_listener_refused_is_a_401_beside_a_pending_or_stale_set() {
+        let t = Instant::now();
+        for stale in [false, true] {
+            let registry = CredentialRegistry::new();
+            if stale {
+                install(&registry, set_data(NOW as i64 + 600), t);
+            }
+            let set = policy_set(&registry, false);
+            let now = at(t, if stale { 500 } else { 0 });
+            for reason in [ClientCertReason::Untrusted, ClientCertReason::Malformed] {
+                let refused = decide(
+                    &set,
+                    &["mtls"],
+                    Some(&ClientCertEvidence::Refused(reason)),
+                    now,
+                )
+                .rejection
+                .expect("refused");
+                assert_eq!(refused, Rejection::ClientCert(reason), "stale={stale}");
+                assert_eq!(refused.status(), 401);
+            }
+            // One that passed the handshake and one that is absent: 503.
+            for presented in [Some(&cert(NOW + 60)), None] {
+                let refused = decide(&set, &["mtls"], presented, now)
+                    .rejection
+                    .expect("refused");
+                assert_eq!(refused.status(), 503, "stale={stale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clock_before_the_epoch_never_makes_a_certificate_valid() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, false);
+        let mut now = at(t, 1);
+        now.wall = UNIX_EPOCH - Duration::from_secs(5);
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&cert(NOW + 60)), now).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Expired))
+        );
+    }
+
+    #[test]
+    fn a_stale_set_accepted_under_accept_last_known_serves_and_is_counted() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, true);
+        let evidence = cert(NOW + 60);
+        let served = decide(&set, &["mtls"], Some(&evidence), at(t, 150));
+        assert_eq!(served.rejection, None);
+        assert!(served.identity.is_some());
+        assert_eq!(registry.channel("partner-certs").stale_accepts(), 1);
+        // After the grace the 503 is back.
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&evidence), at(t, 181)).rejection,
+            Some(Rejection::CredentialsStale)
+        );
+    }
+
+    #[test]
+    fn a_fresh_set_gives_the_reasons_of_the_certificate_not_a_503() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        let mut data = set_data(NOW as i64 + 600);
+        data.denied
+            .insert(Denied::cert(hex32(CERT)), NOW as i64 + 900);
+        install(&registry, data, t);
+        let set = policy_set(&registry, false);
+        // No certificate on a fresh set: `missing`, with no challenge.
+        let missing = decide(&set, &["mtls"], None, at(t, 1))
+            .rejection
+            .expect("refused");
+        assert_eq!(missing, Rejection::ClientCert(ClientCertReason::Missing));
+        assert!(missing.headers().is_empty());
+        // The deny list wins over the row that matches.
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&cert(NOW + 60)), at(t, 1)).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Revoked))
+        );
+        // Expiry is checked before the deny list, the entry's own end after.
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&cert(NOW)), at(t, 1)).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Expired))
+        );
+        let other_key = ClientCertEvidence::Verified(ClientCertInfo {
+            cert_sha256: "e".repeat(64),
+            spki_sha256: "f".repeat(64),
+            san_uris: Vec::new(),
+            san_dns: Vec::new(),
+            not_after_unix: NOW as i64 + 60,
+            trust: TrustStamp {
+                verified_under: 3,
+                current: Arc::new(AtomicU64::new(3)),
+            },
+        });
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&other_key), at(t, 1)).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Unmapped))
+        );
+        // A certificate whose entry ended: unmapped, not expired. The entry is
+        // live at NOW and over 40 seconds later, while the certificate itself
+        // still has an hour.
+        let registry = CredentialRegistry::new();
+        install(&registry, set_data(NOW as i64 + 30), t);
+        let set = policy_set(&registry, false);
+        let late = decide(&set, &["mtls"], Some(&cert(NOW + 3_600)), at(t, 1));
+        assert_eq!(late.rejection, None, "the entry is live at NOW");
+        let after_entry = Now {
+            monotonic: t + Duration::from_secs(1),
+            wall: UNIX_EPOCH + Duration::from_secs(NOW + 40),
+        };
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&cert(NOW + 3_600)), after_entry).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Unmapped))
+        );
+    }
+
+    fn info(change: impl FnOnce(&mut ClientCertInfo)) -> ClientCertEvidence {
+        let ClientCertEvidence::Verified(mut info) = cert(NOW + 60) else {
+            unreachable!()
+        };
+        change(&mut info);
+        ClientCertEvidence::Verified(info)
+    }
+
+    /// The checks the set form runs before it looks at the set's rows, in the
+    /// order of the static form: trust, then the SAN bound, then expiry, then
+    /// the hashes. Each is refused on a fresh set, and the earlier one wins.
+    #[test]
+    fn the_dynamic_form_checks_trust_the_san_bound_and_the_hashes_before_the_rows() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, false);
+        let refused = |evidence: &ClientCertEvidence| {
+            decide(&set, &["mtls"], Some(evidence), at(t, 1)).rejection
+        };
+        let reason = |reason| Some(Rejection::ClientCert(reason));
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| format!("spiffe://acme/{i}"))
+                .collect::<Vec<_>>()
+        };
+        let too_many = many(gateway_policy::MAX_SANS + 1);
+
+        // A certificate verified under a bundle that was replaced since, whose
+        // row would match.
+        let stale_stamp = info(|i| {
+            i.trust = TrustStamp {
+                verified_under: 3,
+                current: Arc::new(AtomicU64::new(4)),
+            };
+        });
+        assert_eq!(refused(&stale_stamp), reason(ClientCertReason::Untrusted));
+        // Trust comes before the SAN bound, expiry and the hashes.
+        let stale_and_more = info(|i| {
+            i.trust = TrustStamp {
+                verified_under: 3,
+                current: Arc::new(AtomicU64::new(4)),
+            };
+            i.san_uris = too_many.clone();
+            i.not_after_unix = NOW as i64;
+            i.cert_sha256 = "not hex".into();
+        });
+        assert_eq!(
+            refused(&stale_and_more),
+            reason(ClientCertReason::Untrusted)
+        );
+
+        // The SAN bound: at the limit the certificate is read, one over it is
+        // malformed, and that comes before expiry.
+        let at_limit = info(|i| i.san_uris = many(gateway_policy::MAX_SANS));
+        assert_eq!(refused(&at_limit), None);
+        let over_limit = info(|i| i.san_uris = too_many.clone());
+        assert_eq!(refused(&over_limit), reason(ClientCertReason::Malformed));
+        let over_and_expired = info(|i| {
+            i.san_dns = (0..=gateway_policy::MAX_SANS)
+                .map(|n| format!("h{n}.example.test"))
+                .collect();
+            i.not_after_unix = NOW as i64;
+        });
+        assert_eq!(
+            refused(&over_and_expired),
+            reason(ClientCertReason::Malformed)
+        );
+
+        // A hash that is not 32 bytes of hex cannot be looked up in the deny
+        // list or the set: malformed, never a match.
+        for bad in ["not hex", &"a".repeat(62), &"a".repeat(66), &"g".repeat(64)] {
+            let bad_cert = info(|i| i.cert_sha256 = bad.to_string());
+            assert_eq!(
+                refused(&bad_cert),
+                reason(ClientCertReason::Malformed),
+                "{bad}"
+            );
+            let bad_key = info(|i| i.spki_sha256 = bad.to_string());
+            assert_eq!(
+                refused(&bad_key),
+                reason(ClientCertReason::Malformed),
+                "{bad}"
+            );
+        }
+        // Expiry still comes before the hashes.
+        let expired_and_bad = info(|i| {
+            i.not_after_unix = NOW as i64;
+            i.cert_sha256 = "not hex".into();
+        });
+        assert_eq!(refused(&expired_and_bad), reason(ClientCertReason::Expired));
+    }
+
+    fn install_keys(registry: &CredentialRegistry, at: Instant) {
+        let data = gateway_policy::credential_set::SetData::default();
+        registry
+            .channel("partner-keys")
+            .apply_full(
+                FullSet {
+                    epoch: 1,
+                    generation: 1,
+                    issued_at: NOW as i64,
+                    content_sha256: data.digest(),
+                    data,
+                },
+                &mut |_: &Fence| true,
+                at,
+            )
+            .unwrap();
+    }
+
+    /// The headers a client actually gets for this route: the key policy's
+    /// own challenge, naming its header, and nothing for the certificate.
+    fn assert_challenged_with_the_key_header(set: &PolicySet, order: &[&str], refused: Rejection) {
+        let ids: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            set.response_headers(&ids, refused),
+            vec![(
+                "www-authenticate",
+                "ApiKey header=\"x-api-key\"".to_string()
+            )],
+            "{order:?}"
+        );
+    }
+
+    #[test]
+    fn a_usable_key_set_keeps_a_missing_credential_a_401_beside_a_certificate_set_that_cannot_answer()
+     {
+        let t = Instant::now();
+        for stale in [false, true] {
+            let registry = CredentialRegistry::new();
+            // Pending: the certificate set never arrives. Stale: it arrived
+            // and the key set arrived later, so only the first has lapsed.
+            if stale {
+                install(&registry, set_data(NOW as i64 + 600), t);
+            }
+            install_keys(
+                &registry,
+                t + Duration::from_secs(if stale { 450 } else { 0 }),
+            );
+            let set = policy_set(&registry, false);
+            let now = at(t, if stale { 500 } else { 0 });
+            for order in [["key", "mtls"], ["mtls", "key"]] {
+                let refused = decide(&set, &order, None, now).rejection.expect("refused");
+                assert_eq!(refused, Rejection::MissingToken, "{order:?} stale={stale}");
+                assert_eq!(refused.status(), 401);
+                assert_challenged_with_the_key_header(&set, &order, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_usable_certificate_set_keeps_a_missing_credential_a_401_beside_a_key_set_that_cannot_answer()
+     {
+        let t = Instant::now();
+        for stale in [false, true] {
+            let registry = CredentialRegistry::new();
+            // Pending: the key set never arrives. Stale: it arrived long
+            // before the certificate set.
+            if stale {
+                install_keys(&registry, t);
+                install(
+                    &registry,
+                    set_data(NOW as i64 + 600),
+                    t + Duration::from_secs(450),
+                );
+            } else {
+                install(&registry, set_data(NOW as i64 + 600), t);
+            }
+            let set = policy_set(&registry, false);
+            let now = at(t, if stale { 500 } else { 0 });
+            for order in [["key", "mtls"], ["mtls", "key"]] {
+                let refused = decide(&set, &order, None, now).rejection.expect("refused");
+                assert_eq!(refused, Rejection::MissingToken, "{order:?} stale={stale}");
+                assert_eq!(refused.status(), 401);
+                assert_challenged_with_the_key_header(&set, &order, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_route_whose_every_key_set_has_lapsed_is_a_503_with_nothing_presented() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        install_keys(&registry, t);
+        let set = policy_set(&registry, false);
+        for order in [["key", "mtls"], ["mtls", "key"]] {
+            assert_eq!(
+                decide(&set, &order, None, at(t, 500)).rejection,
+                Some(Rejection::CredentialsStale),
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn beside_another_authenticator_the_set_is_not_what_decides_a_missing_credential() {
+        let registry = CredentialRegistry::new();
+        let set = policy_set(&registry, false);
+        let t = Instant::now();
+        // The set has not arrived and a JWT policy is bound too: nothing
+        // presented is the JWT challenge, as before.
+        for order in [["other", "mtls"], ["mtls", "other"]] {
+            assert_eq!(
+                decide(&set, &order, None, at(t, 0)).rejection,
+                Some(Rejection::MissingToken),
+                "{order:?}"
+            );
+        }
+        // A certificate that cannot be checked is still a 503, never an
+        // identity, whatever else is bound.
+        let evidence = cert(NOW + 60);
+        assert_eq!(
+            decide(&set, &["other", "mtls"], Some(&evidence), at(t, 0)).rejection,
+            Some(Rejection::CredentialsUnavailable)
+        );
+        // Beside an API key policy whose set is missing too: 503 for both,
+        // in either order of the policies.
+        for order in [["mtls", "key"], ["key", "mtls"]] {
+            assert_eq!(
+                decide(&set, &order, None, at(t, 0)).rejection,
+                Some(Rejection::CredentialsUnavailable),
+                "{order:?}"
+            );
+        }
+    }
+}

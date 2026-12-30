@@ -76,18 +76,45 @@ impl ClientAuth {
     }
 }
 
+/// A list field whose presence matters: absent is `None`, and a present
+/// value must be a list (`null` is refused, as the schema refuses it).
+fn present_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Vec::<T>::deserialize(deserializer).map(Some)
+}
+
 /// `kind: client_cert`: maps a certificate the listener verified to a
 /// consumer. Reads the connection's certificate only.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientCertPolicy {
     pub id: String,
-    /// One to 1,000 rows. A certificate that matches no row is refused.
-    pub mappings: Vec<CertMapping>,
+    /// One to 1,000 rows, or absent when `credential_set` names the rows. A
+    /// certificate that matches no row is refused. Whether the field is
+    /// present matters: with `credential_set` it must be absent, even as `[]`.
+    #[serde(
+        default,
+        deserialize_with = "present_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mappings: Option<Vec<CertMapping>>,
+    /// A key set of kind `client_cert` that holds the rows, the consumers and
+    /// the revocations (managed mode only). Exclusive with `mappings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_set: Option<String>,
     /// Certificates that are refused even though the listener verified them
-    /// and a mapping matches. Never written when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoked: Vec<CertRevocation>,
+    /// and a mapping matches. Static form only: the revocations of a key set
+    /// live in the set, so with `credential_set` the field must be absent,
+    /// even as `[]`.
+    #[serde(
+        default,
+        deserialize_with = "present_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revoked: Option<Vec<CertRevocation>>,
     /// Says that a route may bind this policy without an `authorization`
     /// policy: any mapped certificate passes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,8 +182,9 @@ fn is_hex64(value: &str) -> bool {
 }
 
 /// A URI as a certificate carries it: a scheme, a colon, and visible ASCII
-/// only, at most 512 bytes.
-fn is_uri(value: &str) -> bool {
+/// only, at most 512 bytes. The static form and the entries of a key set use
+/// this one grammar.
+pub fn is_san_uri(value: &str) -> bool {
     let Some((scheme, rest)) = value.split_once(':') else {
         return false;
     };
@@ -173,7 +201,7 @@ fn is_uri(value: &str) -> bool {
 }
 
 /// A lower-case DNS name without a wildcard, a trailing dot or an empty label.
-fn is_dns_name(value: &str) -> bool {
+pub fn is_san_dns_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
         && value.split('.').all(|label| {
@@ -270,10 +298,36 @@ pub(crate) fn check_policy(index: usize, policy: &ClientCertPolicy) -> Vec<Probl
             ));
         }
     };
-    count(&mut out, format!("{p}/mappings"), policy.mappings.len(), 1);
-    count(&mut out, format!("{p}/revoked"), policy.revoked.len(), 0);
+    // Exactly one source of rows: the document's own, or a key set. With a
+    // key set the revocations are the set's. Presence decides, as in the
+    // schema: a `mappings` or `revoked` field is refused beside a key set
+    // even when it is `[]`.
+    let mappings: &[CertMapping] = policy.mappings.as_deref().unwrap_or_default();
+    let revoked: &[CertRevocation] = policy.revoked.as_deref().unwrap_or_default();
+    match (&policy.credential_set, policy.mappings.is_some()) {
+        (None, _) if mappings.is_empty() => out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "a client_cert policy takes exactly one of mappings and credential_set; neither is set",
+        )),
+        (Some(_), true) => out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "a client_cert policy takes exactly one of mappings and credential_set; both are set",
+        )),
+        _ => {}
+    }
+    if policy.credential_set.is_some() && policy.revoked.is_some() {
+        out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "revoked cannot be combined with credential_set: the revocations of a key set live in the set",
+        ));
+    }
+    count(&mut out, format!("{p}/mappings"), mappings.len(), 0);
+    count(&mut out, format!("{p}/revoked"), revoked.len(), 0);
     let mut seen = std::collections::HashSet::new();
-    for (i, row) in policy.mappings.iter().enumerate() {
+    for (i, row) in mappings.iter().enumerate() {
         let rp = format!("{p}/mappings/{i}");
         let fields = [
             ("san_uri", row.san_uri.as_deref()),
@@ -293,8 +347,8 @@ pub(crate) fn check_policy(index: usize, policy: &ClientCertPolicy) -> Vec<Probl
         }
         for (name, value) in &set {
             let ok = match *name {
-                "san_uri" => is_uri(value),
-                "san_dns" => is_dns_name(value),
+                "san_uri" => is_san_uri(value),
+                "san_dns" => is_san_dns_name(value),
                 _ => is_hex64(value),
             };
             if !ok {
@@ -353,7 +407,7 @@ pub(crate) fn check_policy(index: usize, policy: &ClientCertPolicy) -> Vec<Probl
         }
     }
     let mut seen = std::collections::HashSet::new();
-    for (i, row) in policy.revoked.iter().enumerate() {
+    for (i, row) in revoked.iter().enumerate() {
         let rp = format!("{p}/revoked/{i}");
         let set: Vec<(&str, &str)> = [
             ("cert_sha256", row.cert_sha256.as_deref()),
@@ -430,15 +484,15 @@ mod tests {
         assert!(is_hex64(&"a0".repeat(32)));
         assert!(!is_hex64(&"A0".repeat(32)));
         assert!(!is_hex64("abc"));
-        assert!(is_uri("spiffe://example.org/partner/acme"));
-        assert!(!is_uri("no-scheme"));
-        assert!(!is_uri("spiffe:"));
-        assert!(!is_uri("spiffe://a b"));
-        assert!(is_dns_name("partner.example.org"));
-        assert!(!is_dns_name("*.example.org"));
-        assert!(!is_dns_name("Partner.example.org"));
-        assert!(!is_dns_name("a..b"));
-        assert!(!is_dns_name("a.b."));
-        assert!(!is_dns_name("-a.b"));
+        assert!(is_san_uri("spiffe://example.org/partner/acme"));
+        assert!(!is_san_uri("no-scheme"));
+        assert!(!is_san_uri("spiffe:"));
+        assert!(!is_san_uri("spiffe://a b"));
+        assert!(is_san_dns_name("partner.example.org"));
+        assert!(!is_san_dns_name("*.example.org"));
+        assert!(!is_san_dns_name("Partner.example.org"));
+        assert!(!is_san_dns_name("a..b"));
+        assert!(!is_san_dns_name("a.b."));
+        assert!(!is_san_dns_name("-a.b"));
     }
 }

@@ -140,7 +140,7 @@ jobs:
             --ignore=tests/integration/test_rollout.py --ignore=tests/integration/test_cp_outage.py --ignore=tests/integration/test_cp_outage_30min.py \
             --ignore=tests/integration/test_secret_bootstrap.py --ignore=tests/integration/test_secret_bundle.py \
             --ignore=tests/integration/test_python_plugin_managed.py \
-            --ignore=tests/integration/test_api_key.py --ignore=tests/integration/test_credential_redaction.py
+            --ignore=tests/integration/test_api_key.py --ignore=tests/integration/test_credential_redaction.py --ignore=tests/integration/test_client_cert_managed.py
       - name: Short soak
         id: soak
         # The release call passes 600 s; the rest of the step is start-up and the report.

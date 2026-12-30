@@ -48,28 +48,42 @@ pub(crate) fn check_policies(spec: &Spec, problems: &mut Vec<Problem>) {
         .map(|s| (s.id.as_str(), s))
         .collect();
     for (i, policy) in spec.policies.iter().enumerate() {
-        let Policy::ApiKey(key) = policy else {
-            continue;
+        let (set, kind) = match policy {
+            Policy::ApiKey(key) => {
+                if let Some(header) = &key.header
+                    && let Some(why) = key_header_problem(header)
+                {
+                    problems.push(Problem::new(
+                        codes::INVALID_VALUE,
+                        format!("/spec/policies/{i}/header"),
+                        why,
+                    ));
+                }
+                (key.credential_set.as_str(), CredentialSetKind::ApiKey)
+            }
+            Policy::ClientCert(cert) => match &cert.credential_set {
+                Some(set) => (set.as_str(), CredentialSetKind::ClientCert),
+                None => continue,
+            },
+            _ => continue,
         };
-        if let Some(header) = &key.header
-            && let Some(why) = key_header_problem(header)
-        {
-            problems.push(Problem::new(
-                codes::INVALID_VALUE,
-                format!("/spec/policies/{i}/header"),
-                why,
-            ));
-        }
-        match sets.get(key.credential_set.as_str()) {
+        match sets.get(set) {
             None => problems.push(Problem::new(
                 codes::UNKNOWN_REFERENCE,
                 format!("/spec/policies/{i}/credential_set"),
                 "refers to a credential set that spec.credential_sets does not declare",
             )),
-            Some(set) if set.kind != CredentialSetKind::ApiKey => problems.push(Problem::new(
+            Some(declared) if declared.kind != kind => problems.push(Problem::new(
                 codes::UNKNOWN_REFERENCE,
                 format!("/spec/policies/{i}/credential_set"),
-                "refers to a credential set whose kind is not api_key",
+                match kind {
+                    CredentialSetKind::ApiKey => {
+                        "refers to a credential set whose kind is not api_key"
+                    }
+                    CredentialSetKind::ClientCert => {
+                        "refers to a credential set whose kind is not client_cert"
+                    }
+                },
             )),
             Some(_) => {}
         }

@@ -1,5 +1,6 @@
-"""Key sets, verifier keys, consumers and credentials (E2 spec 10.2). Values are verifiers and sealed keys; the
-secret half of an API key never reaches this module. Call inside a transaction.
+"""Key sets, verifier keys, consumers, credentials, certificate matches and revocations (E2 spec 10.2). Values are
+verifiers and sealed keys; the secret half of an API key never reaches this module, and a certificate match has no
+secret half. Call inside a transaction.
 
 Every change goes through `commit_change`: it bumps the key set's generation, writes the changelog rows and sends
 the notification, so a change, its generation and its delta source are one atomic fact."""
@@ -20,6 +21,14 @@ MAX_KEY_VERSIONS = 8
 MAX_KEY_SETS_PER_SET = 16  # the cap on declared key sets per stream (spec 5.2)
 MAX_SET_BYTES = 1_887_436  # 1.8 MiB, the size the control plane refuses to pass (spec 5.2)
 CHANGE_WINDOW = 5_000  # generations of changelog kept per key set
+KIND_API_KEY = "api_key"
+KIND_CLIENT_CERT = "client_cert"
+# What a certificate set takes of a message, rounded up as the API key arithmetic is (spec 5.2): an entry is its match
+# value plus the id, the match kind, the expiry and the consumer index; a revoked entry is the id and its time; a revoked
+# fingerprint is the kind, the 32 hash bytes and the time.
+CERT_ENTRY_OVERHEAD = 64
+CERT_TOMBSTONE_BYTES = 48
+CERT_REVOCATION_BYTES = 96
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,34 @@ class CredentialRow:
 
 
 @dataclass(frozen=True)
+class CertCredentialRow:
+    set_id: UUID
+    key_set: str
+    id: bytes
+    consumer: str
+    match_kind: str
+    match_value: str
+    description: str | None
+    created_by: str
+    created_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+    revoked_by: str | None
+    replaced_by: bytes | None
+
+
+@dataclass(frozen=True)
+class CertRevocationRow:
+    set_id: UUID
+    key_set: str
+    kind: str
+    value: str
+    until: datetime
+    created_by: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class SealedKey:
     vk_version: int
     sealed: Sealed
@@ -79,16 +116,20 @@ class SealedKey:
 _KEY_SET = "set_id, id, kind, max_lifetime_days, generation, created_by, created_at, deleted_at"
 _CONSUMER = "set_id, key_set, id, tenant, description, scopes, roles, disabled, deleted_at, version, created_by, created_at, updated_at"
 _CREDENTIAL = "set_id, key_set, lookup_id, consumer, vk_version, mac, description, created_by, created_at, expires_at, revoked_at, revoked_by, replaced_by"
+_CERT_CREDENTIAL = "set_id, key_set, id, consumer, match_kind, match_value, description, created_by, created_at, expires_at, revoked_at, revoked_by, replaced_by"
+_CERT_REVOCATION = "set_id, key_set, kind, value, until, created_by, created_at"
 
 
 # ---- key sets --------------------------------------------------------------------------------------------------
 
 
-async def create_key_set(conn: Connection, set_id: UUID, key_set: str, max_lifetime_days: int, actor: str) -> KeySetRow:
+async def create_key_set(
+    conn: Connection, set_id: UUID, key_set: str, max_lifetime_days: int, actor: str, kind: str = KIND_API_KEY
+) -> KeySetRow:
     """Raises psycopg.errors.UniqueViolation when the id was ever used in the set (an id is never reused)."""
     cursor = await conn.execute(
-        f"INSERT INTO key_sets (set_id, id, kind, max_lifetime_days, created_by) VALUES (%s, %s, 'api_key', %s, %s) RETURNING {_KEY_SET}",
-        (set_id, key_set, max_lifetime_days, actor),
+        f"INSERT INTO key_sets (set_id, id, kind, max_lifetime_days, created_by) VALUES (%s, %s, %s, %s, %s) RETURNING {_KEY_SET}",
+        (set_id, key_set, kind, max_lifetime_days, actor),
     )
     row = await cursor.fetchone()
     assert row is not None
@@ -153,19 +194,29 @@ async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations
 
 async def estimated_bytes(conn: Connection, set_id: UUID, key_set: str) -> int:
     """A cap on the serialized size of the key set's full message, from counts (the arithmetic of spec 5.2, rounded
-    up): 128 bytes per credential or tombstone, 96 plus the claim bytes plus 8 per claim per consumer, 64 per key."""
+    up): 128 bytes per credential or tombstone, 96 plus the claim bytes plus 8 per claim per consumer, 64 per key. A
+    certificate set counts each entry by the length of its match value plus a fixed overhead, a revoked entry and a
+    revoked fingerprint by their own constants."""
     cursor = await conn.execute(
         """SELECT
              (SELECT count(*) FROM credentials WHERE set_id = %(s)s AND key_set = %(k)s AND expires_at > now()) AS creds,
              (SELECT coalesce(sum(96 + octet_length(array_to_string(scopes, '')) + octet_length(array_to_string(roles, ''))
                                   + 8 * (cardinality(scopes) + cardinality(roles))), 0)
                 FROM consumers WHERE set_id = %(s)s AND key_set = %(k)s AND NOT disabled AND deleted_at IS NULL) AS consumers,
-             (SELECT count(*) FROM verifier_keys WHERE set_id = %(s)s AND key_set = %(k)s AND retired_at IS NULL) AS keys""",
-        {"s": set_id, "k": key_set},
+             (SELECT count(*) FROM verifier_keys WHERE set_id = %(s)s AND key_set = %(k)s AND retired_at IS NULL) AS keys,
+             (SELECT coalesce(sum(%(entry)s + octet_length(match_value)), 0) FROM cert_credentials
+                WHERE set_id = %(s)s AND key_set = %(k)s AND expires_at > now() AND revoked_at IS NULL) AS cert_entries,
+             (SELECT count(*) FROM cert_credentials
+                WHERE set_id = %(s)s AND key_set = %(k)s AND expires_at > now() AND revoked_at IS NOT NULL) AS cert_tombstones,
+             (SELECT count(*) FROM cert_revocations WHERE set_id = %(s)s AND key_set = %(k)s AND until > now()) AS cert_revocations""",
+        {"s": set_id, "k": key_set, "entry": CERT_ENTRY_OVERHEAD},
     )
     row = await cursor.fetchone()
     assert row is not None
-    return int(row["creds"]) * 128 + int(row["consumers"]) + int(row["keys"]) * 64
+    return (
+        int(row["creds"]) * 128 + int(row["consumers"]) + int(row["keys"]) * 64
+        + int(row["cert_entries"]) + int(row["cert_tombstones"]) * CERT_TOMBSTONE_BYTES + int(row["cert_revocations"]) * CERT_REVOCATION_BYTES
+    )
 
 
 async def prune_changes(conn: Connection, set_id: UUID, key_set: str, generation: int) -> int:
@@ -340,9 +391,13 @@ async def list_credentials(conn: Connection, set_id: UUID, key_set: str, *, cons
 
 
 async def active_count(conn: Connection, set_id: UUID, key_set: str, consumer: str) -> int:
+    """The unrevoked, unexpired credentials of the consumer: API keys and certificate matches (a set holds one kind)."""
     cursor = await conn.execute(
-        "SELECT count(*) AS n FROM credentials WHERE set_id = %s AND key_set = %s AND consumer = %s AND revoked_at IS NULL AND expires_at > now()",
-        (set_id, key_set, consumer),
+        """SELECT (SELECT count(*) FROM credentials WHERE set_id = %(s)s AND key_set = %(k)s AND consumer = %(c)s
+                    AND revoked_at IS NULL AND expires_at > now())
+                + (SELECT count(*) FROM cert_credentials WHERE set_id = %(s)s AND key_set = %(k)s AND consumer = %(c)s
+                    AND revoked_at IS NULL AND expires_at > now()) AS n""",
+        {"s": set_id, "k": key_set, "c": consumer},
     )
     row = await cursor.fetchone()
     assert row is not None
@@ -361,6 +416,89 @@ async def revoke_credential(conn: Connection, set_id: UUID, key_set: str, lookup
         "UPDATE credentials SET revoked_at = now(), revoked_by = %s WHERE set_id = %s AND key_set = %s AND lookup_id = %s AND revoked_at IS NULL",
         (actor, set_id, key_set, lookup_id),
     )
+
+
+# ---- certificate matches and revocations ----------------------------------------------------------------------------
+
+
+async def insert_cert_credential(
+    conn: Connection, set_id: UUID, key_set: str, cert_id: bytes, consumer: str, match_kind: str, match_value: str,
+    description: str | None, actor: str, expires_at: datetime,
+) -> CertCredentialRow:
+    """Raises psycopg.errors.CheckViolation (`credential_set_full`, `credential_limit`) at the caps of the table."""
+    cursor = await conn.execute(
+        f"""INSERT INTO cert_credentials (set_id, key_set, id, consumer, match_kind, match_value, description, created_by, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {_CERT_CREDENTIAL}""",
+        (set_id, key_set, cert_id, consumer, match_kind, match_value, description, actor, expires_at),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return CertCredentialRow(**row)
+
+
+async def get_cert_credential(conn: Connection, set_id: UUID, key_set: str, cert_id: bytes) -> CertCredentialRow | None:
+    cursor = await conn.execute(
+        f"SELECT {_CERT_CREDENTIAL} FROM cert_credentials WHERE set_id = %s AND key_set = %s AND id = %s FOR NO KEY UPDATE", (set_id, key_set, cert_id)
+    )
+    row = await cursor.fetchone()
+    return CertCredentialRow(**row) if row else None
+
+
+async def list_cert_credentials(conn: Connection, set_id: UUID, key_set: str, *, consumer: str | None = None) -> list[CertCredentialRow]:
+    cursor = await conn.execute(
+        f"""SELECT {_CERT_CREDENTIAL} FROM cert_credentials WHERE set_id = %s AND key_set = %s AND (%s::text IS NULL OR consumer = %s)
+            ORDER BY created_at, id""",
+        (set_id, key_set, consumer, consumer),
+    )
+    return [CertCredentialRow(**row) for row in await cursor.fetchall()]
+
+
+async def revoke_cert_credential(conn: Connection, set_id: UUID, key_set: str, cert_id: bytes, actor: str) -> None:
+    await conn.execute(
+        "UPDATE cert_credentials SET revoked_at = now(), revoked_by = %s WHERE set_id = %s AND key_set = %s AND id = %s AND revoked_at IS NULL",
+        (actor, set_id, key_set, cert_id),
+    )
+
+
+async def get_cert_revocation(conn: Connection, set_id: UUID, key_set: str, kind: str, value: str) -> CertRevocationRow | None:
+    cursor = await conn.execute(
+        f"SELECT {_CERT_REVOCATION} FROM cert_revocations WHERE set_id = %s AND key_set = %s AND kind = %s AND value = %s FOR NO KEY UPDATE",
+        (set_id, key_set, kind, value),
+    )
+    row = await cursor.fetchone()
+    return CertRevocationRow(**row) if row else None
+
+
+async def insert_cert_revocation(
+    conn: Connection, set_id: UUID, key_set: str, kind: str, value: str, until: datetime, actor: str
+) -> CertRevocationRow:
+    """Raises psycopg.errors.CheckViolation (`credential_set_full`) at the cap of the key set."""
+    cursor = await conn.execute(
+        f"""INSERT INTO cert_revocations (set_id, key_set, kind, value, until, created_by) VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING {_CERT_REVOCATION}""",
+        (set_id, key_set, kind, value, until, actor),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return CertRevocationRow(**row)
+
+
+async def extend_cert_revocation(conn: Connection, set_id: UUID, key_set: str, kind: str, value: str, until: datetime) -> CertRevocationRow:
+    cursor = await conn.execute(
+        f"""UPDATE cert_revocations SET until = %s WHERE set_id = %s AND key_set = %s AND kind = %s AND value = %s
+            RETURNING {_CERT_REVOCATION}""",
+        (until, set_id, key_set, kind, value),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return CertRevocationRow(**row)
+
+
+async def list_cert_revocations(conn: Connection, set_id: UUID, key_set: str) -> list[CertRevocationRow]:
+    cursor = await conn.execute(
+        f"SELECT {_CERT_REVOCATION} FROM cert_revocations WHERE set_id = %s AND key_set = %s ORDER BY created_at, kind, value", (set_id, key_set)
+    )
+    return [CertRevocationRow(**row) for row in await cursor.fetchall()]
 
 
 # ---- what each node acknowledged ---------------------------------------------------------------------------------

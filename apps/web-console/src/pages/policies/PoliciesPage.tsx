@@ -118,11 +118,20 @@ function Facts({ policy }: { policy: Policy }) {
       );
     }
     case 'client_cert':
+      // Rows and revocations come from a key set when the policy names one: the document holds neither.
+      if (policy.credential_set !== undefined) {
+        return (
+          <div>
+            <dt>{t.keySet}</dt>
+            <dd className="mono">{policy.credential_set}</dd>
+          </div>
+        );
+      }
       return (
         <>
           <div>
             <dt>{t.certMappings}</dt>
-            <dd>{t.certEntries(policy.mappings.length)}</dd>
+            <dd>{t.certEntries((policy.mappings ?? []).length)}</dd>
           </div>
           <div>
             <dt>{t.certRevoked}</dt>

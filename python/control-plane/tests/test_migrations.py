@@ -16,8 +16,9 @@ from gateway_control.store.migrate import Migration, MigrationError, load_migrat
 TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations",
           "set_epochs", "node_identities", "node_status", "set_policies", "rollouts",
           "secrets", "secret_versions", "revision_secrets",
-          "key_sets", "verifier_keys", "consumers", "credentials", "credential_changes", "node_credential_status"}
-SHIPPED = [m.version for m in load_migrations()]  # [1, 2, 3, 4, 5, 6]
+          "key_sets", "verifier_keys", "consumers", "credentials", "credential_changes", "node_credential_status",
+          "cert_credentials", "cert_revocations"}
+SHIPPED = [m.version for m in load_migrations()]  # [1, 2, 3, 4, 5, 6, 7]
 NEXT = SHIPPED[-1] + 1  # a version after every shipped migration, for test-only migrations
 
 
@@ -25,9 +26,12 @@ def connect(dsn: str) -> psycopg.Connection:
     return psycopg.connect(dsn, autocommit=True)
 
 
-def test_the_package_ships_the_six_migrations_in_order() -> None:
+def test_the_package_ships_its_migrations_in_order() -> None:
     migrations = load_migrations()
-    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution"), (3, "rollout"), (4, "secrets"), (5, "credentials"), (6, "drop_credential_outbox")]
+    assert [(m.version, m.name) for m in migrations] == [
+        (1, "initial"), (2, "distribution"), (3, "rollout"), (4, "secrets"), (5, "credentials"), (6, "drop_credential_outbox"),
+        (7, "client_cert_credentials"),
+    ]
     assert all(len(m.sha256) == 64 for m in migrations)
 
 
@@ -56,7 +60,7 @@ def test_a_database_that_holds_outbox_rows_loses_the_table_without_error(empty_d
         set_id = conn.execute("INSERT INTO deployment_sets (name) VALUES ('old') RETURNING id").fetchone()[0]  # type: ignore[index]
         conn.execute("INSERT INTO key_sets (set_id, id, kind, created_by) VALUES (%s, 'partners', 'api_key', 't')", (set_id,))
         conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'partners', 1)", (set_id,))
-        assert migrate(conn, load_migrations()) == [6]
+        assert migrate(conn, load_migrations()) == [6, 7]
         assert conn.execute("SELECT to_regclass('credential_outbox')").fetchone() == (None,)
         assert conn.execute("SELECT count(*) FROM key_sets").fetchone() == (1,)
 

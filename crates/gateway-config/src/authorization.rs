@@ -141,16 +141,26 @@ fn missing(jwt: &JwtPolicy, n: &Needs<'_>) -> Vec<String> {
 }
 
 /// What a `client_cert` policy provides: scopes, roles and a tenant from the
-/// mapping rows, and no claims (a certificate retains none).
+/// mapping rows, and no claims (a certificate retains none). A policy that
+/// names a key set has no rows in the document: the consumers' scopes, roles
+/// and tenant live in the control plane, so only claims are known to be
+/// missing, as for an API key.
 fn missing_for_cert(cert: &ClientCertPolicy, n: &Needs<'_>) -> Vec<String> {
+    if cert.credential_set.is_some() {
+        return if n.claims.is_empty() {
+            Vec::new()
+        } else {
+            vec!["claims (a client certificate retains none)".to_string()]
+        };
+    }
     let mut out = Vec::new();
-    if n.scopes && cert.mappings.iter().all(|m| m.scopes.is_empty()) {
+    if n.scopes && cert.mappings.iter().flatten().all(|m| m.scopes.is_empty()) {
         out.push("scopes (no mapping row has any)".to_string());
     }
-    if n.roles && cert.mappings.iter().all(|m| m.roles.is_empty()) {
+    if n.roles && cert.mappings.iter().flatten().all(|m| m.roles.is_empty()) {
         out.push("roles (no mapping row has any)".to_string());
     }
-    if n.tenants && cert.mappings.iter().all(|m| m.tenant.is_none()) {
+    if n.tenants && cert.mappings.iter().flatten().all(|m| m.tenant.is_none()) {
         out.push("a tenant (no mapping row has one)".to_string());
     }
     for name in &n.claims {
