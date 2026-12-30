@@ -300,6 +300,38 @@ def test_publish_checks_that_declared_key_sets_exist(world: World) -> None:
     assert world.api.delete(f"{world.base}/partners", headers=world.roles["admin"]).json()["code"] == "key_set_in_use"
 
 
+def test_a_key_set_the_baseline_of_an_open_rollout_declares_cannot_be_deleted(world: World, database: str) -> None:
+    """Nodes outside a canary cohort still run the baseline: deleting a key set it declares would stop the set's
+    beacons and revocations on them, and their routes would answer 503 once the set went stale."""
+    from conftest import execute, register_node
+
+    document = example_document()
+    document["metadata"]["name"] = "keys"
+    document["spec"]["credential_sets"] = [{"id": "partners", "kind": "api_key"}]
+    put = put_draft(world.api, world.roles["editor"], world.set_id, document, 0)
+    assert validate(world.api, world.roles["editor"], world.set_id).json()["valid"] is True
+    first = publish(world.api, world.roles["publisher"], world.set_id, 0, put.json()["version"])
+    assert first.status_code == 201 and first.json()["rollout"]["state"] == "promoted", first.text
+
+    register_node(database, "edge-c", world.set_id)
+    execute(database, "UPDATE node_identities SET canary = true WHERE node_id = 'edge-c'")
+    del document["spec"]["credential_sets"]
+    put = put_draft(world.api, world.roles["editor"], world.set_id, document, put.json()["version"])
+    assert validate(world.api, world.roles["editor"], world.set_id).json()["valid"] is True
+    second = publish(world.api, world.roles["publisher"], world.set_id, 1, put.json()["version"])
+    assert second.status_code == 201 and second.json()["rollout"]["state"] == "canary", second.text
+    assert rows(database, "SELECT target_generation, baseline_generation, state FROM rollouts ORDER BY 1") == [(1, None, "promoted"), (2, 1, "canary")]
+
+    refused = world.api.delete(f"{world.base}/partners", headers=world.roles["admin"])
+    assert (refused.status_code, refused.json()["code"]) == (409, "key_set_in_use")
+    assert world.api.get(f"{world.base}/partners", headers=world.roles["viewer"]).status_code == 200
+
+    rollout_id = second.json()["rollout"]["id"]
+    promoted = world.api.post(f"{BASE}/{world.set_id}/rollouts/{rollout_id}/promote", headers={**world.roles["admin"], "If-Match": '"1"'})
+    assert promoted.status_code == 200, promoted.text
+    assert world.api.delete(f"{world.base}/partners", headers=world.roles["admin"]).status_code == 204
+
+
 def test_credential_status_lists_each_node(world: World, database: str) -> None:
     from conftest import register_node
 

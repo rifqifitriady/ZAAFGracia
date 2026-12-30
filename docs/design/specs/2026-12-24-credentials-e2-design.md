@@ -524,7 +524,7 @@ D-I (decided 2026-12-24): E2a ships this procedure, the re-wrap command and the 
 
 | Endpoint | Role | Notes |
 |---|---|---|
-| `GET/POST /deployment-sets/{set_id}/key-sets`, `GET/DELETE …/{key_set}` | read `viewer`; create/delete `admin` | Create sets `kind` and `max_lifetime_days` and generates the first `verifier_key`. The freshness posture is not here: it lives in the configuration document only (§5.4, D-F). Delete only when unreferenced by the newest published revision. |
+| `GET/POST /deployment-sets/{set_id}/key-sets`, `GET/DELETE …/{key_set}` | read `viewer`; create/delete `admin` | Create sets `kind` and `max_lifetime_days` and generates the first `verifier_key`. The freshness posture is not here: it lives in the configuration document only (§5.4, D-F). Delete only when unreferenced by the newest published revision or the baseline of an open rollout (owner decision 2026-12-30: nodes outside a canary cohort still run the baseline). |
 | `GET/POST …/key-sets/{key_set}/consumers`, `GET/PUT/DELETE …/{consumer}` | read `viewer`; write `publisher` | `If-Match` on a per-consumer version; limits of §4.3. |
 | `GET …/key-sets/{key_set}/credentials` | `viewer` | Metadata only: lookup id, consumer, state, created, expires, last rotation. Never a secret; no last-used time in v1 (it would need node-to-CP writes). |
 | `POST …/key-sets/{key_set}/credentials` | `publisher` | Body: consumer, description, `expires_at`. Response: lookup id and the key once, `Cache-Control: no-store`. |

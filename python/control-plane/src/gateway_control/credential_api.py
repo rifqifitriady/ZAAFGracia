@@ -258,22 +258,47 @@ async def delete_key_set(request: Request, key_set: str, access: SetAccess = Dep
             # (set, then key set) cannot meet another order.
             await _lock_set(conn, set_id)
             await _live(conn, set_id, key_set, lock=True)
-            if await _declared_by_newest(conn, set_id, key_set):
-                raise Problem(409, "key_set_in_use", "The newest published revision declares this key set.")
+            if await _declared_by_live_revision(conn, set_id, key_set):
+                raise Problem(
+                    409,
+                    "key_set_in_use",
+                    "The newest published revision, or the baseline of an open rollout, declares this key set.",
+                )
             await store.mark_deleted(conn, set_id, key_set)
             await write(conn, entry, "ok")
     return Response(status_code=204)
 
 
-async def _declared_by_newest(conn: Connection, set_id: UUID, key_set: str) -> bool:
+async def _declared_by_live_revision(conn: Connection, set_id: UUID, key_set: str) -> bool:
+    """Whether a revision that nodes run, or may be sent, declares `key_set`.
+
+    That is the newest published revision and, while its rollout is open (canary, blocked or halted), the
+    baseline revision as well: every node outside the cohort still runs the baseline, and a halt puts the cohort
+    back on it. Deleting the key set then would stop its beacons and revocations on those nodes, whose routes
+    would answer 503 `credentials_stale` once the set ages past `max_stale_seconds`, and a rollback to the
+    baseline would be refused. The caller holds the set lock, which publish and rollback take too, so no new
+    revision or rollout appears during the check. A promote or halt locks only the rollout row: a promote that
+    races the check can only make it refuse a delete that a retry then allows.
+    """
+    from gateway_control import plan  # noqa: PLC0415
     from gateway_control.credential_refs import declared_key_sets  # noqa: PLC0415 - publish imports this module's store
     from gateway_control.store import revisions as revisions_store  # noqa: PLC0415
+    from gateway_control.store import rollouts as rollouts_store  # noqa: PLC0415
 
+    generations: list[int] = []
     newest = await revisions_store.latest(conn, set_id)
-    latest = await revisions_store.get(conn, set_id, newest.generation) if newest is not None else None
-    if latest is None or latest.document is None:
-        return False
-    return any(declared == key_set for declared, _, _ in declared_key_sets(latest.document))
+    if newest is not None:
+        generations.append(newest.generation)
+    rollout = await rollouts_store.newest(conn, set_id)
+    if rollout is not None and rollout.state in plan.OPEN_STATES and rollout.baseline_generation is not None:
+        generations.append(rollout.baseline_generation)
+    for generation in generations:
+        revision = await revisions_store.get(conn, set_id, generation)
+        if revision is not None and revision.document is not None and any(
+            declared == key_set for declared, _, _ in declared_key_sets(revision.document)
+        ):
+            return True
+    return False
 
 
 # ---- consumers ---------------------------------------------------------------------------------------------------

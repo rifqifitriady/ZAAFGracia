@@ -608,7 +608,7 @@ A key set belongs to one deployment set (`/api/v1/deployment-sets/{id}/key-sets`
 
 | Endpoint | Role | Notes |
 |---|---|---|
-| `POST /key-sets`, `DELETE /key-sets/{k}` | admin | 409 `key_set_in_use` while the newest revision declares the set |
+| `POST /key-sets`, `DELETE /key-sets/{k}` | admin | 409 `key_set_in_use` while the newest revision, or the baseline of an open rollout, declares the set |
 | `GET /key-sets`, `GET /key-sets/{k}` | viewer | |
 | `POST /key-sets/{k}/consumers`, `PUT`, `DELETE .../consumers/{c}` | publisher | `PUT` needs `If-Match` (428 without it, 412 when stale); a consumer with active keys cannot be deleted |
 | `POST /key-sets/{k}/credentials` | publisher | body `{"consumer","expires_at"}`; the key is in the 201 answer only |
