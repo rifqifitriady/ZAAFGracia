@@ -173,6 +173,14 @@ def test_a_key_set_declared_again_after_its_lane_was_dropped_starts_from_nothing
     assert lane.plan(100.0, HEAD) == "full"
 
 
+def test_a_reported_key_set_the_stream_does_not_declare_is_not_taken_as_held_when_declared_later() -> None:
+    lanes = Lanes(True, reported={"partners": (1, 10)})  # the node reconnects during a rollout that removes partners
+    lanes.declare({"internal"}, {"internal": Head(1, 2, 0.0)})  # so it gets no lane, and the node lets the set go
+    lanes.declare({"partners", "internal"}, {"partners": HEAD, "internal": Head(1, 2, 0.0)})  # a rollback declares it again
+    lane = lanes.lanes["partners"]
+    assert lane.held is None and not lanes.ready({"partners"}) and lane.plan(100.0, HEAD) == "full"
+
+
 def test_declaring_returns_the_lanes_it_drops() -> None:
     lanes = Lanes(True)
     lanes.declare({"a", "b"}, {})
