@@ -115,11 +115,44 @@ fn needs(policy: &AuthorizationPolicy) -> Needs<'_> {
     n
 }
 
-/// The identity block of a JWT policy provides what a rule reads. The
-/// returned strings are the reasons it does not.
-fn missing(jwt: &JwtPolicy, n: &Needs<'_>) -> Vec<String> {
+/// The bearer-type policy of a route (`jwt` or `introspection`): what
+/// authenticates a caller by its `Authorization: Bearer` token, and what its
+/// identity block can feed a rule.
+struct Bearer<'a> {
+    id: &'a str,
+    issuer: &'a str,
+    /// The consumer method this policy produces.
+    method: &'static str,
+    /// How the policy is named in a message: the route's JWT policy `x`.
+    label: &'static str,
+    identity: Option<&'a JwtIdentity>,
+}
+
+fn bearer_of(policy: &Policy) -> Option<Bearer<'_>> {
+    match policy {
+        Policy::Jwt(jwt) => Some(Bearer {
+            id: &jwt.id,
+            issuer: &jwt.issuer,
+            method: "jwt",
+            label: "JWT",
+            identity: jwt.identity.as_ref(),
+        }),
+        Policy::Introspection(introspection) => Some(Bearer {
+            id: &introspection.id,
+            issuer: &introspection.issuer,
+            method: "introspection",
+            label: "introspection",
+            identity: introspection.identity.as_ref(),
+        }),
+        _ => None,
+    }
+}
+
+/// The identity block of the route's bearer policy provides what a rule
+/// reads. The returned strings are the reasons it does not.
+fn missing(bearer: &Bearer<'_>, n: &Needs<'_>) -> Vec<String> {
     let mut out = Vec::new();
-    let identity = jwt.identity.as_ref();
+    let identity = bearer.identity;
     if n.scopes && identity.is_some_and(|i| i.scope_claims.as_ref().is_some_and(Vec::is_empty)) {
         out.push("scopes (its identity.scope_claims is empty)".to_string());
     }
@@ -173,10 +206,11 @@ fn missing_for_key(n: &Needs<'_>) -> Vec<String> {
 }
 
 /// Per route: an `authorization` policy needs an authenticator on the route
-/// (a JWT, api_key or client_cert policy) and one of them must provide what
-/// the policy reads. The JWT policies of every route that binds one
-/// authorization policy share one issuer, because a consumer (`jwt:<sub>`)
-/// and a tenant only mean something within one issuer.
+/// (a JWT, introspection, api_key or client_cert policy) and one of them must
+/// provide what the policy reads. The bearer policies (`jwt` or
+/// `introspection`) of every route that binds one authorization policy share
+/// one issuer, because a consumer (`jwt:<sub>`) and a tenant only mean
+/// something within one issuer.
 pub(crate) fn check_bindings(
     spec: &Spec,
     known: &HashMap<&str, usize>,
@@ -195,10 +229,7 @@ pub(crate) fn check_bindings(
                 seen.insert(p).then(|| (j, &spec.policies[p]))
             })
             .collect();
-        let jwt = bound.iter().find_map(|(_, p)| match p {
-            Policy::Jwt(jwt) => Some(jwt),
-            _ => None,
-        });
+        let bearer = bound.iter().find_map(|(_, p)| bearer_of(p));
         let api_key = bound.iter().find_map(|(_, p)| match p {
             Policy::ApiKey(key) => Some(key),
             _ => None,
@@ -234,11 +265,11 @@ pub(crate) fn check_bindings(
                 continue;
             };
             let at = format!("/spec/routes/{i}/policy_ids/{j}");
-            if jwt.is_none() && api_key.is_none() && cert.is_none() {
+            if bearer.is_none() && api_key.is_none() && cert.is_none() {
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     at,
-                    "an authorization policy needs a JWT, api_key or client_cert policy on the same route",
+                    "an authorization policy needs a JWT, introspection, api_key or client_cert policy on the same route",
                 ));
                 continue;
             }
@@ -246,10 +277,10 @@ pub(crate) fn check_bindings(
             // A rule can match when at least one authenticator of the route
             // provides what it reads; it can never match when none does.
             let mut per_authenticator = Vec::new();
-            if let Some(jwt) = jwt {
+            if let Some(bearer) = &bearer {
                 per_authenticator.push((
-                    format!("the route's JWT policy `{}`", jwt.id),
-                    missing(jwt, &n),
+                    format!("the route's {} policy `{}`", bearer.label, bearer.id),
+                    missing(bearer, &n),
                 ));
             }
             if let Some(key) = api_key {
@@ -284,7 +315,7 @@ pub(crate) fn check_bindings(
             // authenticates, so a rule written for one method cannot match
             // another.
             let verified: Vec<&str> = [
-                jwt.map(|_| "jwt"),
+                bearer.as_ref().map(|b| b.method),
                 api_key.map(|_| "api_key"),
                 cert.map(|_| "client_cert"),
             ]
@@ -303,16 +334,16 @@ pub(crate) fn check_bindings(
                     ));
                 }
             }
-            let Some(jwt) = jwt else { continue };
+            let Some(bearer) = &bearer else { continue };
             let index = known[authorization.id.as_str()];
             match issuer_of.get(&index) {
                 None => {
-                    issuer_of.insert(index, jwt.issuer.as_str());
+                    issuer_of.insert(index, bearer.issuer);
                 }
-                Some(first) if *first != jwt.issuer => problems.push(Problem::new(
+                Some(first) if *first != bearer.issuer => problems.push(Problem::new(
                     codes::CONFLICTING_POLICIES,
                     at,
-                    "an authorization policy is bound only on routes whose JWT policies share one issuer",
+                    "an authorization policy is bound only on routes whose JWT and introspection policies share one issuer",
                 )),
                 Some(_) => {}
             }

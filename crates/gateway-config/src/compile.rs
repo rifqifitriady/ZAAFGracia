@@ -849,8 +849,12 @@ fn probe_port_ok(host: &str) -> bool {
 }
 
 /// A route evaluates its authenticators before its rate limits, so it may
-/// bind at most one JWT policy and one api_key policy. A `jwt_subject` rate
-/// limit needs that JWT policy to produce the subject.
+/// bind at most one bearer-type policy (`jwt` or `introspection`, both read
+/// `Authorization: Bearer`), one api_key policy and one client_cert policy. A
+/// `jwt_subject` rate limit needs a JWT policy to produce the subject, a
+/// `consumer` one needs any authenticator. A new authenticator is never
+/// silently "any holder of a token": an `introspection` route needs an
+/// `authorization` policy or the policy's own `allow_any_authenticated: true`.
 fn check_policy_binding(
     route: &Route,
     index: usize,
@@ -874,11 +878,29 @@ fn check_policy_binding(
         .iter()
         .filter(|(_, p)| matches!(p, Policy::Jwt(_)))
         .count();
-    if jwt_count > 1 {
+    let bearer_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::Jwt(_) | Policy::Introspection(_)))
+        .count();
+    if bearer_count > 1 {
         problems.push(Problem::new(
             codes::CONFLICTING_POLICIES,
             pointer.clone(),
-            "a route can bind at most one JWT policy",
+            "a route can bind at most one bearer-type policy (jwt or introspection): both read the Authorization header",
+        ));
+    }
+    if let Some(introspection) = bound.iter().find_map(|(_, p)| match p {
+        Policy::Introspection(i) => Some(i),
+        _ => None,
+    }) && introspection.allow_any_authenticated != Some(true)
+        && !bound
+            .iter()
+            .any(|(_, p)| matches!(p, Policy::Authorization(_)))
+    {
+        problems.push(Problem::new(
+            codes::MISSING_DEPENDENCY,
+            pointer.clone(),
+            "a route that binds an introspection policy needs an authorization policy, or allow_any_authenticated: true on the introspection policy",
         ));
     }
     let api_key_count = bound
@@ -948,8 +970,8 @@ fn check_policy_binding(
         if let Policy::LocalRateLimit(limit) = policy {
             let missing = match limit.key {
                 RateLimitKey::ClientIp => None,
-                RateLimitKey::Consumer if jwt_count + api_key_count + cert_count == 0 => Some(
-                    "a consumer rate limit needs a JWT, api_key or client_cert policy on the same route",
+                RateLimitKey::Consumer if bearer_count + api_key_count + cert_count == 0 => Some(
+                    "a consumer rate limit needs a JWT, introspection, api_key or client_cert policy on the same route",
                 ),
                 RateLimitKey::JwtSubject if jwt_count == 0 => {
                     Some("a jwt_subject rate limit needs a JWT policy on the same route")
