@@ -32,7 +32,7 @@ const HEALTH_UNAVAILABLE: &str = "HEALTH_UNAVAILABLE";
 
 /// Capabilities `/v1/status` lists as enforced (and a managed node sends in
 /// `Hello`).
-pub(crate) const CAPABILITIES: [&str; 24] = [
+pub(crate) const CAPABILITIES: [&str; 25] = [
     "routing",
     "https_listeners",
     "upstream_tls",
@@ -57,15 +57,17 @@ pub(crate) const CAPABILITIES: [&str; 24] = [
     "response_cache",
     "client_auth",
     "client_cert",
+    "jwt_profile",
 ];
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
-/// them.
-pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 4] = [
+/// them. `introspection` is one: its client credentials are secret references.
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 5] = [
     "secret_bundle",
     "kubernetes_source",
     "credential_sets",
     "api_key",
+    "introspection",
 ];
 
 /// The earliest expiry in each listener's client CA bundle, in Unix seconds:
@@ -1401,6 +1403,7 @@ mod tests {
         assert!(names.contains(&"jwt_identity"));
         assert!(names.contains(&"authorization"));
         assert!(names.contains(&"response_cache"));
+        assert!(names.contains(&"jwt_profile"));
         let listed = names.len();
         names.sort_unstable();
         names.dedup();
@@ -1531,6 +1534,7 @@ mod tests {
             "kubernetes_source",
             "credential_sets",
             "api_key",
+            "introspection",
         ] {
             assert!(MANAGED_ONLY_CAPABILITIES.contains(&name), "{name}");
         }

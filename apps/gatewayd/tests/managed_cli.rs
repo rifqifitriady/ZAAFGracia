@@ -435,6 +435,15 @@ fn before_the_first_snapshot_the_node_waits_sends_ready_and_stops_on_sigterm() {
             .unwrap()
             .contains(&json!("response_cache"))
     );
+    for name in ["jwt_profile", "introspection"] {
+        assert!(
+            status["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name)),
+            "{name}"
+        );
+    }
     assert!(
         status["capabilities"]
             .as_array()

@@ -23,10 +23,15 @@ NAMES = (
     "jwt_identity", "authorization",
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
     "credential_sets", "api_key",  # the credential channel, and the `api_key` policy kind
+    "jwt_profile",  # E2c: `token_profile` and `required_claims` of a `jwt` policy.
+    "introspection",  # E2c: the `introspection` policy kind. Listed by a managed gatewayd only.
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
 JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
+# The `jwt` policy fields a node without E2c rejects at parse time. `jwt_identity` is not enough: a node of E2b1
+# lists it and still denies these two fields.
+JWT_PROFILE_FIELDS = ("token_profile", "required_claims")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -102,5 +107,10 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("credential_sets")
     if "api_key" in kinds:
         required.append("api_key")
+    # E2c: two more `jwt` fields, and the `introspection` kind, are unknown to a node without E2c.
+    if any(policy.get("kind") == "jwt" and any(field in policy for field in JWT_PROFILE_FIELDS) for policy in _objects(spec.get("policies"))):
+        required.append("jwt_profile")
+    if "introspection" in kinds:
+        required.append("introspection")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

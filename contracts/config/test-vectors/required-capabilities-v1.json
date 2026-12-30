@@ -1,5 +1,5 @@
 {
-  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, the E4a response cache, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them; a case with `response_cache_store` sets spec.response_cache_store. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests. A case with `credential_sets` sets spec.credential_sets.",
+  "$comment": "Required capabilities for documents that use the E2b1 identity and authorization fields, the E2c jwt `token_profile` and `required_claims` and the `introspection` kind, the E4a response cache, and for a listener that names its certificate by reference (E2a). The control plane (gateway_control.distributor.capabilities.required_capabilities) must derive exactly `required` for each case, in the order of its NAMES list, and gatewayd must list every name in `required` (its CAPABILITIES, or MANAGED_ONLY_CAPABILITIES for a name only a managed node lists). A case with `listeners` replaces spec.listeners and its route is bound to the first of them; a case with `response_cache_store` sets spec.response_cache_store. Each case builds a document from `base` with the listed policies bound to route `echo-route`; every document must also pass gateway_config::parse_config and compile. Consumed by python/control-plane/tests/test_outbox_consumer.py and the gatewayd serve tests. A case with `credential_sets` sets spec.credential_sets.",
   "version": 1,
   "base": {
     "apiVersion": "gateway.example.org/v1alpha1",
@@ -703,6 +703,198 @@
             "ca_file": "/etc/gateway/tls/clients.pem"
           }
         }
+      ]
+    },
+    {
+      "name": "jwt_token_profile_rfc9068",
+      "why": "token_profile is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "token_profile": "rfc9068"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "jwt_profile"
+      ]
+    },
+    {
+      "name": "jwt_token_profile_generic",
+      "why": "even the default value is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "token_profile": "generic"
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "jwt_profile"
+      ]
+    },
+    {
+      "name": "jwt_required_claims",
+      "why": "required_claims is a field an older node rejects",
+      "policies": [
+        {
+          "id": "jwt-orders",
+          "kind": "jwt",
+          "algorithm": "RS256",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "jwks_url": "https://issuer.example.test/.well-known/jwks.json",
+          "refresh_seconds": 300,
+          "max_stale_seconds": 900,
+          "clock_skew_seconds": 30,
+          "required_claims": [
+            {
+              "name": "token_use",
+              "one_of": [
+                "access"
+              ]
+            }
+          ]
+        }
+      ],
+      "route_policy_ids": [
+        "jwt-orders"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "jwt",
+        "jwt_profile"
+      ]
+    },
+    {
+      "name": "introspection_with_authorization",
+      "why": "the introspection kind and its client secret reference",
+      "policies": [
+        {
+          "id": "idp",
+          "kind": "introspection",
+          "endpoint": "https://idp.example.test/oauth2/introspect",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "client_auth": {
+            "type": "client_secret_basic",
+            "client_id": "gateway",
+            "client_secret_ref": "idp-client-secret"
+          },
+          "identity": {}
+        },
+        {
+          "id": "orders-read",
+          "kind": "authorization",
+          "require": {
+            "scopes_any": [
+              "orders:read"
+            ]
+          }
+        }
+      ],
+      "route_policy_ids": [
+        "idp",
+        "orders-read"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "secret_bundle",
+        "authorization",
+        "introspection"
+      ]
+    },
+    {
+      "name": "introspection_allow_any_with_bearer_credential",
+      "why": "a bearer credential reference is a secret reference too",
+      "policies": [
+        {
+          "id": "idp",
+          "kind": "introspection",
+          "endpoint": "https://idp.example.test/oauth2/introspect",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "client_auth": {
+            "type": "bearer",
+            "token_ref": "idp-token"
+          },
+          "allow_any_authenticated": true
+        }
+      ],
+      "route_policy_ids": [
+        "idp"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "secret_bundle",
+        "introspection"
+      ]
+    },
+    {
+      "name": "introspection_with_consumer_rate_limit",
+      "why": "the consumer key is a value an older node rejects",
+      "policies": [
+        {
+          "id": "idp",
+          "kind": "introspection",
+          "endpoint": "https://idp.example.test/oauth2/introspect",
+          "issuer": "https://issuer.example.test",
+          "audience": "orders-api",
+          "client_auth": {
+            "type": "client_secret_basic",
+            "client_id": "gateway",
+            "client_secret_ref": "idp-client-secret"
+          },
+          "allow_any_authenticated": true
+        },
+        {
+          "id": "consumer-limit",
+          "kind": "local_rate_limit",
+          "rate_per_second": 10,
+          "burst": 20,
+          "key": "consumer"
+        }
+      ],
+      "route_policy_ids": [
+        "idp",
+        "consumer-limit"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "local_rate_limit",
+        "secret_bundle",
+        "jwt_identity",
+        "introspection"
       ]
     }
   ]

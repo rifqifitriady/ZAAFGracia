@@ -1169,6 +1169,8 @@ mod tests {
             "kubernetes_source",
             "credential_sets",
             "api_key",
+            "introspection",
+            "jwt_profile",
         ] {
             assert!(names.contains(&name), "{name}");
         }

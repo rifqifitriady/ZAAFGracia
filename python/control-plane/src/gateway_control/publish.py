@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from gateway_control.audience_guard import reuse_errors
 from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.credential_refs import check_key_sets
 from gateway_control.logs import log
@@ -213,6 +214,17 @@ async def write_pins(conn: Connection, entry: AuditEntry, set_id: UUID, generati
         await write(conn, replace(entry, action="secret.pin", details=details), "ok")
 
 
+def refuse_admin_audience_reuse(services: Services, document: bytes) -> None:
+    """422 `admin_audience_reuse` (E2 spec 6.1): one error per `jwt` or `introspection` policy that has the issuer
+    and audience of the control plane's own sign-in, each with the pointer of the policy."""
+    errors = reuse_errors(json.loads(document), services.settings.oidc)
+    if errors:
+        raise Problem(
+            422, "admin_audience_reuse", "An API policy accepts the issuer and audience of the control plane's own sign-in.",
+            errors=errors,
+        )
+
+
 async def before_commit(conn: Connection, set_id: UUID, generation: int) -> None:
     """Runs after the publish inserts, before COMMIT. A no-op; tests replace it to inject a crash."""
 
@@ -255,6 +267,7 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
             validation = await validations_store.get(conn, set_id, bytes.fromhex(sha), services.gatewayd_version)
             if validation is None or not validation.valid:
                 raise Problem(409, "not_validated", "This exact draft has not passed validation with the running gatewayd.")
+            refuse_admin_audience_reuse(services, draft.document)
             policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
             pins = await resolve_pins(conn, set_id, draft.document)
@@ -363,6 +376,7 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
             validation = await validations_store.get(conn, set_id, sha, services.gatewayd_version)
             if validation is None or not validation.valid:
                 raise Problem(409, "not_validated", "The revision's content is no longer validated with the running gatewayd.")
+            refuse_admin_audience_reuse(services, source.document)
             policy = await policies_store.get(conn, set_id)
             latest = await revisions_store.latest(conn, set_id)
             # The revoked-pin check runs before the "same content and pins" check, so it is not hidden by it.

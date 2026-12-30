@@ -25,7 +25,9 @@ from gateway_control.store.pool import utc_iso
 SECRET_ID_PATTERN = r"^[a-z][a-z0-9-]{0,62}$"
 SECRET_ID_RE = re.compile(SECRET_ID_PATTERN)
 MAX_VALUE_BYTES = 1_048_576  # the same limit the node enforces per secret (SECRET_TOO_LARGE)
-MIN_CLIENT_SECRET_BYTES = 16  # the digest of a value is stored and sent as a plain SHA-256 (the node's contract), so a short, guessable `client_secret` is refused until E2c decides how such a digest is protected
+# E2c decision (owner, 2026-12-28): the minimum stays 16 bytes and the digest stays a plain SHA-256 (the node's contract; it is not secret by
+# design). A `client_secret` must be a generated value of high entropy (the identity provider's own), never a chosen one: documented in OPERATIONS.
+MIN_CLIENT_SECRET_BYTES = 16
 MEDIA_TYPES = ("application/x-pem-file", "application/octet-stream")
 
 router = APIRouter(prefix="/api/v1")
