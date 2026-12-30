@@ -547,6 +547,18 @@
       ]
     },
     {
+      "name": "credential_sets_empty_list",
+      "why": "an empty list still needs the name: a node without the channel refuses the unknown key",
+      "policies": [],
+      "route_policy_ids": [],
+      "credential_sets": [],
+      "required": [
+        "routing",
+        "managed",
+        "credential_sets"
+      ]
+    },
+    {
       "name": "api_key_policy",
       "why": "the api_key kind is unknown to an older node, and its key set needs the channel",
       "policies": [
