@@ -64,6 +64,21 @@ fn a_slash_in_a_reference_is_a_new_segment_not_part_of_the_name() {
 }
 
 #[test]
+fn a_reference_is_not_percent_decoded_by_the_compiler() {
+    // only `~1` and `~0` are read; a fragment still in its URI form names no def, so the
+    // importer has to decode it before the schema reaches the compiler
+    let defs = json!({ "a b": { "type": "string" }, "a/b": { "type": "string" } });
+    for target in ["#/$defs/a%20b", "#/$defs/a%2Fb", "#/$defs/a%7E1b"] {
+        let schema = json!({ "$defs": defs, "properties": { "p": { "$ref": target } } });
+        ref_problem(&schema, SchemaCode::RefUnresolved, "/properties/p/$ref");
+    }
+    // the same defs are found by their decoded names
+    let schema = json!({ "$defs": defs, "properties": {
+        "p": { "$ref": "#/$defs/a b" }, "q": { "$ref": "#/$defs/a~1b" } } });
+    assert_eq!(compiled(&schema).schema.stats().refs, 2);
+}
+
+#[test]
 fn every_reference_outside_the_schema_is_external_and_never_opened() {
     for target in [
         "http://example.test/s.json",
@@ -298,6 +313,50 @@ fn a_very_long_chain_of_defs_is_refused_without_trouble() {
             .any(|(c, _, k)| *c == SchemaCode::LimitExceeded && k.as_deref() == Some("$ref")),
         "{all:?}"
     );
+}
+
+#[test]
+fn measuring_a_hostile_chain_of_defs_needs_only_a_small_stack() {
+    // 99 chained defs (one under the reference cap), each 15 levels of `items` deep: every def is
+    // within the depth cap and the document is about 17 KB, yet the references chain far past
+    // the chain cap. The walk that measures the expansion must stop at the caps, so refusing
+    // this on a 256 KiB stack must not overflow it.
+    const DEFS: usize = 99;
+    const LEVELS: usize = 15;
+    let mut defs = serde_json::Map::new();
+    for i in 0..DEFS {
+        let mut inner = if i + 1 < DEFS {
+            json!({ "$ref": format!("#/$defs/d{}", i + 1) })
+        } else {
+            json!({ "type": "integer" })
+        };
+        for _ in 0..LEVELS {
+            inner = json!({ "items": inner });
+        }
+        defs.insert(format!("d{i}"), inner);
+    }
+    let schema = json!({ "$defs": defs, "$ref": "#/$defs/d0" });
+    assert!(serde_json::to_string(&schema).unwrap().len() < limits::MAX_SCHEMA_BYTES);
+    let labels = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            problems(&rejected(&schema))
+                .into_iter()
+                .map(|(code, _, keyword)| (code, keyword))
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    // refused for the first cap the walk reaches, and only for the caps that bound expansion
+    assert!(!labels.is_empty());
+    for (code, keyword) in &labels {
+        assert_eq!(*code, SchemaCode::LimitExceeded, "{labels:?}");
+        assert!(
+            matches!(keyword.as_deref(), Some("depth" | "ref_chain")),
+            "{labels:?}"
+        );
+    }
 }
 
 #[test]

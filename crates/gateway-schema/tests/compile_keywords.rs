@@ -297,6 +297,31 @@ fn numbers_in_the_schema_keep_their_value() {
 }
 
 #[test]
+fn a_number_no_64_bit_float_can_hold_never_reaches_the_compiler() {
+    // The checker reads every number as a 64-bit float and refuses one it cannot read, so that an
+    // assertion is never dropped. With the number type this workspace builds, such a number does
+    // not even parse. This pins that: a feature that let it through would fail here first.
+    for text in [
+        r#"{"const": 1e999}"#,
+        r#"{"enum": [1, 1e999]}"#,
+        r#"{"minimum": 1e999}"#,
+        r#"{"maximum": -1e999}"#,
+        r#"{"exclusiveMinimum": 1e999}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Value>(text).is_err(),
+            "{text} parsed"
+        );
+    }
+    // the largest and the smallest finite values are read, and keep their value
+    for extreme in [f64::MAX, -f64::MAX, f64::MIN_POSITIVE, 5e-324] {
+        let schema = json!({ "const": extreme });
+        compiled(&schema);
+        compiled(&json!({ "minimum": extreme }));
+    }
+}
+
+#[test]
 fn at_most_32_problems_are_kept_and_the_rest_are_counted() {
     let mut map = serde_json::Map::new();
     for i in 0..(limits::MAX_PROBLEMS + 5) {

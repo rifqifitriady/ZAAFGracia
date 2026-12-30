@@ -122,6 +122,52 @@ fn numbers_compare_as_64_bit_floats() {
 }
 
 #[test]
+fn extreme_numbers_in_an_instance_get_a_normal_verdict() {
+    // a 400-digit integer and an exponent past the range of a 64-bit float do not parse, so a
+    // body that holds one never gets as far as the validator
+    let huge = format!("[{}]", "9".repeat(400));
+    assert!(serde_json::from_str::<serde_json::Value>(&huge).is_err());
+    assert!(serde_json::from_str::<serde_json::Value>("[1e999]").is_err());
+    assert!(serde_json::from_str::<serde_json::Value>("[-1e999]").is_err());
+
+    let bounded = json!({ "minimum": -1e300, "maximum": 1e300 });
+    let numeric = json!({ "type": "number" });
+    let whole = json!({ "type": "integer" });
+    let parse = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+    for text in [
+        "1e308",
+        "-1e308",
+        "1.7976931348623157e308",
+        "5e-324",
+        "-0.0",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "1e-400",
+    ] {
+        let value = parse(text);
+        valid(&numeric, &value);
+        // a verdict, never an internal error and never a budget
+        let verdict = common::check(&bounded, &value);
+        assert!(
+            matches!(
+                verdict,
+                gateway_schema::Verdict::Valid | gateway_schema::Verdict::Violation(_)
+            ),
+            "{text}: {verdict:?}"
+        );
+    }
+    invalid(&bounded, &parse("1e308"), Maximum, "");
+    invalid(&bounded, &parse("-1e308"), Minimum, "");
+    valid(&bounded, &parse("5e-324"));
+    valid(&bounded, &parse("-0.0"));
+    valid(&whole, &parse("1e308"));
+    valid(&whole, &parse("18446744073709551615"));
+    invalid(&whole, &parse("5e-324"), Type, "");
+    valid(&json!({ "const": 5e-324 }), &parse("5e-324"));
+    valid(&json!({ "enum": [1e308, -1e308] }), &parse("-1e308"));
+}
+
+#[test]
 fn array_and_object_bounds() {
     let schema = json!({ "minItems": 1, "maxItems": 2 });
     valid(&schema, &json!([1]));

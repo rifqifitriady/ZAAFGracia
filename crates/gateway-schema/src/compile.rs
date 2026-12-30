@@ -169,7 +169,7 @@ pub fn compile(schema: &Value) -> Result<Compiled, Rejected> {
     builder.find_cycles(root);
     let metrics = if builder.problems.is_empty() {
         let mut memo = vec![None; builder.nodes.len()];
-        let metrics = builder.metrics(root, &mut memo);
+        let metrics = builder.metrics(root, &mut memo, 0, 0);
         builder.check_expansion(&metrics);
         Some(metrics)
     } else {
@@ -495,7 +495,15 @@ impl Builder {
         match value {
             Value::Null => Some(Scalar::Null),
             Value::Bool(b) => Some(Scalar::Bool(*b)),
-            Value::Number(n) => n.as_f64().map(Scalar::Number),
+            // A number that cannot be read as a 64-bit float is not dropped: an assertion is
+            // never lost without a word.
+            Value::Number(n) => {
+                let number = n.as_f64().map(Scalar::Number);
+                if number.is_none() {
+                    self.problem(SchemaCode::Invalid, None);
+                }
+                number
+            }
             Value::String(s) => Some(Scalar::String(s.as_str().into())),
             _ => {
                 self.problem(SchemaCode::Invalid, None);
@@ -835,19 +843,44 @@ impl Builder {
             }
         }
         for id in closing {
-            if let Some(pointer) = self.ref_sites.get(&id).cloned() {
-                self.problem_at(SchemaCode::RefCycle, pointer, Some("$ref"));
-            }
+            // Every cycle is reported. A site is always stored for a `Ref` that can close one;
+            // were it ever missing, the problem still stands, pointing at the root.
+            let pointer = self.ref_sites.get(&id).cloned().unwrap_or_default();
+            self.problem_at(SchemaCode::RefCycle, pointer, Some("$ref"));
         }
     }
 
     /// Size of the expanded tree under `id`: nodes, depth and `$ref` chain. Memoised, and all
     /// arithmetic saturates, so a diamond of references is measured without being expanded.
-    /// Only called on a graph without cycles and with at most `limits::MAX_REFS` references, so
-    /// the recursion is bounded by the source depth times that count.
-    fn metrics(&self, id: NodeId, memo: &mut [Option<Metrics>]) -> Metrics {
+    /// Only called on a graph without cycles and with at most `limits::MAX_REFS` references.
+    ///
+    /// `depth` and `chain` are the schema levels and the references on the way down from the
+    /// root. Once either passes its cap the walk does not go deeper and reports that measure as
+    /// saturated: the schema is refused for it anyway, so how deep it really goes does not matter.
+    /// This keeps the recursion to at most `MAX_SCHEMA_DEPTH + MAX_REF_CHAIN + 1` frames, whatever
+    /// a hostile document does with its defs.
+    fn metrics(
+        &self,
+        id: NodeId,
+        memo: &mut [Option<Metrics>],
+        depth: usize,
+        chain: usize,
+    ) -> Metrics {
         if let Some(done) = memo[id as usize] {
             return done;
+        }
+        let (depth, chain) = match &self.nodes[id as usize] {
+            Node::Ref(_) => (depth, chain + 1),
+            _ => (depth + 1, chain),
+        };
+        let too_deep = depth > limits::MAX_SCHEMA_DEPTH;
+        let too_long = chain > limits::MAX_REF_CHAIN;
+        if too_deep || too_long {
+            return Metrics {
+                nodes: 1,
+                depth: if too_deep { usize::MAX } else { 0 },
+                chain: if too_long { usize::MAX } else { 0 },
+            };
         }
         let metrics = match &self.nodes[id as usize] {
             Node::Bool(_) => Metrics {
@@ -856,7 +889,7 @@ impl Builder {
                 chain: 0,
             },
             Node::Ref(target) => {
-                let inner = self.metrics(*target, memo);
+                let inner = self.metrics(*target, memo, depth, chain);
                 Metrics {
                     chain: inner.chain.saturating_add(1),
                     ..inner
@@ -869,7 +902,7 @@ impl Builder {
                     chain: 0,
                 };
                 for child in self.children(id) {
-                    let inner = self.metrics(child, memo);
+                    let inner = self.metrics(child, memo, depth, chain);
                     total.nodes = total.nodes.saturating_add(inner.nodes);
                     total.depth = total.depth.max(inner.depth);
                     total.chain = total.chain.max(inner.chain);

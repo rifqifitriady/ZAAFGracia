@@ -28,14 +28,23 @@ const MAX_EVAL_DEPTH: usize = 2 * (limits::MAX_SCHEMA_DEPTH + limits::MAX_REF_CH
 /// failed `required` is reported at the object, and the missing name is not returned. A
 /// violation anywhere below a property the schema does not declare is reported as
 /// `additionalProperties` at the object that holds that property.
+///
+/// The names in `pointer` are the schema's own, taken from the document that defined it, and they
+/// are escaped only as RFC 6901 asks (`~0`, `~1`). A name may hold any character, control
+/// characters included, so a caller that writes the pointer to a response or a log line escapes
+/// or sanitizes it segment by segment first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     pub keyword: Keyword,
     pub pointer: String,
 }
 
-/// The budget that ended a validation. This is the gateway's own limit, not a fault of the
-/// client's body: the caller answers it with its own code and counts it separately.
+/// The budget that ended a validation. `Steps` and `Time` are the gateway's own limits, not a
+/// fault of the client's body: the caller answers them with its own code and counts them
+/// separately. `Depth` is different: it is the nesting of the client's value, so it is a measure
+/// of the body. A caller that already refuses a body that is nested too deep when it reads it
+/// (the request body is malformed) treats `Depth` as the same refusal, and uses this limit only
+/// as a second guard behind that check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Budget {
     /// `ValidateLimits::max_steps` was reached.
