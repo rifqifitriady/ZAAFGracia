@@ -2,23 +2,25 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use gateway_config::{
     BackendProtocol, CompiledActiveHealth, CompiledBackend, CompiledConfig, CompiledEndpoint,
-    CompiledRoute, Policy, Problem,
+    CompiledRoute, Policy, Problem, SecretBundle, parse_jwks_url,
 };
 use gateway_policy::registry::credential_registry;
 use gateway_policy::{PolicySet, StateReset};
 
 use crate::cache::route::{self as cache_route, RouteCache};
 use crate::health::{EndpointState, HealthReset, HealthTicket, ProbeTarget, UpstreamHealth};
+use crate::introspection::{Client as IntrospectionClient, IntrospectionSet};
+use crate::introspection_http::HttpsTransport;
 use crate::lifecycle::Drain;
 use crate::plugin_step::PluginSet;
 use crate::python_set::PythonSet;
-use crate::tls::{CaBundle, backend_cas};
+use crate::tls::{CaBundle, backend_cas, read_ca_bundle};
 use crate::weighted::WeightedCursor;
 
 pub const ENDPOINT_UNRESOLVED: &str = "ENDPOINT_UNRESOLVED";
@@ -49,6 +51,12 @@ pub struct Snapshot {
     /// process registry of `gateway-policy`, because a set changes on its own
     /// channel between two generations. This state holds handles to them.
     policies: Arc<PolicySet>,
+    /// The introspection clients of this generation: the transports, which
+    /// hold the client credentials, and the calls in progress. Bound once after
+    /// `prepare`, when the secret bundle is known (`bind_introspection`); a
+    /// route that binds an `introspection` policy of a snapshot that was never
+    /// bound refuses every request (fail closed).
+    introspection: OnceLock<Arc<IntrospectionSet>>,
     /// Upstream health of every backend with `health` (E3); endpoint states
     /// are shared with other generations by key.
     health: UpstreamHealth,
@@ -180,6 +188,7 @@ impl Snapshot {
                 plugins: None,
                 python: None,
                 policies,
+                introspection: OnceLock::new(),
                 health,
                 cache,
                 drain: Arc::new(Drain::default()),
@@ -220,6 +229,78 @@ impl Snapshot {
 
     pub fn policies(&self) -> &Arc<PolicySet> {
         &self.policies
+    }
+
+    /// Builds the introspection clients of the policies a route binds, from the
+    /// bundle of this generation: parses each `endpoint`, reads each `ca_file`
+    /// (a PEM bundle that replaces the system trust store for that endpoint;
+    /// a file that cannot be used is an error, never a fall back to the system
+    /// store) and takes the client secret or token out of `secrets`. Blocking
+    /// file I/O: call it from the prepare or reload thread, never from the
+    /// request path. Errors carry `TLS_UNAVAILABLE`, `TLS_INVALID`,
+    /// `SECRET_MISSING` or `INVALID_VALUE` with the pointer of the policy
+    /// field. Calling it again does nothing.
+    pub fn bind_introspection(&self, secrets: &SecretBundle) -> Result<(), Problem> {
+        if self.introspection.get().is_some() {
+            return Ok(());
+        }
+        let mut clients = Vec::new();
+        for core in self.policies.introspections() {
+            let Some((i, policy)) = self
+                .config
+                .native
+                .spec
+                .policies
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| match p {
+                    Policy::Introspection(p) if p.id == core.policy_id() => Some((i, p)),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let pointer = format!("/spec/policies/{i}");
+            let url = parse_jwks_url(&policy.endpoint).ok_or_else(|| {
+                Problem::new(
+                    gateway_config::codes::INVALID_VALUE,
+                    format!("{pointer}/endpoint"),
+                    "endpoint is not an https URL with a DNS host",
+                )
+            })?;
+            let ca = match &policy.ca_file {
+                None => None,
+                Some(ca_file) => Some(read_ca_bundle(ca_file, &format!("{pointer}/ca_file"))?),
+            };
+            let (name, reference) = policy.secret_refs().into_iter().next().ok_or_else(|| {
+                Problem::new(
+                    gateway_config::codes::INVALID_VALUE,
+                    format!("{pointer}/client_auth"),
+                    "client_auth names no secret",
+                )
+            })?;
+            let secret = secrets.get(reference).ok_or_else(|| {
+                Problem::new(
+                    gateway_config::SECRET_MISSING,
+                    format!("{pointer}/client_auth/{name}"),
+                    "the secret this reference names is not in the bundle",
+                )
+            })?;
+            let transport = HttpsTransport::new(policy, url, ca, secret.value.expose(), &pointer)?;
+            clients.push(IntrospectionClient::new(core, Arc::new(transport)));
+        }
+        self.install_introspection(IntrospectionSet::new(clients));
+        Ok(())
+    }
+
+    /// Installs the clients of this generation; the first set stays.
+    pub(crate) fn install_introspection(&self, set: IntrospectionSet) {
+        let _ = self.introspection.set(Arc::new(set));
+    }
+
+    /// The introspection clients, once bound.
+    pub fn introspection(&self) -> Option<&Arc<IntrospectionSet>> {
+        self.introspection.get()
     }
 
     pub fn health(&self) -> &UpstreamHealth {
@@ -440,5 +521,192 @@ impl SnapshotStore {
         cache_route::publish(next.config(), &next.cache);
         self.current.store(next);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_config::{CompileContext, Secret, SecretEntry, compile_config, parse_config};
+    use serde_json::{Value, json};
+
+    /// The minimal example with its route behind an introspection policy
+    /// `idp`; `extra` is merged into the policy.
+    fn config(extra: Value) -> CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut policy = json!({
+            "id": "idp", "kind": "introspection", "endpoint": "https://idp.example.test/introspect",
+            "issuer": "https://idp.example.test", "audience": "orders",
+            "client_auth": {"type": "client_secret_basic", "client_id": "gateway",
+                            "client_secret_ref": "idp-client-secret"},
+            "allow_any_authenticated": true
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            policy[key] = value.clone();
+        }
+        doc["spec"]["policies"] = json!([policy]);
+        doc["spec"]["routes"][0]["policy_ids"] = json!(["idp"]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        compile_config(native, &CompileContext::standalone()).unwrap()
+    }
+
+    fn bundle(value: &[u8]) -> SecretBundle {
+        SecretBundle::from_entries(vec![SecretEntry {
+            id: "idp-client-secret".into(),
+            version: "1".into(),
+            media_type: "text/plain".into(),
+            sha256: openssl::sha::sha256(value),
+            value: Secret::new(value.to_vec()),
+        }])
+        .unwrap()
+    }
+
+    fn certificate_pem() -> Vec<u8> {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::{X509Builder, X509NameBuilder};
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "idp.example.test").unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        builder.build().to_pem().unwrap()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zaaf-snapshot-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn problem(result: Result<(), Problem>) -> (&'static str, String) {
+        let problem = result.unwrap_err();
+        (problem.code, problem.pointer)
+    }
+
+    #[test]
+    fn a_snapshot_has_no_introspection_clients_until_they_are_bound() {
+        let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
+        assert!(snapshot.introspection().is_none());
+        snapshot
+            .bind_introspection(&bundle(b"s3cret-value"))
+            .unwrap();
+        let set = snapshot.introspection().expect("bound");
+        assert_eq!(set.len(), 1);
+        let route = &snapshot.config().routes[0];
+        assert!(
+            set.for_route(snapshot.policies(), &route.policy_ids)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn binding_twice_keeps_the_first_clients() {
+        let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
+        snapshot
+            .bind_introspection(&bundle(b"s3cret-value"))
+            .unwrap();
+        let first = Arc::as_ptr(snapshot.introspection().unwrap());
+        // The second bundle lacks the secret: it is not even looked at.
+        snapshot.bind_introspection(&SecretBundle::empty()).unwrap();
+        assert_eq!(Arc::as_ptr(snapshot.introspection().unwrap()), first);
+    }
+
+    #[test]
+    fn a_secret_the_bundle_lacks_refuses_the_bind_and_leaves_the_snapshot_unbound() {
+        let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
+        assert_eq!(
+            problem(snapshot.bind_introspection(&SecretBundle::empty())),
+            (
+                gateway_config::SECRET_MISSING,
+                "/spec/policies/0/client_auth/client_secret_ref".to_string()
+            )
+        );
+        assert!(snapshot.introspection().is_none());
+    }
+
+    #[test]
+    fn a_credential_that_cannot_be_a_header_value_refuses_the_bind() {
+        let doc = json!({"client_auth": {"type": "bearer", "token_ref": "idp-client-secret"}});
+        let snapshot = Snapshot::prepare(config(doc), 1).unwrap();
+        let problem = problem(snapshot.bind_introspection(&bundle(b"has a space")));
+        assert_eq!(
+            problem,
+            (
+                gateway_config::codes::INVALID_VALUE,
+                "/spec/policies/0/client_auth".to_string()
+            )
+        );
+        assert!(snapshot.introspection().is_none());
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_used_refuses_the_bind_and_never_falls_back_to_the_system_store() {
+        let dir = scratch("ca");
+        let missing = dir.join("missing.pem");
+        let snapshot =
+            Snapshot::prepare(config(json!({"ca_file": missing.to_str().unwrap()})), 1).unwrap();
+        assert_eq!(
+            problem(snapshot.bind_introspection(&bundle(b"s3cret-value"))),
+            (
+                crate::tls::TLS_UNAVAILABLE,
+                "/spec/policies/0/ca_file".to_string()
+            )
+        );
+        assert!(snapshot.introspection().is_none());
+
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, b"not pem").unwrap();
+        let snapshot =
+            Snapshot::prepare(config(json!({"ca_file": junk.to_str().unwrap()})), 1).unwrap();
+        assert_eq!(
+            problem(snapshot.bind_introspection(&bundle(b"s3cret-value"))),
+            (
+                crate::tls::TLS_INVALID,
+                "/spec/policies/0/ca_file".to_string()
+            )
+        );
+        assert!(snapshot.introspection().is_none());
+
+        let good = dir.join("ca.pem");
+        std::fs::write(&good, certificate_pem()).unwrap();
+        let snapshot =
+            Snapshot::prepare(config(json!({"ca_file": good.to_str().unwrap()})), 1).unwrap();
+        snapshot
+            .bind_introspection(&bundle(b"s3cret-value"))
+            .unwrap();
+        assert_eq!(snapshot.introspection().map(|set| set.len()), Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_policy_no_route_binds_is_not_built() {
+        let mut config = config(json!({}));
+        for route in &mut config.routes {
+            route.policy_ids.clear();
+        }
+        let snapshot = Snapshot::prepare(config, 1).unwrap();
+        // Its secret is not in the bundle, and nothing asks for it.
+        snapshot.bind_introspection(&SecretBundle::empty()).unwrap();
+        assert_eq!(snapshot.introspection().map(|set| set.len()), Some(0));
     }
 }

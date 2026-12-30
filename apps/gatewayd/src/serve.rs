@@ -409,7 +409,8 @@ impl FirstGeneration {
 
 /// The startup steps before any socket is handed to Pingora, in order:
 /// `check_refs`, `listener_tls_with`, `PluginSet::prepare` (plugin roots resolve against
-/// `config_dir`), `PythonSet::prepare`, the panic hook, `probe_listeners`, `Snapshot::prepare`.
+/// `config_dir`), `PythonSet::prepare`, the panic hook, `probe_listeners`, `Snapshot::prepare`,
+/// `bind_introspection`.
 /// Standalone `serve` and the first managed snapshot share it.
 pub(crate) fn prepare_first(
     config: CompiledConfig,
@@ -455,6 +456,10 @@ pub(crate) fn prepare_first(
     let snapshot = Snapshot::prepare(config, 1)?
         .with_plugins(plugins)
         .with_python(python);
+    // The introspection clients take their credentials from this bundle (only a
+    // managed node has one: a standalone process refuses the kind). A CA file or
+    // a secret that cannot be used refuses the start before any socket is bound.
+    snapshot.bind_introspection(secrets)?;
     Ok(FirstGeneration {
         snapshot,
         tls,
@@ -1686,6 +1691,100 @@ mod tests {
         };
         child_check!(none.snapshot.python().is_none(), "a set without entries");
         println!("FIRST_GENERATION_OK");
+    }
+
+    /// The minimal example on a free listener, its route behind an
+    /// introspection policy whose client secret is `idp-client-secret`.
+    fn introspection_config(ca_file: Option<&str>) -> gateway_config::CompiledConfig {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        doc["spec"]["listeners"][0]["address"] = serde_json::json!(format!("127.0.0.1:{port}"));
+        let mut policy = serde_json::json!({
+            "id": "idp", "kind": "introspection", "endpoint": "https://idp.example.test/introspect",
+            "issuer": "https://idp.example.test", "audience": "orders",
+            "client_auth": {"type": "client_secret_basic", "client_id": "gateway",
+                            "client_secret_ref": "idp-client-secret"},
+            "allow_any_authenticated": true
+        });
+        if let Some(ca_file) = ca_file {
+            policy["ca_file"] = serde_json::json!(ca_file);
+        }
+        doc["spec"]["policies"] = serde_json::json!([policy]);
+        doc["spec"]["routes"][0]["policy_ids"] = serde_json::json!(["idp"]);
+        let native = gateway_config::parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        gateway_config::compile_config(native, &gateway_config::CompileContext::standalone())
+            .unwrap()
+    }
+
+    /// Re-exec helper (`prepare_first` installs the process-wide panic hook).
+    #[test]
+    #[ignore = "re-exec helper for the_first_generation_binds_its_introspection_clients"]
+    fn introspection_first_generation_child() {
+        if std::env::var_os(CHILD_ENV).is_none() {
+            return;
+        }
+        let dir = std::path::Path::new(".");
+        let secret = gateway_config::SecretEntry {
+            id: "idp-client-secret".into(),
+            version: "1".into(),
+            media_type: "text/plain".into(),
+            sha256: openssl::sha::sha256(b"a-long-client-secret"),
+            value: gateway_config::Secret::new(b"a-long-client-secret".to_vec()),
+        };
+        let bundle = SecretBundle::from_entries(vec![secret]).unwrap();
+        // A CA file that is not there refuses the start: no fall back to the system store.
+        match prepare_first(
+            introspection_config(Some("/nonexistent/zaaf-idp-ca.pem")),
+            dir,
+            &bundle,
+        ) {
+            Err(error) => {
+                child_check!(error.code == "TLS_UNAVAILABLE", "code {}", error.code);
+                child_check!(
+                    error.pointer == "/spec/policies/0/ca_file",
+                    "pointer {}",
+                    error.pointer
+                );
+                child_check!(exit_code(&error) == 3, "exit code {}", exit_code(&error));
+            }
+            Ok(_) => child_fail!("an unusable ca_file did not refuse the start"),
+        }
+        // A secret the bundle lacks refuses it too.
+        match prepare_first(introspection_config(None), dir, &SecretBundle::empty()) {
+            Err(error) => child_check!(
+                error.code == gateway_config::SECRET_MISSING,
+                "code {}",
+                error.code
+            ),
+            Ok(_) => child_fail!("a missing secret did not refuse the start"),
+        }
+        // With the secret the first generation carries its clients.
+        let Ok(first) = prepare_first(introspection_config(None), dir, &bundle) else {
+            child_fail!("a usable introspection policy refused the start");
+        };
+        child_check!(
+            first.snapshot.introspection().map(|set| set.len()) == Some(1),
+            "the snapshot is not bound"
+        );
+        println!("FIRST_GENERATION_OK");
+    }
+
+    #[test]
+    fn the_first_generation_binds_its_introspection_clients() {
+        let out = run_child("serve::tests::introspection_first_generation_child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert!(stdout.contains("FIRST_GENERATION_OK"), "{stdout}\n{stderr}");
     }
 
     #[test]

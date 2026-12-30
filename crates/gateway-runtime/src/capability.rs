@@ -4,9 +4,9 @@
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
 //! JWT and rate-limit policies, JWT identity and authorization policies, Lua
-//! plugins and Python plugins are enforced by this build. Credential sets
-//! and API key policies are enforced by a managed node only: a standalone
-//! process refuses them. The response cache
+//! plugins and Python plugins are enforced by this build. Credential sets,
+//! API key policies and introspection policies are enforced by a managed node
+//! only: a standalone process refuses them. The response cache
 //! is enforced for public responses only: a `partition` other than `none`
 //! needs the identity work of E2 and is refused until then.
 
@@ -87,6 +87,15 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
                     CAPABILITY_UNAVAILABLE,
                     format!("/spec/policies/{i}"),
                     "an api_key policy needs a managed node: the control plane sends the keys",
+                ));
+            }
+            // The client credentials of an introspection policy are secret
+            // references, and a standalone process has no bundle to resolve them from.
+            if matches!(policy, Policy::Introspection(_)) {
+                problems.push(Problem::new(
+                    CAPABILITY_UNAVAILABLE,
+                    format!("/spec/policies/{i}"),
+                    "an introspection policy needs a managed node: its client credentials are secret references",
                 ));
             }
         }
@@ -350,8 +359,10 @@ fn response_cache_warnings(config: &CompiledConfig) -> Vec<Problem> {
             ));
         }
         let authenticated = spec.policies.iter().any(|p| {
-            matches!(p, Policy::Jwt(_) | Policy::ApiKey(_))
-                && route.policy_ids.iter().any(|id| id == p.id())
+            matches!(
+                p,
+                Policy::Jwt(_) | Policy::ApiKey(_) | Policy::Introspection(_)
+            ) && route.policy_ids.iter().any(|id| id == p.id())
         });
         if authenticated
             && cache.partition == CachePartition::None

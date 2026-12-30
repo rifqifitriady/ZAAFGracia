@@ -46,7 +46,7 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
         None
     };
     let spec = &config.native.spec;
-    let mut warnings = unresolved_references(&spec.listeners);
+    let mut warnings = unresolved_references(&spec.listeners, &spec.policies);
     warnings.extend(gateway_runtime::authorization_warnings(&config));
     warnings.extend(gateway_runtime::credential_warnings(&config));
     if spec.routes.is_empty() {
@@ -130,7 +130,10 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
 
 /// Secret references cannot be resolved by `check` (it has no bundle): each
 /// one is reported so an operator knows the check did not cover it.
-fn unresolved_references(listeners: &[gateway_config::Listener]) -> Vec<Problem> {
+fn unresolved_references(
+    listeners: &[gateway_config::Listener],
+    policies: &[gateway_config::Policy],
+) -> Vec<Problem> {
     let mut warnings = Vec::new();
     for (i, listener) in listeners.iter().enumerate() {
         if let Some(tls) = &listener.tls {
@@ -151,6 +154,14 @@ fn unresolved_references(listeners: &[gateway_config::Listener]) -> Vec<Problem>
             warnings.push(unresolved(format!(
                 "/spec/listeners/{i}/client_auth/ca_ref"
             )));
+        }
+    }
+    // The client credentials of an introspection policy are always references.
+    for (i, policy) in policies.iter().enumerate() {
+        if let gateway_config::Policy::Introspection(introspection) = policy {
+            for (name, _) in introspection.secret_refs() {
+                warnings.push(unresolved(format!("/spec/policies/{i}/client_auth/{name}")));
+            }
         }
     }
     warnings

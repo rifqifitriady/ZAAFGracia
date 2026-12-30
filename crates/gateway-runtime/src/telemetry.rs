@@ -73,6 +73,17 @@ impl Telemetry for GatewayTelemetry {
     fn upstream_probe(&self, backend: &str, result: &'static str, duration: Option<Duration>) {
         self.metrics.upstream_probe(backend, result, duration);
     }
+
+    fn introspection(
+        &self,
+        policy: &str,
+        outcome: &'static str,
+        call: Option<Duration>,
+        cache_entries: u64,
+    ) {
+        self.metrics
+            .introspection(policy, outcome, call, cache_entries);
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +117,31 @@ mod tests {
             &CompileContext::standalone(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_introspection_request_reaches_the_metrics_with_its_policy_and_outcome() {
+        let metrics = Arc::new(Metrics::new("t"));
+        let telemetry = GatewayTelemetry::new(Arc::clone(&metrics));
+        telemetry.introspection("idp", "active", Some(Duration::from_millis(20)), 3);
+        telemetry.introspection("idp", "hit", None, 3);
+        let text = metrics.render();
+        assert!(
+            text.contains(
+                "gatewayd_introspection_requests_total{policy=\"idp\",outcome=\"active\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "gatewayd_introspection_requests_total{policy=\"idp\",outcome=\"hit\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("gatewayd_introspection_cache_entries{policy=\"idp\"} 3"),
+            "{text}"
+        );
     }
 
     #[test]

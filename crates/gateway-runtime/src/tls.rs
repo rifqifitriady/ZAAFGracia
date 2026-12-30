@@ -86,6 +86,21 @@ pub fn listener_certificate_not_after(listeners: &[CompiledListener]) -> Vec<(St
         .collect()
 }
 
+/// Reads one PEM CA bundle (the `ca_file` of an `introspection` policy).
+/// `pointer` names the field in the problem; the path and the contents are never
+/// echoed.
+pub fn read_ca_bundle(path: &str, pointer: &str) -> Result<CaBundle, Problem> {
+    let pem = read(path, pointer, "CA file")?;
+    match X509::stack_from_pem(&pem) {
+        Ok(certs) if !certs.is_empty() => Ok(Arc::new(certs.into_boxed_slice())),
+        _ => Err(Problem::new(
+            TLS_INVALID,
+            pointer,
+            "CA file is not a PEM certificate bundle",
+        )),
+    }
+}
+
 /// Loads the `ca_file` of every TLS backend, in backend order (`None` when
 /// the backend is plaintext or uses the system trust store).
 pub fn backend_cas(backends: &[CompiledBackend]) -> Result<Vec<Option<CaBundle>>, Problem> {
@@ -96,16 +111,7 @@ pub fn backend_cas(backends: &[CompiledBackend]) -> Result<Vec<Option<CaBundle>>
             let Some(ca_file) = backend.tls.as_ref().and_then(|t| t.ca_file.as_deref()) else {
                 return Ok(None);
             };
-            let pointer = format!("/spec/backends/{i}/tls/ca_file");
-            let pem = read(ca_file, &pointer, "CA file")?;
-            match X509::stack_from_pem(&pem) {
-                Ok(certs) if !certs.is_empty() => Ok(Some(Arc::new(certs.into_boxed_slice()))),
-                _ => Err(Problem::new(
-                    TLS_INVALID,
-                    pointer,
-                    "CA file is not a PEM certificate bundle",
-                )),
-            }
+            read_ca_bundle(ca_file, &format!("/spec/backends/{i}/tls/ca_file")).map(Some)
         })
         .collect()
 }
@@ -336,6 +342,35 @@ mod tests {
             listener_certificate_not_after(&listeners),
             [("https".to_string(), 2_000_000_000.0)]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ca_bundle_is_read_whole_and_a_bad_file_names_the_field_and_never_the_path() {
+        let dir = std::env::temp_dir().join(format!("zaaf-tls-ca-bundle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("ca.pem");
+        let mut pem = certificate(2_000_000_000);
+        pem.extend(certificate(2_000_000_000));
+        std::fs::write(&good, pem).unwrap();
+        let bundle = read_ca_bundle(good.to_str().unwrap(), "/spec/policies/3/ca_file").unwrap();
+        assert_eq!(bundle.len(), 2);
+
+        let missing = dir.join("none-secret-name.pem");
+        let problem = read_ca_bundle(missing.to_str().unwrap(), "/spec/policies/3/ca_file")
+            .err()
+            .unwrap();
+        assert_eq!(problem.code, TLS_UNAVAILABLE);
+        assert_eq!(problem.pointer, "/spec/policies/3/ca_file");
+        assert!(!problem.message.contains("none-secret-name"));
+
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, b"not a certificate").unwrap();
+        let problem = read_ca_bundle(junk.to_str().unwrap(), "/spec/policies/3/ca_file")
+            .err()
+            .unwrap();
+        assert_eq!(problem.code, TLS_INVALID);
+        assert_eq!(problem.pointer, "/spec/policies/3/ca_file");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
