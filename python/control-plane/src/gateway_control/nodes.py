@@ -342,7 +342,7 @@ async def list_nodes(
         )
         rows = await status_store.page(conn, set_id, after, limit)
         generations = {k.id: k.generation for k in await credentials_store.list_key_sets(conn, set_id)}
-        answered = await credentials_store.node_statuses_of(conn, [r.node_id for r in rows])
+        answered = await credentials_store.node_statuses_of(conn, set_id, [r.node_id for r in rows])
     # The desired revision of every node is the rollout's target or its baseline, at the current epoch.
     refs: dict[int, dict[str, Any] | None] = {}
     if latest is not None:

@@ -397,11 +397,11 @@ async def node_statuses(conn: Connection, set_id: UUID) -> list[NodeCredentialSt
     return [NodeCredentialStatus(**row) for row in await cursor.fetchall()]
 
 
-async def node_statuses_of(conn: Connection, node_ids: list[str]) -> dict[str, list[NodeCredentialStatus]]:
+async def node_statuses_of(conn: Connection, set_id: UUID, node_ids: list[str]) -> dict[str, list[NodeCredentialStatus]]:
     cursor = await conn.execute(
         """SELECT node_id, key_set, epoch, generation, result, error_code, updated_at FROM node_credential_status
-           WHERE node_id = ANY(%s) ORDER BY key_set COLLATE "C" """,
-        (node_ids,),
+           WHERE set_id = %s AND node_id = ANY(%s) ORDER BY key_set COLLATE "C" """,
+        (set_id, node_ids),
     )
     found: dict[str, list[NodeCredentialStatus]] = {}
     for row in await cursor.fetchall():
