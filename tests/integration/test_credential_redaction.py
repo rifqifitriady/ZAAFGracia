@@ -17,7 +17,7 @@ import pytest
 from control_plane import ControlPlane, ManagedNode, keep_logs_on_failure, wait_for
 from pgcluster import PgServer, postgres_17
 from pki import TestCa
-from test_api_key import Keys, code, keyed_document
+from test_api_key import Keys, altered, code, keyed_document, unknown
 from upstreams import free_port
 
 __all__ = ["keep_logs_on_failure"]  # fixture
@@ -78,6 +78,23 @@ def renderings(key: str) -> dict[str, bytes]:
     }
 
 
+def render(cell: Any) -> bytes:
+    """A database value as text a search can read: a `bytea` cell as its raw bytes and as contiguous hex in both cases
+    (psycopg returns bytes, whose repr is neither), a list or a mapping cell by its parts."""
+    if isinstance(cell, (bytes, bytearray, memoryview)):
+        raw = bytes(cell)
+        return b"|".join((raw, raw.hex().encode(), raw.hex().upper().encode()))
+    if isinstance(cell, (list, tuple)):
+        return b",".join(render(part) for part in cell)
+    if isinstance(cell, dict):
+        return b",".join(render(key) + b":" + render(value) for key, value in cell.items())
+    return str(cell).encode()
+
+
+def dump(conn: psycopg.Connection[Any], query: str, params: tuple[Any, ...] = ()) -> bytes:
+    return b"\n".join(b"\t".join(render(cell) for cell in row) for row in conn.execute(query, params))  # type: ignore[arg-type]
+
+
 def found_in(texts: dict[str, bytes], needles: dict[str, bytes]) -> set[str]:
     return {f"{where}: {name}" for where, data in texts.items() for name, needle in needles.items() if needle in data}
 
@@ -92,8 +109,8 @@ def test_the_secret_half_of_a_key_reaches_no_log_no_status_no_cache_and_no_datab
     node, port = start_node(), free_port()
     cp.publish(keys.set_id, keyed_document(node, port, echo))
     wait_for(lambda: code(port, created["key"]) == 200, 15, "the key to be accepted")
-    altered = created["key"][:-1] + ("A" if not created["key"].endswith("A") else "B")
-    assert code(port, altered) == 401 and code(port, WRONG_CANARY) == 401
+    stranger = unknown()
+    assert code(port, altered(created["key"])) == 401 and code(port, stranger) == 401 and code(port, WRONG_CANARY) == 401
 
     rotated = cp.call("POST", f"{keys.base}/partners/credentials/{created['id']}/rotate", json={"overlap_seconds": 3600})
     assert rotated.status_code == 201, rotated.text
@@ -106,9 +123,9 @@ def test_the_secret_half_of_a_key_reaches_no_log_no_status_no_cache_and_no_datab
 
     with psycopg.connect(cp.dsn, autocommit=True) as conn:
         tables = [row[0] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")]
-        dump = {f"table {name}": "\n".join(str(row) for row in conn.execute(f'SELECT * FROM "{name}"')).encode() for name in tables}
+        tables_text = {f"table {name}": dump(conn, f'SELECT * FROM "{name}"') for name in tables}
     texts: dict[str, bytes] = {
-        **dump,
+        **tables_text,
         "api log": (tmp_path / "api.stderr").read_bytes(),
         "distributor log": (tmp_path / "distributor.stderr").read_bytes(),
         "node log": node.log_path.read_bytes(),
@@ -131,6 +148,10 @@ def test_the_secret_half_of_a_key_reaches_no_log_no_status_no_cache_and_no_datab
     assert found_in(texts, needles) == set()
     # The response that shows a key shows it once: the creating answer holds it, nothing later does.
     assert found_in({"create answers": b"\n".join(answers)}, needles) != set()
-    # The scan can fail: the same search finds every rendering planted in an output.
+    # The scan can fail: the same search finds every rendering planted in an output, and a secret in a `bytea` cell
+    # is found through the path the database dump takes.
     planted = {"planted": b"\n".join(value for key, value in needles.items())}
     assert {name.split(": ", 1)[1] for name in found_in(planted, needles)} == set(needles)
+    with psycopg.connect(cp.dsn, autocommit=True) as conn:
+        as_bytea = {"planted bytea": dump(conn, "SELECT %s::bytea, %s::text[]", (renderings(created["key"])["raw"], [secret_half(created["key"])]))}
+    assert {name.split(": ", 1)[1] for name in found_in(as_bytea, needles)} >= {"raw (first)", "hex (first)", "HEX (first)", "secret half (first)"}

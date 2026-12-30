@@ -15,6 +15,7 @@ import pytest
 from conftest import RunningDistributor, insert_set, publish_document, register_node, rows
 from fake_node import FakeNode, apply_result
 from psycopg.rows import dict_row
+from test_distributor import wait_until
 
 from gateway_control import api_keys
 from gateway_control.distributor import credential_lane
@@ -41,22 +42,22 @@ def db(dsn: str, work: Callable[[psycopg.AsyncConnection[dict[str, Any]]], Any])
     return asyncio.run(run())
 
 
-def seed(dsn: str, set_id: str) -> None:
-    """A key set with one verifier key, a consumer and one credential."""
+def seed(dsn: str, set_id: str, verifier: bytes = bytes([9]) * 32) -> str:
+    """A key set with one verifier key, a consumer and one credential; returns the credential's lookup id as text."""
 
-    async def work(conn: psycopg.AsyncConnection[dict[str, Any]]) -> None:
+    async def work(conn: psycopg.AsyncConnection[dict[str, Any]]) -> str:
         sid = UUID(set_id)
         await store.create_key_set(conn, sid, KEY_SET, 366, "test")
-        await store.add_verifier_key(conn, sid, KEY_SET, 1, WRAP.seal(bytes([9]) * 32, aad=api_keys.verifier_key_aad(sid, KEY_SET, 1)))
+        await store.add_verifier_key(conn, sid, KEY_SET, 1, WRAP.seal(verifier, aad=api_keys.verifier_key_aad(sid, KEY_SET, 1)))
         await store.create_consumer(conn, sid, KEY_SET, "acme", "default", None, ["orders:read"], [], "test")
-        await add_credential(conn, sid)
+        return await add_credential(conn, sid, verifier)
 
-    db(dsn, work)
+    return str(db(dsn, work))
 
 
-async def add_credential(conn: psycopg.AsyncConnection[dict[str, Any]], sid: UUID) -> str:
+async def add_credential(conn: psycopg.AsyncConnection[dict[str, Any]], sid: UUID, verifier: bytes = bytes([9]) * 32) -> str:
     new = api_keys.generate()
-    await store.insert_credential(conn, sid, KEY_SET, new.lookup_id, "acme", 1, api_keys.mac(bytes([9]) * 32, new.lookup_id, new.secret), None, "test", datetime.now(UTC) + timedelta(days=3))
+    await store.insert_credential(conn, sid, KEY_SET, new.lookup_id, "acme", 1, api_keys.mac(verifier, new.lookup_id, new.secret), None, "test", datetime.now(UTC) + timedelta(days=3))
     await conn.execute("SELECT 1 FROM key_sets WHERE set_id = %s AND id = %s FOR UPDATE", (sid, KEY_SET))
     await store.commit_change(conn, sid, KEY_SET, [("upsert_credential", api_keys.lookup_text(new.lookup_id))])
     return api_keys.lookup_text(new.lookup_id)
@@ -98,7 +99,7 @@ def world(database: str, make_settings: Callable[..., Settings], distributor_sec
           start_distributor: Callable[..., RunningDistributor], monkeypatch: pytest.MonkeyPatch) -> Any:
     set_id = insert_set(database, "partners-set")
     register_node(database, "edge-1", set_id)
-    seed(database, set_id)
+    credential = seed(database, set_id)
     monkeypatch.setattr(credential_lane, "SPACING_SECONDS", 0.05)
     running = start_distributor(settings=make_settings(distributor=distributor_section, secrets=secrets_section))
 
@@ -106,7 +107,7 @@ def world(database: str, make_settings: Callable[..., Settings], distributor_sec
         pass
 
     w = World()
-    w.dsn, w.set_id, w.running = database, set_id, running  # type: ignore[attr-defined]
+    w.dsn, w.set_id, w.running, w.credential = database, set_id, running, credential  # type: ignore[attr-defined]
     return w
 
 
@@ -116,13 +117,13 @@ def test_a_snapshot_that_declares_a_key_set_waits_for_its_acknowledgement(world:
     full = credential_message(node, "credential_set")
     assert full.key_set_id == KEY_SET and full.generation == 2 and len(full.credentials) == 1 and len(full.verifier_keys) == 1
     assert [c.id for c in full.consumers] == ["acme"] and full.credentials[0].consumer_index == 0
-    assert rows(world.dsn, "SELECT held_reason FROM node_status WHERE node_id = 'edge-1'") == [("credentials_pending",)]
+    wait_until(lambda: rows(world.dsn, "SELECT held_reason FROM node_status WHERE node_id = 'edge-1'") == [("credentials_pending",)], timeout=10)
     node.no_snapshot(0.5)  # not before the acknowledgement
     node.send(result("edge-1", full))
     snapshot = node.snapshot()
     node.send(apply_result("edge-1", snapshot))
-    assert rows(world.dsn, "SELECT held_reason FROM node_status WHERE node_id = 'edge-1'") == [(None,)]
-    assert rows(world.dsn, "SELECT key_set, generation, result FROM node_credential_status") == [(KEY_SET, 2, "ack")]
+    wait_until(lambda: rows(world.dsn, "SELECT held_reason FROM node_status WHERE node_id = 'edge-1'") == [(None,)], timeout=10)
+    wait_until(lambda: rows(world.dsn, "SELECT key_set, generation, result FROM node_credential_status") == [(KEY_SET, 2, "ack")], timeout=10)
 
 
 def test_a_revocation_reaches_a_connected_node_as_one_delta(world: Any, connect_node: Callable[..., FakeNode]) -> None:
@@ -134,7 +135,7 @@ def test_a_revocation_reaches_a_connected_node_as_one_delta(world: Any, connect_
     assert (delta.base_generation, delta.generation) == (2, 3) and [api_keys.lookup_text(bytes(r.lookup_id)) for r in delta.revoked] == [revoked]
     assert len(delta.result_sha256) == 32
     node.send(result("edge-1", delta))
-    assert rows(world.dsn, "SELECT generation FROM node_credential_status") == [(3,)]
+    wait_until(lambda: rows(world.dsn, "SELECT generation FROM node_credential_status") == [(3,)], timeout=10)
 
 
 def test_changes_during_an_unacknowledged_message_are_coalesced(world: Any, connect_node: Callable[..., FakeNode]) -> None:
@@ -172,7 +173,7 @@ def test_a_nack_of_a_full_set_closes_the_stream(world: Any, connect_node: Callab
     node.send(result("edge-1", credential_message(node, "credential_set"), ack=False, code="CREDENTIAL_SET_INVALID"))
     code, details = node.ended()
     assert (code.name, details) == ("UNAVAILABLE", "credential_nack")
-    assert rows(world.dsn, "SELECT result, error_code FROM node_credential_status") == [("nack", "CREDENTIAL_SET_INVALID")]
+    wait_until(lambda: rows(world.dsn, "SELECT result, error_code FROM node_credential_status") == [("nack", "CREDENTIAL_SET_INVALID")], timeout=10)
 
 
 def test_a_delta_that_fails_its_digest_is_answered_with_the_full_set_once(world: Any, connect_node: Callable[..., FakeNode]) -> None:
@@ -181,9 +182,15 @@ def test_a_delta_that_fails_its_digest_is_answered_with_the_full_set_once(world:
     node.send(result("edge-1", credential_message(node, "credential_set")))
     db(world.dsn, lambda conn: add_credential(conn, UUID(world.set_id)))
     delta = credential_message(node, "credential_delta")
-    node.send(result("edge-1", delta, ack=False, code="CREDENTIAL_BASE_MISMATCH"))
+    node.send(result("edge-1", delta, ack=False, code="CREDENTIAL_SET_INVALID"))
     full = credential_message(node, "credential_set")
     assert full.generation == delta.generation and len(full.credentials) == 2
+    # The node refuses that full set too: the stream closes, and no second full set was sent before it did.
+    node.send(result("edge-1", full, ack=False, code="CREDENTIAL_SET_INVALID"))
+    code, details = node.ended()
+    assert (code.name, details) == ("UNAVAILABLE", "credential_nack")
+    while (message := node.inbox.get_nowait()) is not None:
+        assert not message.HasField("credential_set"), "a second full set followed the refused one"
 
 
 def test_silence_after_a_message_closes_the_stream_at_the_deadline(world: Any, connect_node: Callable[..., FakeNode], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,20 +205,31 @@ def test_silence_after_a_message_closes_the_stream_at_the_deadline(world: Any, c
 def test_a_node_without_the_capability_is_shown_incompatible_and_gets_nothing(world: Any, connect_node: Callable[..., FakeNode]) -> None:
     publish_document(world.dsn, world.set_id, DOCUMENT)
     node = connect_node(world.running, "edge-1", capabilities=("routing", "managed"))
-    node.no_snapshot(1.0)
-    assert rows(world.dsn, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [("incompatible", ["credential_sets"])]
+    # Every message of the first seconds is looked at, the full set a capable node gets right after its Hello included.
+    deadline = time.monotonic() + 1.0
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            message = node.inbox.get(timeout=left)
+        except queue.Empty:
+            break
+        if message is None:
+            break
+        for kind in ("snapshot", "credential_set", "credential_delta"):
+            assert not message.HasField(kind), f"an incompatible node was sent a {kind}"
+    wait_until(
+        lambda: rows(world.dsn, "SELECT compatibility, missing_capabilities FROM node_status WHERE node_id = 'edge-1'") == [("incompatible", ["credential_sets"])],
+        timeout=10,
+    )
     assert rows(world.dsn, "SELECT count(*) FROM node_credential_status") == [(0,)]
-    try:
-        while (message := node.inbox.get_nowait()) is not None:
-            assert not message.HasField("credential_set") and not message.HasField("credential_delta")
-    except queue.Empty:
-        pass
 
 
 def test_a_key_set_of_another_deployment_set_is_never_sent(world: Any, connect_node: Callable[..., FakeNode], database: str) -> None:
+    own = world.credential
     other = insert_set(database, "other-set")
-    seed(database, other)
-    publish_document(world.dsn, world.set_id, DOCUMENT)
+    foreign = seed(database, other, bytes([7]) * 32)
+    assert foreign != own
+    publish_document(database, world.set_id, DOCUMENT)
     node = connect_node(world.running, "edge-1")
     full = credential_message(node, "credential_set")
-    assert len(full.credentials) == 1  # its own set's only
+    assert [api_keys.lookup_text(bytes(c.lookup_id)) for c in full.credentials] == [own]  # its own set's credential, not the other's
+    assert [bytes(v.key) for v in full.verifier_keys] == [bytes([9]) * 32]  # opened to its own set's bytes

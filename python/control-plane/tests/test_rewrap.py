@@ -233,20 +233,27 @@ def test_a_rewrap_tells_the_operator_to_restart_the_processes_and_a_dry_run_does
     assert "restart gateway-control serve and gateway-control distributor" in capsys.readouterr().out
 
 
+def seed_verifier_key(database: str, set_id: UUID, key_set: str, value: bytes) -> None:
+    """A key set with one verifier key sealed under the old key-encryption key."""
+    from gateway_control import api_keys
+
+    sealed = FileKeyWrap({"kek-test": OLD}, "kek-test").seal(value, aad=api_keys.verifier_key_aad(set_id, key_set, 1))
+    execute(database, "INSERT INTO key_sets (set_id, id, kind, created_by) VALUES (%s, %s, 'api_key', 'test')", (set_id, key_set))
+    execute(
+        database,
+        """INSERT INTO verifier_keys (set_id, key_set, vk_version, ciphertext, nonce, wrapped_key, wrap_nonce, kek_id)
+           VALUES (%s, %s, 1, %s, %s, %s, %s, %s)""",
+        (set_id, key_set, sealed.ciphertext, sealed.nonce, sealed.wrapped_key, sealed.wrap_nonce, sealed.kek_id),
+    )
+
+
 def test_verifier_keys_move_to_the_active_key_and_still_open(
     tmp_path: Path, database: str, issuer: FakeIssuer, gatewayd_bin: Path
 ) -> None:
     from gateway_control import api_keys
 
     set_id = UUID(insert_set(database, "partners-set"))
-    sealed = FileKeyWrap({"kek-test": OLD}, "kek-test").seal(bytes([5]) * 32, aad=api_keys.verifier_key_aad(set_id, "partners", 1))
-    execute(database, "INSERT INTO key_sets (set_id, id, kind, created_by) VALUES (%s, 'partners', 'api_key', 'test')", (set_id,))
-    execute(
-        database,
-        """INSERT INTO verifier_keys (set_id, key_set, vk_version, ciphertext, nonce, wrapped_key, wrap_nonce, kek_id)
-           VALUES (%s, 'partners', 1, %s, %s, %s, %s, %s)""",
-        (set_id, sealed.ciphertext, sealed.nonce, sealed.wrapped_key, sealed.wrap_nonce, sealed.kek_id),
-    )
+    seed_verifier_key(database, set_id, "partners", bytes([5]) * 32)
     assert cli.main(["rewrap-secrets", "--config", config(tmp_path, database, issuer, gatewayd_bin)]) == 0
     assert rows(database, "SELECT kek_id FROM verifier_keys") == [("kek-new",)]
     with psycopg.connect(database, autocommit=True) as conn:
@@ -254,3 +261,25 @@ def test_verifier_keys_move_to_the_active_key_and_still_open(
     assert row is not None
     moved = Sealed(bytes(row[0]), bytes(row[1]), bytes(row[2]), bytes(row[3]), row[4])
     assert FileKeyWrap({"kek-new": NEW}, "kek-new").open(moved, aad=api_keys.verifier_key_aad(set_id, "partners", 1)) == bytes([5]) * 32
+
+
+def test_a_dry_run_counts_secret_versions_and_verifier_keys_together_and_changes_neither(
+    tmp_path: Path, database: str, issuer: FakeIssuer, gatewayd_bin: Path, stored: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_verifier_key(database, UUID(stored), "partners", bytes([5]) * 32)
+    assert cli.main(["rewrap-secrets", "--dry-run", "--config", config(tmp_path, database, issuer, gatewayd_bin)]) == 0
+    assert "would rewrap: 3" in capsys.readouterr().out
+    assert {r[0] for r in rows(database, "SELECT kek_id FROM secret_versions")} == {"kek-test"}
+    assert rows(database, "SELECT kek_id FROM verifier_keys") == [("kek-test",)]
+
+
+def test_a_verifier_key_under_a_key_that_is_not_configured_is_failed_and_left_alone(
+    tmp_path: Path, database: str, issuer: FakeIssuer, gatewayd_bin: Path, stored: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_verifier_key(database, UUID(stored), "partners", bytes([5]) * 32)
+    execute(database, "UPDATE verifier_keys SET kek_id = 'kek-gone'")
+    assert cli.main(["rewrap-secrets", "--config", config(tmp_path, database, issuer, gatewayd_bin)]) == 1
+    out = capsys.readouterr().out
+    assert "rewrapped: 2" in out and "failed: 1" in out and "key ids that failed: kek-gone" in out
+    assert rows(database, "SELECT kek_id FROM verifier_keys") == [("kek-gone",)]
+    assert {r[0] for r in rows(database, "SELECT kek_id FROM secret_versions")} == {"kek-new"}
