@@ -33,6 +33,7 @@ from typing import Any
 from gateway_controller.adapter import Adapted
 from gateway_controller.distribution import MAX_NACK_CODES, UNKNOWN_CODE, SetReport
 from gateway_controller.kube import GATEWAY_CLASSES, GATEWAYS, ApiError, ApiUnavailable, Conflict, KubeApi, Resource
+from gateway_controller.logs import log
 from gateway_controller.metrics import ControllerMetrics
 from gateway_controller.validate import CODE_RE
 
@@ -214,6 +215,7 @@ class StatusWriter:
                 except Conflict:
                     continue
                 result = "written"
+                log("status_written", kind=kind, namespace=resource.namespace, name=name, generation=observed)
                 break
         except (ApiError, ApiUnavailable):
             self._metrics.status_writes.inc(kind=kind, result="error")

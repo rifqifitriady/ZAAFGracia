@@ -9,9 +9,10 @@ Two rules in this file are about what a node must never receive:
 
 * While the Lease is not held, or the source is unhealthy, nothing is offered, and `halt` takes back
   what is already queued for a stream (the offered, waiting and retry snapshots) in the same
-  synchronous step that closes the streams. The core re-reads its gate only at accept time and at
-  each heartbeat tick, so without `halt` a snapshot offered between two ticks would still go out
-  from a replica that no longer leads.
+  synchronous step that closes the streams. The core reads its gate when a stream is accepted, at
+  each heartbeat tick and before every snapshot it offers, sends or sends again, so no snapshot
+  leaves a replica whose gate is closed; `halt` adds what the gate alone does not do: idle streams
+  are closed at once, not at their next tick, and nothing queued for them is kept.
 * A view belongs to the leader term in which it was installed. `install` refuses to store while the
   replica does not serve, and a reconcile pass that started in an earlier term (it read `term` before
   its first await) is refused when it finishes, so a late pass can never put an old term's snapshot
@@ -379,6 +380,11 @@ class Distribution:
                 self._ledger.observe(session.set_id, reported, "nack")
         self._on_change(session.set_id)
 
+    def refused(self, code: str) -> None:
+        """The core refused a stream before it opened (`stream_refused`); counted by code (a code outside
+        `metrics.STREAM_CODES` is counted as `other`)."""
+        self._metrics.streams_refused.inc(code=code)
+
     async def closed(self, session: Session) -> None:
         state = self._nodes.get(session.node_id)
         if state is not None and state.session is session:
@@ -460,4 +466,5 @@ def make_core(settings: Settings, distribution: Distribution) -> DistributorCore
         secrets=distribution,
         sessions=distribution.sessions,
         immediate_heartbeat=True,
+        on_refused=distribution.refused,
     )

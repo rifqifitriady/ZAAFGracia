@@ -11,6 +11,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from gateway_controller import adapter
 from gateway_controller.adapter import (
     ADDRESSES_UNSUPPORTED,
     FIELD_UNSUPPORTED,
@@ -274,6 +277,17 @@ def test_the_gateway_level_detail_codes_are_named() -> None:
 
 def test_more_listeners_than_the_limit_name_their_own_code() -> None:
     result = run(gateway(*[http(f"l{i}") for i in range(3)], count=65))
+    assert [(p.listener, p.code) for p in result.problems] == [("", TOO_MANY_LISTENERS)]
+
+
+def test_a_document_over_the_nodes_4_mib_cap_is_refused_and_one_at_the_cap_is_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert adapter.MAX_DOCUMENT_BYTES == 4 * 1024 * 1024  # the node's payload cap
+    size = len(run(gateway(http()), tls_secrets=[]).content)
+    monkeypatch.setattr(adapter, "MAX_DOCUMENT_BYTES", size)  # no listener-only document reaches 4 MiB, so the cap is moved to the document
+    assert run(gateway(http()), tls_secrets=[]).accepted
+    monkeypatch.setattr(adapter, "MAX_DOCUMENT_BYTES", size - 1)
+    result = run(gateway(http()), tls_secrets=[])
+    assert not result.accepted and result.reason == REASON_LISTENERS_NOT_VALID
     assert [(p.listener, p.code) for p in result.problems] == [("", TOO_MANY_LISTENERS)]
 
 

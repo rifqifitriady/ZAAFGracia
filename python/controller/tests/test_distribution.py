@@ -12,7 +12,7 @@ from uuid import UUID
 
 import grpc
 import pytest
-from gateway_distributor import PAYLOAD_FORMAT
+from gateway_distributor import PAYLOAD_FORMAT, sessions
 from gateway_distributor.digest import secrets_sha256
 from gateway_distributor.errors import SourceError
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
@@ -283,6 +283,49 @@ def test_a_standby_and_an_unhealthy_source_refuse_every_node(tmp_path: Path) -> 
             assert await sick.end() == (grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
             await standby.close()
             await sick.close()
+
+    run(scenario())
+
+
+def test_every_refused_stream_is_counted_by_its_code(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS
+            h.leader = False
+            standby = h.node("public-dp-0")
+            standby.hello()
+            assert await standby.end() == (grpc.StatusCode.UNAVAILABLE, "not_leader")
+            h.leader = True
+            stranger = h.node("other-dp-0")
+            stranger.hello()
+            assert await stranger.end() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+            h.reasons = ["ledger_unavailable"]
+            for _ in range(2):
+                sick = h.node("public-dp-0")
+                sick.hello()
+                assert await sick.end() == (grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
+                await sick.close()
+            text = h.metrics.render()
+            assert 'gateway_controller_streams_refused_total{code="not_leader"} 1' in text
+            assert 'gateway_controller_streams_refused_total{code="node_not_registered"} 1' in text
+            assert 'gateway_controller_streams_refused_total{code="source_unhealthy"} 2' in text
+            await standby.close()
+            await stranger.close()
+
+    run(scenario())
+
+
+def test_the_first_heartbeat_comes_right_after_the_hello_not_after_the_heartbeat_period(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path) as h:
+            h.pods.pods["public-dp-0"] = LABELS  # no snapshot is installed: the heartbeat is the only message
+            node = h.node("public-dp-0")
+            node.hello()
+            started = asyncio.get_running_loop().time()
+            first = await node.read(timeout=sessions.HEARTBEAT_SECONDS / 2)
+            assert first.WhichOneof("payload") == "heartbeat"
+            assert asyncio.get_running_loop().time() - started < sessions.HEARTBEAT_SECONDS / 2
+            await node.close()
 
     run(scenario())
 

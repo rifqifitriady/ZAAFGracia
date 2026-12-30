@@ -38,7 +38,7 @@ def entry(**changes: Any) -> dict[str, Any]:
     return document
 
 
-def test_a_config_without_the_k1c_keys_has_their_defaults() -> None:
+def test_a_config_without_the_set_keys_has_their_defaults() -> None:
     settings = parse_settings({k: v for k, v in BASE.items() if k != "distributor"})
     assert settings.sets == () and settings.classes == () and settings.distributor is None
     assert settings.source_lease_seconds == 60
@@ -120,7 +120,7 @@ def test_a_set_is_read_with_its_selector_and_mapping() -> None:
         ({"limits": {"max_sets": 201}}, "limits.max_sets: must be an integer from 1 to 200"),
     ],
 )
-def test_a_bad_k1c_value_names_the_key(changes: dict[str, Any], message: str) -> None:
+def test_a_bad_set_value_names_the_key(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(ConfigError) as caught:
         parse_settings(config(**changes))
     assert message in str(caught.value)

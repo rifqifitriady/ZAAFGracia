@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +173,25 @@ def test_the_writer_patches_with_the_resource_version_and_keeps_conditions_it_do
             assert 'gateway_controller_status_writes_total{kind="Gateway",result="unchanged"} 1' in text
 
     run(scenario())
+
+
+def test_a_patch_that_was_written_logs_status_written_and_an_unchanged_one_does_not(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    async def scenario() -> None:
+        async with Rig(tmp_path) as rig:
+            rig.gateway()
+            wanted = {ACCEPTED: Cond("True", "Accepted", "m")}
+            assert await rig.writer.gateway("gateway-system", "public", 3, wanted) == "written"
+            assert await rig.writer.gateway("gateway-system", "public", 3, wanted) == "unchanged"
+            rig.fake.apply(CLASSES, {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass", "metadata": {"name": "zaaf", "generation": 2}, "spec": {}})
+            assert await rig.writer.gateway_class("zaaf", 2, Cond("True", "Accepted", "m")) == "written"
+
+    run(scenario())
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    written = [{k: v for k, v in line.items() if k != "ts"} for line in lines if line["event"] == "status_written"]
+    assert written == [
+        {"level": "info", "event": "status_written", "namespace": "gateway-system", "name": "public", "kind": "Gateway", "generation": 3},
+        {"level": "info", "event": "status_written", "name": "zaaf", "kind": "GatewayClass", "generation": 2},
+    ]
 
 
 def test_a_conflict_re_reads_once_and_a_second_conflict_is_raised_for_the_queue(tmp_path: Path) -> None:

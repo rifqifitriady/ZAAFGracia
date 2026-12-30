@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,22 @@ def test_a_poll_reads_each_named_secret_and_reports_a_change_once(tmp_path: Path
             assert 'gateway_controller_secret_reads_total{result="ok"} 2' in text and "gateway_controller_tls_secrets_loaded 1" in text
 
     asyncio.run(scenario())
+
+
+def test_each_read_logs_secret_read_with_its_result_and_never_the_name(tmp_path: Path, pair: tuple[bytes, bytes], capsys: pytest.CaptureFixture[str]) -> None:
+    certificate, key = pair
+
+    async def scenario() -> None:
+        async with Rig(tmp_path, "public-tls", "gone-tls") as rig:
+            rig.fake.apply(SECRETS, secret("public-tls", certificate, key))
+            await rig.tls.poll_once()
+
+    asyncio.run(scenario())
+    lines = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    reads = [line for line in lines if line["event"] == "secret_read"]
+    assert sorted(line["result"] for line in reads) == ["missing", "ok"]
+    assert all(set(line) == {"ts", "level", "event", "result"} for line in reads), "no name, no namespace, no value"
+    assert {line["result"]: line["level"] for line in reads} == {"ok": "info", "missing": "warn"}
 
 
 def test_a_changed_secret_is_reported_and_replaced(tmp_path: Path, pair: tuple[bytes, bytes]) -> None:

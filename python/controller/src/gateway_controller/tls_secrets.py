@@ -230,6 +230,7 @@ class TlsSecrets:
             new = parse(namespace, name, obj)
             result = "ok" if isinstance(new, Loaded) else ("too_large" if oversized(obj) else "invalid")
         self._metrics.secret_reads.inc(result=result)
+        log("secret_read", level="info" if result == "ok" else "warn", result=result)  # no name and no value (design 15)
         if epoch != self._epoch:
             return  # `forget` ran while this read was in flight: key material is not kept by a replica that stopped leading
         if new is None or self._state.get(key) == new:
