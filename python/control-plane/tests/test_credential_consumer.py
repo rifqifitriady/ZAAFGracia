@@ -438,6 +438,43 @@ def test_a_head_moved_by_a_state_load_claims_the_time_the_read_began(database: s
     run(database, scenario)
 
 
+async def add_consumer(dsn: str, set_id: UUID, name: str) -> None:
+    conn = await connect(dsn)
+    try:
+        async with conn.transaction():
+            await conn.execute("SELECT 1 FROM key_sets WHERE set_id = %s AND id = %s FOR UPDATE", (set_id, KEY_SET))
+            await store.create_consumer(conn, set_id, KEY_SET, name, "tenant-x", None, ["s"], [], "test")
+            await store.commit_change(conn, set_id, KEY_SET, [("upsert_consumer", name)])
+    finally:
+        await conn.close()
+
+
+def test_a_state_load_never_moves_the_head_back_from_one_a_later_read_set(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    set_id = UUID(insert_set(database, "no-step-back"))
+
+    async def scenario(w: World) -> None:
+        lookup = await seed(database, set_id)
+        session = w.session("edge-1", set_id)
+        await w.declare(session)
+        before = w.consumer.head(set_id, KEY_SET).generation  # type: ignore[union-attr]
+        await change(database, set_id, lookup)  # a generation commits after the heads were read
+        real = consumer_module.load_state
+
+        async def load_then_race(*args: Any, **kwargs: Any) -> Any:
+            state = await real(*args, **kwargs)  # it sees that generation
+            await add_consumer(database, set_id, "late")  # and one more commits while the load runs
+            w.now[0] += 1.0
+            await w.consumer.refresh()  # a read of the heads that began after the load: it sees the newest
+            return state
+
+        monkeypatch.setattr(consumer_module, "load_state", load_then_race)
+        [full] = await w.pump(session, after_snapshot=True)
+        assert full.credential_set.generation == before + 1
+        assert w.consumer.head(set_id, KEY_SET).generation == before + 2  # type: ignore[union-attr]
+
+    run(database, scenario)
+
+
 def test_a_key_set_that_is_no_longer_declared_gives_up_its_place_at_the_gate(database: str) -> None:
     set_id = UUID(insert_set(database, "undeclare"))
 

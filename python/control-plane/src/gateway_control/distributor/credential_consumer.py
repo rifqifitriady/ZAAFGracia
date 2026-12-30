@@ -235,9 +235,11 @@ class CredentialConsumer:
                 state = await load_state(conn, self.key_wrap, set_id, key_set, int(self.wall()))
             if state is not None:
                 self._states[key] = (state, now)
-                if (state.epoch, state.generation) > (head.epoch, head.generation) and key in self.heads:
+                current = self.heads.get(key)  # not `head`: a read of the heads may have moved it while the load ran
+                if current is not None and (state.epoch, state.generation) > (current.epoch, current.generation):
                     # A change committed after the heads were read: the database was just consulted, so this is its head,
                     # stamped with the time the read began (a beacon never claims more freshness than the read had).
+                    # A head already newer than the load is kept: the load never moves it back.
                     self.heads[key] = Head(state.epoch, state.generation, now)
                     self._moved[key] = self.clock()  # a read of the heads that began before this may not have seen it
                     self._poke_set(set_id, key_set)
