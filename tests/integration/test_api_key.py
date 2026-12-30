@@ -9,6 +9,7 @@ import base64
 import json
 import re
 import secrets
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -254,7 +255,10 @@ def test_other_spellings_of_the_key_header_do_not_reach_the_upstream_and_a_dupli
         assert twice.status_code == 401, "two lines of the key header are a refusal, never first wins"
 
 
-def test_a_rotated_key_overlaps_the_old_one_until_it_is_revoked(
+OVERLAP_SECONDS = 20  # long enough for the rotation to reach the node well inside the overlap
+
+
+def test_a_rotated_key_overlaps_the_old_one_until_the_overlap_ends(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
     keys = Keys(cp)
@@ -263,11 +267,23 @@ def test_a_rotated_key_overlaps_the_old_one_until_it_is_revoked(
     node, port = start_node(), free_port()
     cp.publish(keys.set_id, keyed_document(node, port, echo))
     wait_for(lambda: code(port, old["key"]) == 200, BOUND_SECONDS, "the key to be accepted")
-    new = keys.key("acme")
+
+    rotated_at = time.monotonic()
+    response = cp.call("POST", f"{keys.base}/partners/credentials/{old['id']}/rotate", json={"overlap_seconds": OVERLAP_SECONDS})
+    assert response.status_code == 201, response.text
+    new = response.json()
+    assert new["id"] != old["id"] and new["consumer"] == "acme"
+    listed = {c["id"]: c for c in cp.call("GET", f"{keys.base}/partners/credentials").json()["credentials"]}
+    assert listed[old["id"]]["replaced_by"] == new["id"]
+    old_expiry = datetime.fromisoformat(listed[old["id"]]["expires_at"].replace("Z", "+00:00"))
+    assert old_expiry <= datetime.now(UTC) + timedelta(seconds=OVERLAP_SECONDS), "the old key's expiry moved to the end of the overlap"
+
     wait_for(lambda: code(port, new["key"]) == 200, BOUND_SECONDS, "the rotated key to be accepted")
-    assert code(port, old["key"]) == 200, "the old key works while both exist"
-    keys.revoke(old["id"])
-    wait_for(lambda: code(port, old["key"]) == 401, BOUND_SECONDS, "the old key to be refused")
+    assert time.monotonic() - rotated_at < OVERLAP_SECONDS - 1, "the rotation reached the node inside the overlap"
+    assert code(port, old["key"]) == 200, "both keys work during the overlap"
+    # No revoke: the old key stops by itself when the overlap ends, and the new one keeps working.
+    wait_for(lambda: code(port, old["key"]) == 401, OVERLAP_SECONDS + BOUND_SECONDS, "the old key to be refused after the overlap")
+    assert time.monotonic() - rotated_at >= OVERLAP_SECONDS - 1, "the old key was refused only once the overlap ended"
     assert code(port, new["key"]) == 200
 
 
