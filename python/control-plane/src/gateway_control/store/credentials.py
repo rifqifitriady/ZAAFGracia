@@ -133,7 +133,8 @@ async def epoch_of(conn: Connection, set_id: UUID) -> int:
 
 async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations: list[tuple[str, str]]) -> int:
     """The generation after the change. The caller holds the key set row (`get_key_set(lock=True)`), so two
-    changes never take the same generation."""
+    changes never take the same generation. The changelog is pruned to its window in the same transaction, so a key
+    set that no node ever reads cannot outgrow it."""
     cursor = await conn.execute(
         "UPDATE key_sets SET generation = generation + 1 WHERE set_id = %s AND id = %s RETURNING generation", (set_id, key_set)
     )
@@ -146,6 +147,7 @@ async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations
             (set_id, key_set, generation, seq, op, ref),
         )
     await conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, %s, %s)", (set_id, key_set, generation))
+    await prune_changes(conn, set_id, key_set, generation)
     await conn.execute("SELECT pg_notify(%s, %s)", (CHANNEL, str(set_id)))
     return generation
 

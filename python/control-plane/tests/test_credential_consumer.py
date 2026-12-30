@@ -237,8 +237,14 @@ def test_the_periodic_read_prunes_the_changelog_to_its_window(database: str, mon
         w.session("edge-1", set_id)
         await w.consumer.refresh()
         assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [2], "nothing past the window yet"
-        for _ in range(6):
-            await touch()
+        async def no_prune(*_: Any) -> int:
+            return 0
+
+        with monkeypatch.context() as unpruned:  # the commit prunes too: switch that off so the periodic read is what is under test
+            unpruned.setattr(store, "prune_changes", no_prune)
+            for _ in range(6):
+                await touch()
+        assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [2, 3, 4, 5, 6, 7, 8]
         await w.consumer.refresh()
         assert generation_of(database, set_id) == 8
         assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [6, 7, 8]
@@ -246,6 +252,32 @@ def test_the_periodic_read_prunes_the_changelog_to_its_window(database: str, mon
         assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [6, 7, 8]
 
     run(database, scenario)
+
+
+def test_a_committed_change_keeps_the_changelog_within_its_window_with_no_node_connected(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bound holds from the commit itself: no distributor runs here, so nothing but `commit_change` can prune."""
+    monkeypatch.setattr(store, "CHANGE_WINDOW", 3)
+    set_id = UUID(insert_set(database, "bound"))
+
+    async def scenario() -> None:
+        await seed(database, set_id)
+        for _ in range(6):
+            conn = await connect(database)
+            try:
+                async with conn.transaction():
+                    await conn.execute("SELECT 1 FROM key_sets WHERE set_id = %s AND id = %s FOR UPDATE", (set_id, KEY_SET))
+                    await store.commit_change(conn, set_id, KEY_SET, [("upsert_consumer", "c0")])
+            finally:
+                await conn.close()
+        assert generation_of(database, set_id) == 8
+        assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [6, 7, 8]
+        conn = await connect(database)
+        try:
+            assert [g for g, _, _ in await store.changes_between(conn, set_id, KEY_SET, 5, 8)] == [6, 7, 8], "a delta inside the window still resolves"
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
 
 
 def test_a_key_set_of_another_deployment_set_or_one_not_declared_is_never_sent(database: str) -> None:
