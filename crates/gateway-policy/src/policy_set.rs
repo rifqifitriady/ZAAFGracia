@@ -8,7 +8,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gateway_config::{CredentialSetDecl, JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
+use gateway_config::{
+    CredentialSetDecl, JwksUrl, JwtPolicy, Policy, RateLimitKey, TokenProfile, parse_jwks_url,
+};
 
 use crate::api_key;
 use crate::authorization::Authorization;
@@ -155,8 +157,9 @@ pub fn policy_fingerprint(policy: &Policy) -> u64 {
 }
 
 /// `policy_fingerprint` without the fields of a `jwt` policy that only decide
-/// what is read from a verified token (`identity`, `allow_any_authenticated`,
-/// `forward_credential`). Changing them leaves the JWKS cache valid.
+/// what is read from, or required of, a verified token (`identity`,
+/// `allow_any_authenticated`, `forward_credential`, `token_profile`,
+/// `required_claims`). Changing them leaves the JWKS cache valid.
 fn keys_fingerprint(policy: &Policy) -> u64 {
     match policy {
         Policy::Jwt(jwt) => {
@@ -164,6 +167,10 @@ fn keys_fingerprint(policy: &Policy) -> u64 {
             keys_only.identity = None;
             keys_only.allow_any_authenticated = None;
             keys_only.forward_credential = None;
+            // The profile and the required claims decide what a verified token must
+            // carry, not which keys are trusted.
+            keys_only.token_profile = None;
+            keys_only.required_claims = None;
             policy_fingerprint(&Policy::Jwt(keys_only))
         }
         other => policy_fingerprint(other),
@@ -194,17 +201,24 @@ fn jwt_state(jwt: &JwtPolicy, rules: JwtRules, source: JwksSource) -> PolicyStat
     }
 }
 
+/// The rules that decide which tokens of a `jwt` policy are valid.
+fn jwt_rules(jwt: &JwtPolicy) -> JwtRules {
+    JwtRules {
+        issuer: jwt.issuer.clone(),
+        audience: jwt.audience.clone(),
+        clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
+        profile: jwt.token_profile.unwrap_or(TokenProfile::Generic),
+        required_claims: jwt.required_claims.clone().unwrap_or_default(),
+    }
+}
+
 /// Fresh runtime state for one policy; `None` when its `jwks_url` does not
 /// parse (`compile_config` rejects those, so this is defensive).
 fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyState> {
     Some(match policy {
         Policy::Jwt(jwt) => jwt_state(
             jwt,
-            JwtRules {
-                issuer: jwt.issuer.clone(),
-                audience: jwt.audience.clone(),
-                clock_skew: Duration::from_secs(jwt.clock_skew_seconds),
-            },
+            jwt_rules(jwt),
             JwksSource {
                 policy_id: jwt.id.clone(),
                 url: parse_jwks_url(&jwt.jwks_url)?,
@@ -299,14 +313,15 @@ impl PolicySet {
                     );
                     continue;
                 }
-                // Only the identity fields of a `jwt` policy changed: the keys and the
-                // JWKS cache stay, so an edit of what is read from a token cannot
-                // leave the route without keys while the issuer is slow.
+                // Only the identity fields, the profile or the required claims of a `jwt`
+                // policy changed: the keys and the JWKS cache stay, so an edit of what is
+                // read from or required of a token cannot leave the route without keys
+                // while the issuer is slow. The rules are rebuilt from the new policy.
                 if prev.keys_fingerprint == keys_fingerprint
-                    && let (Policy::Jwt(jwt), PolicyState::Jwt { rules, source, .. }) =
+                    && let (Policy::Jwt(jwt), PolicyState::Jwt { source, .. }) =
                         (policy, prev.state.as_ref())
                 {
-                    let state = jwt_state(jwt, rules.clone(), source.clone());
+                    let state = jwt_state(jwt, jwt_rules(jwt), source.clone());
                     by_id.insert(
                         id,
                         Prepared {

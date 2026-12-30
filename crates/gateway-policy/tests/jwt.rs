@@ -19,11 +19,11 @@ struct Fixture {
 fn fixture() -> Fixture {
     let key = common::rsa_key(2048);
     let keys = KeySet::parse(&common::jwks(&[common::jwk(&key, "k1")])).unwrap();
-    let rules = JwtRules {
-        issuer: "https://issuer.example.test".into(),
-        audience: "orders".into(),
-        clock_skew: Duration::from_secs(30),
-    };
+    let rules = JwtRules::new(
+        "https://issuer.example.test",
+        "orders",
+        Duration::from_secs(30),
+    );
     Fixture { key, keys, rules }
 }
 
@@ -74,6 +74,152 @@ fn accepts_access_token_type_and_audience_lists() {
     }
     h.as_object_mut().unwrap().remove("typ");
     assert!(check(&f, &common::sign(&h, &c, &f.key)).is_ok());
+}
+
+fn rfc9068(f: &mut Fixture) {
+    f.rules.profile = gateway_config::TokenProfile::Rfc9068;
+}
+
+fn access_token_header() -> Value {
+    json!({ "alg": "RS256", "typ": "at+jwt", "kid": "k1" })
+}
+
+fn access_token_claims() -> Value {
+    let mut c = claims();
+    c["client_id"] = json!("web");
+    c["jti"] = json!("1f0c");
+    c
+}
+
+#[test]
+fn the_generic_profile_is_the_rule_of_v4() {
+    let f = fixture();
+    assert_eq!(f.rules.profile, gateway_config::TokenProfile::Generic);
+    // No typ, JWT and at+jwt are all accepted, with no client_id or jti.
+    for typ in [None, Some("JWT"), Some("at+jwt")] {
+        let mut h = header();
+        match typ {
+            Some(t) => h["typ"] = json!(t),
+            None => {
+                h.as_object_mut().unwrap().remove("typ");
+            }
+        }
+        assert!(
+            check(&f, &common::sign(&h, &claims(), &f.key)).is_ok(),
+            "{typ:?}"
+        );
+    }
+}
+
+#[test]
+fn the_rfc9068_profile_needs_typ_at_jwt_and_client_id_and_jti() {
+    let mut f = fixture();
+    rfc9068(&mut f);
+    let ok = common::sign(&access_token_header(), &access_token_claims(), &f.key);
+    assert_eq!(check(&f, &ok), Ok("user-1".into()));
+    // The media-type spellings of the generic rule still apply to `at+jwt`.
+    for typ in ["AT+JWT", "application/at+jwt"] {
+        let mut h = access_token_header();
+        h["typ"] = json!(typ);
+        assert!(
+            check(&f, &common::sign(&h, &access_token_claims(), &f.key)).is_ok(),
+            "{typ}"
+        );
+    }
+    // typ JWT, another type, or none: an ID token or a generic JWT, not an access token.
+    for typ in [Some("JWT"), Some("id_token"), Some("at+jwt+x"), None] {
+        let mut h = access_token_header();
+        match typ {
+            Some(t) => h["typ"] = json!(t),
+            None => {
+                h.as_object_mut().unwrap().remove("typ");
+            }
+        }
+        assert_eq!(
+            check(&f, &common::sign(&h, &access_token_claims(), &f.key)),
+            Err(JwtError::UnsupportedType),
+            "{typ:?}"
+        );
+    }
+    for missing in ["client_id", "jti"] {
+        let mut c = access_token_claims();
+        c.as_object_mut().unwrap().remove(missing);
+        assert_eq!(
+            check(&f, &common::sign(&access_token_header(), &c, &f.key)),
+            Err(JwtError::ProfileClaimMissing),
+            "{missing}"
+        );
+    }
+    for wrong in [json!(7), json!(""), json!(["a"]), json!(null)] {
+        let mut c = access_token_claims();
+        c["jti"] = wrong.clone();
+        assert_eq!(
+            check(&f, &common::sign(&access_token_header(), &c, &f.key)),
+            Err(JwtError::ProfileClaimMissing),
+            "{wrong}"
+        );
+    }
+}
+
+fn require(f: &mut Fixture, name: &str, one_of: &[&str]) {
+    f.rules.required_claims.push(gateway_config::ClaimMatch {
+        name: name.into(),
+        one_of: one_of.iter().map(|s| s.to_string()).collect(),
+    });
+}
+
+#[test]
+fn a_required_claim_must_equal_or_contain_one_of_the_values() {
+    let mut f = fixture();
+    require(&mut f, "token_use", &["access", "at"]);
+    let sign = |c: &Value| common::sign(&header(), c, &f.key);
+    for ok in [json!("access"), json!("at"), json!(["id", "access"])] {
+        let mut c = claims();
+        c["token_use"] = ok.clone();
+        assert!(check(&f, &sign(&c)).is_ok(), "{ok}");
+    }
+    // ID and refresh tokens of the same issuer, signed with the same keys, are refused.
+    for bad in [
+        json!("id"),
+        json!("refresh"),
+        json!("ACCESS"),
+        json!(["id", "refresh"]),
+        json!([]),
+        json!(7),
+        json!(true),
+        json!({"v": "access"}),
+        json!(["access", 7]),
+        json!(null),
+    ] {
+        let mut c = claims();
+        c["token_use"] = bad.clone();
+        assert_eq!(
+            check(&f, &sign(&c)),
+            Err(JwtError::RequiredClaimMismatch),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        check(&f, &sign(&claims())),
+        Err(JwtError::RequiredClaimMismatch),
+        "absent"
+    );
+}
+
+#[test]
+fn every_required_claim_must_match() {
+    let mut f = fixture();
+    require(&mut f, "token_use", &["access"]);
+    require(&mut f, "azp", &["web", "mobile"]);
+    let mut c = claims();
+    c["token_use"] = json!("access");
+    c["azp"] = json!("mobile");
+    assert!(check(&f, &common::sign(&header(), &c, &f.key)).is_ok());
+    c["azp"] = json!("batch");
+    assert_eq!(
+        check(&f, &common::sign(&header(), &c, &f.key)),
+        Err(JwtError::RequiredClaimMismatch)
+    );
 }
 
 #[test]

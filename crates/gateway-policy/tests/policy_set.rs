@@ -3,7 +3,9 @@ mod common;
 use std::net::IpAddr;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use gateway_config::{JwtAlgorithm, JwtPolicy, LocalRateLimit, Policy, RateLimitKey};
+use gateway_config::{
+    ClaimMatch, JwtAlgorithm, JwtPolicy, LocalRateLimit, Policy, RateLimitKey, TokenProfile,
+};
 use gateway_policy::{
     KeySet, Now, PolicySet, Rejection, RequestFacts, StateReset, policy_fingerprint,
 };
@@ -412,6 +414,71 @@ fn unchanged_jwt_policies_share_their_jwks_cache_and_changed_ones_reset_it() {
         &kept.jwks_sources()[0].cache,
         &fresh.jwks_sources()[0].cache
     ));
+}
+
+#[test]
+fn a_reload_that_changes_only_the_required_claims_enforces_the_new_rule_and_keeps_the_keys() {
+    let key = common::rsa_key(2048);
+    let t0 = Instant::now();
+    let first = set_with_keys(&[jwt_policy()], &key, t0);
+    let header = json!({ "alg": "RS256", "kid": "k1" });
+    let bearer = |token_use: Option<&str>| {
+        let mut claims = json!({
+            "iss": "https://issuer.example.test", "aud": "orders", "sub": "user-1", "exp": NOW + 300
+        });
+        if let Some(value) = token_use {
+            claims["token_use"] = json!(value);
+        }
+        format!("Bearer {}", common::sign(&header, &claims, &key))
+    };
+    let (id_token, access_token) = (bearer(Some("id")), bearer(Some("access")));
+    assert!(eval(&first, &["jwt"], &[id_token.as_str()], now(t0)).is_ok());
+
+    let Policy::Jwt(mut strict) = jwt_policy() else {
+        unreachable!()
+    };
+    strict.required_claims = Some(vec![ClaimMatch {
+        name: "token_use".into(),
+        one_of: vec!["access".into()],
+    }]);
+    let (second, resets) = PolicySet::carry_over(&[Policy::Jwt(strict.clone())], Some(&first));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(std::sync::Arc::ptr_eq(
+        &first.jwks_sources()[0].cache,
+        &second.jwks_sources()[0].cache
+    ));
+    assert_ne!(second.fingerprint("jwt"), first.fingerprint("jwt"));
+    assert_eq!(
+        eval(&second, &["jwt"], &[id_token.as_str()], now(t0)),
+        Err(Rejection::InvalidToken)
+    );
+    assert_eq!(
+        eval(&second, &["jwt"], &[bearer(None).as_str()], now(t0)),
+        Err(Rejection::InvalidToken)
+    );
+    assert_eq!(
+        eval(&second, &["jwt"], &[access_token.as_str()], now(t0)),
+        Ok(Some("user-1".into()))
+    );
+
+    // Changing only the profile is a rule change as well: the keys stay.
+    strict.token_profile = Some(TokenProfile::Rfc9068);
+    let (third, resets) = PolicySet::carry_over(&[Policy::Jwt(strict)], Some(&second));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(std::sync::Arc::ptr_eq(
+        &second.jwks_sources()[0].cache,
+        &third.jwks_sources()[0].cache
+    ));
+    assert_eq!(
+        eval(&third, &["jwt"], &[access_token.as_str()], now(t0)),
+        Err(Rejection::InvalidToken),
+        "no type, client_id or jti"
+    );
+
+    // Dropping the extra rules returns to the rule of the first set.
+    let (fourth, resets) = PolicySet::carry_over(&[jwt_policy()], Some(&third));
+    assert!(resets.is_empty(), "{resets:?}");
+    assert!(eval(&fourth, &["jwt"], &[id_token.as_str()], now(t0)).is_ok());
 }
 
 #[test]
