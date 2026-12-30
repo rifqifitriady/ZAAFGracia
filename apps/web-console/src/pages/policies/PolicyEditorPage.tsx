@@ -71,6 +71,7 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
   authorization: [],
   api_key: [],
   response_cache: [],
+  client_cert: [],
 };
 
 function withPolicy(config: GatewayConfig, previousId: string | null, policy: Policy): GatewayConfig {

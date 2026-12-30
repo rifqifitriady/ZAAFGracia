@@ -1,0 +1,28 @@
+[package]
+name = "schema-oracle"
+description = "Checks gateway-schema against the reference JSON Schema library (a test tool, not shipped)"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "GPL-3.0-only"
+publish = false
+
+# Its own workspace root, with its own Cargo.lock: the gateway workspace and its Cargo.lock do
+# not know this crate or the reference library, so neither can end up in a gateway binary.
+[workspace]
+
+# `Cargo.lock` here also records `gateway-schema` and its dependencies. When the gateway workspace
+# changes its version number, or `gateway-schema` gains or changes a dependency, refresh this lock
+# (`cargo update -p gateway-schema --manifest-path tools/schema-oracle/Cargo.toml`) in the same
+# change, or the oracle job fails because it runs with `--locked`.
+
+[dependencies]
+gateway-schema = { path = "../../crates/gateway-schema" }
+serde_json = "1"
+# The reference library. Pinned exactly so that a new oracle is a deliberate change; MIT
+# licence. HTTP and file resolving, TLS and IDNA are switched off: nothing here may open a
+# socket or a file.
+jsonschema = { version = "=0.68.0", default-features = false }
+# The same regex version as the gateway's Cargo.lock, so both sides run one engine; bump it
+# together with the gateway lock.
+regex = "=1.13.2"

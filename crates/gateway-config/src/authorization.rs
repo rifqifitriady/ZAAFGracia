@@ -1,10 +1,11 @@
 //! Cross-reference checks for `authorization` policies (E2b1): what a rule
-//! may name, and what the route's JWT policy must provide for the rule to be
-//! able to match at all. A deny rule that can never match is a control that
+//! may name, and what the route's authenticators must provide for the rule
+//! to be able to match at all. A deny rule that can never match is a control that
 //! does nothing, so it is refused at validation time, not discovered later.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::client_auth::ClientCertPolicy;
 use crate::error::{Problem, codes};
 use crate::model::*;
 
@@ -92,38 +93,6 @@ struct Needs<'a> {
     consumer_methods: Vec<&'a str>,
 }
 
-/// The consumer methods a route can authenticate: `jwt` when the route binds a
-/// JWT policy, `api_key` when it binds an api_key policy, so a consumer of any
-/// other method is never the caller.
-fn produced_methods(jwt: bool, api_key: bool) -> Vec<&'static str> {
-    let mut methods = Vec::new();
-    if jwt {
-        methods.push("jwt");
-    }
-    if api_key {
-        methods.push("api_key");
-    }
-    methods
-}
-
-/// The `consumers_any` methods of a rule that the route never produces.
-fn dead_methods(n: &Needs<'_>, produced: &[&str]) -> Vec<String> {
-    let allowed = produced
-        .iter()
-        .map(|m| format!("`{m}`"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    n.consumer_methods
-        .iter()
-        .filter(|method| !produced.contains(method))
-        .map(|method| {
-            format!(
-                "consumers of method `{method}` (the route authenticates only {allowed} consumers)"
-            )
-        })
-        .collect()
-}
-
 fn needs(policy: &AuthorizationPolicy) -> Needs<'_> {
     let mut n = Needs::default();
     for (_, rule) in rules(policy) {
@@ -171,11 +140,43 @@ fn missing(jwt: &JwtPolicy, n: &Needs<'_>) -> Vec<String> {
     out
 }
 
-/// Per route: an `authorization` policy needs the route's JWT policy to
-/// authenticate the caller and to read what the policy names. The JWT
-/// policies of every route that binds one authorization policy share one
-/// issuer, because a consumer (`jwt:<sub>`) and a tenant only mean something
-/// within one issuer.
+/// What a `client_cert` policy provides: scopes, roles and a tenant from the
+/// mapping rows, and no claims (a certificate retains none).
+fn missing_for_cert(cert: &ClientCertPolicy, n: &Needs<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    if n.scopes && cert.mappings.iter().all(|m| m.scopes.is_empty()) {
+        out.push("scopes (no mapping row has any)".to_string());
+    }
+    if n.roles && cert.mappings.iter().all(|m| m.roles.is_empty()) {
+        out.push("roles (no mapping row has any)".to_string());
+    }
+    if n.tenants && cert.mappings.iter().all(|m| m.tenant.is_none()) {
+        out.push("a tenant (no mapping row has one)".to_string());
+    }
+    for name in &n.claims {
+        out.push(format!(
+            "the claim `{name}` (a client certificate retains no claims)"
+        ));
+    }
+    out
+}
+
+/// What an `api_key` policy provides: scopes, roles and a tenant come from
+/// the consumer record of the key set, which the document does not hold, so
+/// only claims are known to be missing (an API key identity carries none).
+fn missing_for_key(n: &Needs<'_>) -> Vec<String> {
+    if n.claims.is_empty() {
+        Vec::new()
+    } else {
+        vec!["claims (an API key identity carries none)".to_string()]
+    }
+}
+
+/// Per route: an `authorization` policy needs an authenticator on the route
+/// (a JWT, api_key or client_cert policy) and one of them must provide what
+/// the policy reads. The JWT policies of every route that binds one
+/// authorization policy share one issuer, because a consumer (`jwt:<sub>`)
+/// and a tenant only mean something within one issuer.
 pub(crate) fn check_bindings(
     spec: &Spec,
     known: &HashMap<&str, usize>,
@@ -198,12 +199,20 @@ pub(crate) fn check_bindings(
             Policy::Jwt(jwt) => Some(jwt),
             _ => None,
         });
-        let api_key = bound.iter().any(|(_, p)| matches!(p, Policy::ApiKey(_)));
+        let api_key = bound.iter().find_map(|(_, p)| match p {
+            Policy::ApiKey(key) => Some(key),
+            _ => None,
+        });
+        let cert = bound.iter().find_map(|(_, p)| match p {
+            Policy::ClientCert(cert) => Some(cert),
+            _ => None,
+        });
         let has_authorization = bound
             .iter()
             .any(|(_, p)| matches!(p, Policy::Authorization(_)));
         // A new authenticator is never silently "any holder of a key": the
-        // route binds an authorization policy, or the policy says so.
+        // route binds an authorization policy, or the policy says so. (The
+        // same rule for `client_cert` is checked with its other bindings.)
         if !has_authorization {
             for (_, policy) in &bound {
                 if let Policy::ApiKey(key) = policy
@@ -225,49 +234,74 @@ pub(crate) fn check_bindings(
                 continue;
             };
             let at = format!("/spec/routes/{i}/policy_ids/{j}");
-            if jwt.is_none() && !api_key {
+            if jwt.is_none() && api_key.is_none() && cert.is_none() {
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     at,
-                    "an authorization policy needs a JWT or api_key policy on the same route",
+                    "an authorization policy needs a JWT, api_key or client_cert policy on the same route",
                 ));
                 continue;
             }
-            let wanted = needs(authorization);
-            let mut reasons = match jwt {
-                Some(jwt) if !api_key => missing(jwt, &wanted),
-                // Scopes, roles and tenants come from the consumer of a key
-                // as well, so only the claims still depend on the JWT policy.
-                Some(jwt) => missing(
-                    jwt,
-                    &Needs {
-                        claims: wanted.claims.clone(),
-                        ..Needs::default()
-                    },
-                ),
-                None if !wanted.claims.is_empty() => {
-                    vec!["claims (an API key identity carries none)".to_string()]
-                }
-                None => Vec::new(),
-            };
-            reasons.extend(dead_methods(
-                &wanted,
-                &produced_methods(jwt.is_some(), api_key),
-            ));
-            if !reasons.is_empty() {
-                let who = match jwt {
-                    Some(jwt) if !api_key => format!("the route's JWT policy `{}`", jwt.id),
-                    Some(jwt) => format!("the route's JWT policy `{}` and api_key policy", jwt.id),
-                    None => "the route's api_key policy".to_string(),
-                };
+            let n = needs(authorization);
+            // A rule can match when at least one authenticator of the route
+            // provides what it reads; it can never match when none does.
+            let mut per_authenticator = Vec::new();
+            if let Some(jwt) = jwt {
+                per_authenticator.push((
+                    format!("the route's JWT policy `{}`", jwt.id),
+                    missing(jwt, &n),
+                ));
+            }
+            if let Some(key) = api_key {
+                per_authenticator.push((
+                    format!("the route's api_key policy `{}`", key.id),
+                    missing_for_key(&n),
+                ));
+            }
+            if let Some(cert) = cert {
+                per_authenticator.push((
+                    format!("the route's client_cert policy `{}`", cert.id),
+                    missing_for_cert(cert, &n),
+                ));
+            }
+            if per_authenticator
+                .iter()
+                .all(|(_, reasons)| !reasons.is_empty())
+            {
+                let detail: Vec<String> = per_authenticator
+                    .iter()
+                    .map(|(who, reasons)| {
+                        format!("{}, which {who} does not provide", reasons.join(", "))
+                    })
+                    .collect();
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     at.clone(),
-                    format!(
-                        "the rule can never match: it reads {}, which {who} does not provide",
-                        reasons.join(", "),
-                    ),
+                    format!("the rule can never match: it reads {}", detail.join("; ")),
                 ));
+            }
+            // Each consumer method a rule names must be one the route
+            // authenticates, so a rule written for one method cannot match
+            // another.
+            let verified: Vec<&str> = [
+                jwt.map(|_| "jwt"),
+                api_key.map(|_| "api_key"),
+                cert.map(|_| "client_cert"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            for method in &n.consumer_methods {
+                if !verified.contains(method) {
+                    problems.push(Problem::new(
+                        codes::MISSING_DEPENDENCY,
+                        at.clone(),
+                        format!(
+                            "the rule can never match: it reads consumers of method `{method}`, which the route does not authenticate (it authenticates {})",
+                            verified.join(", ")
+                        ),
+                    ));
+                }
             }
             let Some(jwt) = jwt else { continue };
             let index = known[authorization.id.as_str()];

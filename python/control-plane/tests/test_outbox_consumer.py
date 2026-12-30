@@ -84,11 +84,12 @@ def test_required_capabilities_follow_the_document() -> None:
     full = {
         "spec": {
             "listeners": [{"protocol": "HTTPS", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]},
-                           "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"}}],
+                           "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"},
+                           "client_auth": {"ca_file": "/etc/gateway/tls/clients.pem"}}],
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [
                 {"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"},
-                {"kind": "authorization"}, {"kind": "api_key"},
+                {"kind": "authorization"}, {"kind": "client_cert"}, {"kind": "api_key"},
             ],
             "credential_sets": [{"id": "partners", "kind": "api_key"}],
             "routes": [{"id": "r", "filters": []}],
@@ -1065,3 +1066,28 @@ def test_credential_sets_and_the_api_key_kind_require_their_capabilities() -> No
     for spec in ({"credential_sets": None}, {"credential_sets": "x"}, {"policies": [{"kind": "cors", "api_key": {}}]}):
         derived = capabilities.required_capabilities({"spec": spec})
         assert "credential_sets" not in derived and "api_key" not in derived
+
+
+def test_a_client_ca_reference_is_a_reference_of_the_ca_bundle_kind() -> None:
+    document = {"spec": {"listeners": [{"id": "https", "protocol": "HTTPS",
+                                        "tls": {"certificate_ref": "edge-cert", "private_key_ref": "edge-key"},
+                                        "client_auth": {"mode": "required", "ca_ref": "client-ca"}}]}}
+    assert secret_refs.references(document) == [
+        ("edge-cert", "/spec/listeners/0/tls/certificate_ref"),
+        ("edge-key", "/spec/listeners/0/tls/private_key_ref"),
+        ("client-ca", "/spec/listeners/0/client_auth/ca_ref"),
+    ]
+    assert [secret_refs.reference_kind(pointer) for _, pointer in secret_refs.references(document)] == [
+        "tls_certificate", "tls_private_key", "ca_bundle"]
+    assert capabilities.required_capabilities(document) == [
+        "routing", "managed", "https_listeners", "secret_bundle", "client_auth"]
+    # A CA file is not a secret; the block still needs a node that has the step.
+    by_file = {"spec": {"listeners": [{"id": "https", "protocol": "HTTPS", "tls": {"certificate_file": "/c", "private_key_file": "/k"},
+                                       "client_auth": {"ca_file": "/etc/gateway/tls/clients.pem"}}]}}
+    assert secret_refs.references(by_file) == []
+    assert capabilities.required_capabilities(by_file) == ["routing", "managed", "https_listeners", "client_auth"]
+    # The reference on a plaintext listener names nothing, and a block of the wrong shape requires nothing.
+    plain = {"spec": {"listeners": [{"id": "http", "protocol": "HTTP", "client_auth": {"ca_ref": "client-ca"}}]}}
+    assert secret_refs.references(plain) == []
+    assert "client_cert" not in capabilities.required_capabilities({"spec": {"policies": [{"kind": "jwt"}]}})
+    assert capabilities.required_capabilities({"spec": {"listeners": [{"client_auth": "nope"}]}}) == ["routing", "managed"]

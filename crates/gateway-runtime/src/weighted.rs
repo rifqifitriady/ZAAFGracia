@@ -99,7 +99,7 @@ impl WeightedCursor {
     /// main one and from every other set's. So for every allowed set, any
     /// `total` consecutive picks made with that set choose each of its items
     /// exactly `weight` times, however picks with other sets interleave
-    /// (a single shared counter makes interleaved sets alias: review I1).
+    /// (a single shared counter makes interleaved sets alias).
     /// A set that comes back, say once a backend fails again, resumes its
     /// rotation where it stopped rather than restarting at its first item,
     /// so its long-run shares stay exact. The rotations live as long as the
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn each_allowed_set_keeps_its_own_rotation_when_sets_interleave() {
         // One shared counter would give `[false, false, true, true]` only
-        // the even positions here, so always item 2 (review I1).
+        // the even positions here, so always item 2.
         let cursor = WeightedCursor::new([1, 1, 1, 1]);
         let narrow = [false, false, true, true];
         let wide = [true, false, true, true];

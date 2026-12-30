@@ -276,6 +276,22 @@ impl ProxyHttp for GatewayProxy {
             return respond(session, ctx, 400, "bad_request").await;
         }
 
+        // 2b. A connection whose certificate was verified under a trust
+        // bundle that is no longer the listener's has no standing on any
+        // route, whether or not the route binds a `client_cert` policy (spec
+        // 8.5). The refusal is a gateway error response, which also ends the
+        // connection where the protocol allows it (`respond_with` never
+        // reuses a connection).
+        if let Some(Err(reason)) =
+            client_cert_of(session).map(gateway_policy::ClientCertEvidence::trust_standing)
+        {
+            let rejection = Rejection::ClientCert(reason);
+            ctx.policy_outcome = Some(policy_outcome(&rejection));
+            let headers = rejection.headers();
+            return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
+                .await;
+        }
+
         let Some(meta) = request_meta(session.req_header(), &self.listener_id) else {
             return respond(session, ctx, 400, "bad_request").await;
         };
@@ -376,9 +392,19 @@ impl ProxyHttp for GatewayProxy {
         // original one (§5.6). Nothing below changes the downstream request.
         ctx.rewrite = rewrite::compute(route, match_index, session.req_header());
 
-        // 9. JWT, then rate limits; the `client_ip` key is the resolved client.
+        // 9. Authentication, authorization, then rate limits; the `client_ip`
+        // key is the resolved client. The certificate is the one the
+        // handshake of this connection verified, read by the listener's
+        // callback; none on a plaintext connection or when the client sent
+        // no certificate.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
-        let evaluation = policy_step::enforce(&snapshot, route, session.req_header(), client);
+        let evaluation = policy_step::enforce(
+            &snapshot,
+            route,
+            session.req_header(),
+            client,
+            client_cert_of(session),
+        );
         // The identity is kept for a request refused after authentication,
         // so the access log says who was refused.
         ctx.identity = evaluation.identity;
@@ -599,6 +625,18 @@ impl ProxyHttp for GatewayProxy {
         let Some(runtime) = crate::cache::route::runtime() else {
             return Ok(());
         };
+        // A response made for a caller that a certificate identified is not
+        // shared: the cache key does not carry the identity and the request
+        // carries no header that would say so. It is counted as an
+        // `authorization` bypass.
+        if ctx
+            .identity
+            .as_ref()
+            .is_some_and(|i| i.method == gateway_policy::AuthMethod::ClientCert)
+        {
+            ctx.cache.bypass = Some(crate::cache::Bypass::Authorization);
+            return Ok(());
+        }
         let target = ctx.rewrite.as_ref().map(|r| r.effective.target());
         let host = ctx
             .rewrite
@@ -941,7 +979,21 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
         Rejection::Forbidden => PolicyOutcome::Forbidden,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
+        Rejection::ClientCert(reason) => PolicyOutcome::AuthRejected {
+            reason: reason.as_str(),
+        },
     }
+}
+
+/// What the listener's TLS callback read from the client certificate of this
+/// connection, if the client sent one.
+fn client_cert_of(session: &Session) -> Option<&gateway_policy::ClientCertEvidence> {
+    session
+        .digest()?
+        .ssl_digest
+        .as_ref()?
+        .extension
+        .get::<gateway_policy::ClientCertEvidence>()
 }
 
 /// The downstream TCP peer, canonical (IPv4-mapped IPv6 written as IPv4,

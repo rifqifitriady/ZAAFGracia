@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { loadExampleConfig } from '../draft/example';
 import { trafficFixture } from './fixture';
-import { buildTopology, formatMetrics, formatShare, listenerTransport, serviceTransport } from './topology';
+import {
+  buildTopology,
+  formatMetrics,
+  formatShare,
+  groupListeners,
+  highlightFor,
+  listenerGroup,
+  listenerTransport,
+  routeMatchesQuery,
+  serviceTransport,
+  type StreamKind,
+  type TopoListener,
+} from './topology';
 
 describe('buildTopology', () => {
   it('describes the example: one HTTP/1.1 listener, one route, one upstream', () => {
@@ -17,6 +29,7 @@ describe('buildTopology', () => {
         listenerKnown: true,
         hostnames: ['api.localhost'],
         match: 'prefix /api',
+        paths: ['/api'],
         methods: ['GET', 'POST'],
         pipeline: [{ kind: 'rateLimit', ids: ['ip-limit'] }],
         backends: [{ backendId: 'echo', weight: 1, share: 1 }],
@@ -138,5 +151,128 @@ describe('labels', () => {
     expect(formatMetrics({ requestsPerSecond: 0, errorRate: 0 })).toBe('0 req/s · 0% errors');
     expect(formatShare(0.75)).toBe('75%');
     expect(formatShare(1 / 3)).toBe('33%');
+  });
+});
+
+describe('listenerGroup', () => {
+  const grpc: StreamKind[] = ['grpc', 'websocket', 'sse'];
+  const plain: StreamKind[] = ['websocket', 'sse'];
+
+  it.each([
+    ['HTTPS over HTTP/1.1', { protocol: 'HTTPS', http2: false, streams: plain }, 'https'],
+    ['HTTPS with h2 but no gRPC stream', { protocol: 'HTTPS', http2: true, streams: plain }, 'https'],
+    ['HTTPS with a gRPC stream', { protocol: 'HTTPS', http2: true, streams: grpc }, 'grpc'],
+    ['plain HTTP over HTTP/1.1', { protocol: 'HTTP', http2: false, streams: plain }, 'http'],
+    ['plain HTTP with no streams at all', { protocol: 'HTTP', http2: false, streams: [] }, 'http'],
+    ['h2c without a gRPC stream', { protocol: 'HTTP', http2: true, streams: plain }, 'grpc'],
+    ['h2c with a gRPC stream', { protocol: 'HTTP', http2: true, streams: grpc }, 'grpc'],
+  ] as const)('puts %s in the %s group', (_name, listener, group) => {
+    expect(listenerGroup({ ...listener, streams: [...listener.streams] })).toBe(group);
+  });
+});
+
+describe('groupListeners', () => {
+  const listener = (id: string, address: string, protocol: 'HTTP' | 'HTTPS', http2 = false): TopoListener => ({
+    id,
+    address,
+    protocol,
+    http2,
+    streams: [],
+  });
+
+  it('orders the groups HTTPS, HTTP, gRPC / HTTP/2 and leaves out an empty one', () => {
+    const groups = groupListeners([listener('a', '0.0.0.0:80', 'HTTP'), listener('b', '0.0.0.0:443', 'HTTPS')]);
+    expect(groups.map((g) => g.key)).toEqual(['https', 'http']);
+    const h2c = groupListeners([listener('c', '0.0.0.0:81', 'HTTP', true)]);
+    expect(h2c.map((g) => g.key)).toEqual(['grpc']);
+    expect(groupListeners([])).toEqual([]);
+  });
+
+  it('puts plain HTTP before gRPC / HTTP/2, whatever order the listeners come in', () => {
+    const https = listener('secure', '0.0.0.0:443', 'HTTPS');
+    const http = listener('plain', '0.0.0.0:80', 'HTTP');
+    const grpc = { ...listener('rpc', '0.0.0.0:50051', 'HTTP', true), streams: ['grpc' as const] };
+    for (const order of [[grpc, http, https], [http, grpc, https], [https, grpc, http], [grpc, https, http]]) {
+      expect(groupListeners(order).map((g) => g.key)).toEqual(['https', 'http', 'grpc']);
+    }
+  });
+
+  it('sorts listeners inside a group by address, numbers by value, then by id', () => {
+    const [group] = groupListeners([
+      listener('z', '10.0.0.1:80', 'HTTP'),
+      listener('y', '0.0.0.0:8081', 'HTTP'),
+      listener('x', '0.0.0.0:80', 'HTTP'),
+      listener('w', '0.0.0.0:80', 'HTTP'),
+    ]);
+    expect(group!.listeners.map((l) => l.id)).toEqual(['w', 'x', 'y', 'z']);
+  });
+
+  it('does not reorder the topology it was given', () => {
+    const topology = buildTopology(trafficFixture());
+    const before = topology.listeners.map((l) => l.id);
+    groupListeners(topology.listeners);
+    expect(topology.listeners.map((l) => l.id)).toEqual(before);
+  });
+});
+
+describe('highlightFor', () => {
+  it('collects a route, its listener and its upstreams', () => {
+    const topology = buildTopology(trafficFixture());
+    const lit = highlightFor(topology, new Set(['orders']));
+    expect([...lit.routes]).toEqual(['orders']);
+    expect([...lit.listeners]).toEqual(['edge']);
+    expect([...lit.backends].sort()).toEqual(['grpc-orders', 'web']);
+  });
+
+  it('keeps an unknown listener and a missing upstream, so a broken route still lights its path', () => {
+    const topology = buildTopology(trafficFixture());
+    const lit = highlightFor(topology, new Set(['legacy']));
+    expect([...lit.listeners]).toEqual(['gone']);
+    expect([...lit.backends]).toEqual(['ghost']);
+  });
+
+  it('merges several routes and ignores an id that is not a route', () => {
+    const topology = buildTopology(trafficFixture());
+    const lit = highlightFor(topology, new Set(['orders', 'site', 'nope']));
+    expect([...lit.routes].sort()).toEqual(['orders', 'site']);
+    expect([...lit.listeners].sort()).toEqual(['edge', 'secure']);
+  });
+});
+
+describe('routeMatchesQuery', () => {
+  const orders = buildTopology(trafficFixture()).routes.find((r) => r.id === 'orders')!;
+
+  it('matches everything for an empty or blank query', () => {
+    expect(routeMatchesQuery(orders, '')).toBe(true);
+    expect(routeMatchesQuery(orders, '   ')).toBe(true);
+  });
+
+  it.each([
+    ['route id', 'ORDERS'],
+    ['host name', 'Example.ORG'],
+    ['path', '/ord'],
+    ['upstream id', 'GRPC-orders'],
+    ['a padded query', '  web  '],
+  ])('matches by %s, ignoring case', (_what, query) => {
+    expect(routeMatchesQuery(orders, query)).toBe(true);
+  });
+
+  it('searches the path of every match, not only the first, and not the words of the summary', () => {
+    const config = trafficFixture();
+    config.spec.routes.find((r) => r.id === 'orders')!.matches.push({ path: { type: 'Exact', value: '/v2/health' }, methods: [] });
+    const route = buildTopology(config).routes.find((r) => r.id === 'orders')!;
+    expect(route.paths).toEqual(['/orders', '/v2/health']);
+    expect(routeMatchesQuery(route, '/V2')).toBe(true);
+    expect(routeMatchesQuery(route, '/orders')).toBe(true);
+    // "prefix" and "=" belong to the summary of the first match, not to a path.
+    expect(routeMatchesQuery(route, 'prefix')).toBe(false);
+    expect(routeMatchesQuery(route, '=')).toBe(false);
+  });
+
+  it('does not match text that none of the four fields holds', () => {
+    expect(routeMatchesQuery(orders, 'billing')).toBe(false);
+    // The pipeline and the method are not searched.
+    expect(routeMatchesQuery(orders, 'jwt')).toBe(false);
+    expect(routeMatchesQuery(orders, 'post')).toBe(false);
   });
 });

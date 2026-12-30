@@ -1,7 +1,7 @@
 # gateway-distributor: the distributor core
 
 The `ConfigurationService.Connect` stream server. The control plane (`python/control-plane`) runs on
-it, and the Kubernetes controller (`python/controller`) will (K1c). Import name: `gateway_distributor`.
+it, and the Kubernetes controller (`python/controller`) runs on it too. Import name: `gateway_distributor`.
 It has no database and no knowledge of rollouts or Kubernetes: a host gives it four small
 interfaces and it does the rest.
 
@@ -15,6 +15,10 @@ interfaces and it does the rest.
 | `codes`, `digest`, `errors`, `logs`, `health` | the temporary NACK codes, the secret-bundle digest, `SourceError`, the log line writer, the health endpoint |
 | `testing` | in-memory doubles of every interface (for tests of the core and of a host) |
 | `proto/` | the generated code of `contracts/proto/gateway/control/v1/control.proto`; the only copy in the repository |
+
+The core reads the host's `SourceGate` when a stream is accepted, at every heartbeat tick and before every
+snapshot is offered, sent or sent again. A host that counts refusals passes `on_refused`, which is called
+with the code of every stream refused before it opened.
 
 ## Install
 

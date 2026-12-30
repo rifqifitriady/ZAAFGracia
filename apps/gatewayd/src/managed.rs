@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem, SecretBundle};
+use gateway_config::{CompileContext, CompiledConfig, Problem, SecretBundle};
 use gateway_distribution::bootstrap::{self, Bootstrap, BootstrapError};
 use gateway_distribution::cache::{self, Cache};
 use gateway_distribution::client::{self, ClientConfig, ClientHandle, Startup};
@@ -27,7 +27,8 @@ use gateway_distribution::paths::PathPolicy;
 use gateway_distribution::staleness::{MONITOR_TICK, Monitor, Persist, Persisted, Staleness};
 use gateway_distribution::status::Settings;
 use gateway_distribution::{
-    Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, VerifiedSnapshot,
+    Apply, ApplyFailure, ApplyOutcome, EventLevel, Events, ManagedStatus, SourceKind,
+    VerifiedSnapshot,
 };
 use gateway_runtime::{
     AccessLog, Level, Loaded, METRICS_EXPOSED, Mode, PREPARE_TIMEOUT, ReloadOutcome, Reloader,
@@ -171,6 +172,7 @@ fn open_cache(bootstrap: &Bootstrap, node_id: &str) -> Result<Option<Arc<Cache>>
         events(),
     )
     .map(|cache| {
+        let cache = cache.with_source(bootstrap.source);
         // The fence and the revocations of the previous run go back into the
         // registry before the first message of this one.
         gateway_distribution::credentials::restore_process_fences(&cache);
@@ -359,7 +361,12 @@ fn register_metrics(metrics: &Metrics, status: &Arc<ManagedStatus>) {
 /// values are ignored, with one `managed_field_ignored` warning each (C2
 /// spec §3.5).
 fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Problem>> {
-    let (config, sha256) = config_file::compile_bytes(bytes).map_err(|error| error.problems)?;
+    let context = match bootstrap.source {
+        SourceKind::ControlPlane => CompileContext::managed(),
+        SourceKind::Kubernetes => CompileContext::kubernetes(),
+    };
+    let (config, sha256) =
+        config_file::compile_bytes_in(bytes, &context).map_err(|error| error.problems)?;
     // First, cached or later: every snapshot comes through here, so the plugin
     // server sockets are confined for all of them (C4 spec §12, D9).
     let refused =
@@ -405,6 +412,18 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
             paths.push((
                 format!("/spec/listeners/{i}/tls/private_key_file"),
                 cwd.join(private_key),
+            ));
+        }
+        // The client CA bundle of a listener is a file the node reads at every
+        // reload, so it is confined like the certificate files.
+        if let Some(ca_file) = listener
+            .client_auth
+            .as_ref()
+            .and_then(|auth| auth.ca_file.as_deref())
+        {
+            paths.push((
+                format!("/spec/listeners/{i}/client_auth/ca_file"),
+                cwd.join(ca_file),
             ));
         }
     }
@@ -500,7 +519,7 @@ struct FirstSnapshot {
 /// Compiles snapshot bytes (`load_snapshot`; a stand-in in tests).
 type Load = fn(&Bootstrap, &[u8]) -> Result<Loaded, Vec<Problem>>;
 
-/// The thread that prepares a first snapshot (C3 spec §10.5, review N-2).
+/// The thread that prepares a first snapshot (C3 spec §10.5).
 pub(crate) const FIRST_PREPARE_THREAD: &str = "first-prepare";
 
 /// The temporary NACK of a configuration whose key sets have not arrived.
@@ -854,6 +873,7 @@ pub fn run(args: &ServeArgs, path: &Path) -> u8 {
         },
         Arc::clone(&staleness),
     );
+    status.set_source_kind(bootstrap.source);
     register_metrics(telemetry.metrics(), &status);
     let admin = Arc::new(admin::AdminState::new(
         capability_names(),
@@ -1129,6 +1149,39 @@ mod tests {
             panic!("this payload cannot compile");
         };
         assert_ne!(errors[0].code, CREDENTIALS_PENDING);
+    }
+
+    #[test]
+    fn a_managed_node_lists_each_capability_once_and_every_managed_only_name() {
+        let mut names = capability_names();
+        for name in [
+            "secret_bundle",
+            "kubernetes_source",
+            "credential_sets",
+            "api_key",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let listed = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), listed, "a capability is listed twice");
+    }
+
+    #[test]
+    fn only_a_kubernetes_node_compiles_an_empty_route_table() {
+        let mut doc: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../examples/standalone/gateway-minimal.json"
+        ))
+        .unwrap();
+        doc["spec"]["backends"] = json!([]);
+        doc["spec"]["routes"] = json!([]);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(load_snapshot(&bootstrap(), &bytes).is_err());
+        let mut kubernetes = bootstrap_document();
+        kubernetes["source"] = json!("kubernetes");
+        let loaded = load_snapshot(&parse_bootstrap(kubernetes), &bytes).unwrap();
+        assert!(loaded.config.routes.is_empty());
     }
 
     #[test]
@@ -1720,7 +1773,7 @@ mod tests {
         Staleness::new(SystemClock::shared(), Box::new(|_| {}))
     }
 
-    /// Task 8's three-valued `Persist`: nothing to write is `Skipped` (the
+    /// The three-valued `Persist`: nothing to write is `Skipped` (the
     /// next tick tries again), never `Failed` (which would hold the first
     /// write after serving starts off for 60 s, C3 spec §10.2).
     #[test]
@@ -1815,6 +1868,48 @@ mod tests {
             assert_eq!(
                 status.to_json()["cache"]["last_load"]["result"],
                 Value::from(label)
+            );
+        }
+    }
+
+    /// The source kind of the bootstrap reaches the cache through
+    /// `open_cache`: a cache written by a control-plane node fences and
+    /// serves a control-plane node, and is refused (and left on disk) by a
+    /// node started for the Kubernetes source.
+    #[test]
+    fn open_cache_gives_the_cache_the_source_kind_of_the_bootstrap() {
+        let dir = CacheDir::new("source-kind");
+        let snapshot = cacheable(7, &["routing", "managed"], 0);
+        dir.open().store(&snapshot).unwrap();
+        let wait = Duration::from_secs(15);
+        let status = ManagedStatus::new("edge-1", "https://127.0.0.1:8471");
+        status.configure(
+            Settings {
+                cache_enabled: true,
+                cache_directory: dir.0.display().to_string(),
+                wait_seconds: 15,
+                health_address: None,
+            },
+            Arc::new(tracker()),
+        );
+        for (source, own) in [("control-plane", true), ("kubernetes", false)] {
+            let mut doc = bootstrap_document();
+            doc["source"] = json!(source);
+            doc["cache"] = json!({ "enabled": true, "directory": dir.0 });
+            let cache = open_cache(&parse_bootstrap(doc), "edge-1")
+                .unwrap()
+                .unwrap();
+            let startup = load_startup(Some(&cache), &status, &tracker(), wait);
+            assert_eq!(startup.floor.is_some(), own, "{source}");
+            assert_eq!(startup.cached.is_some(), own, "{source}");
+            assert_eq!(
+                status.to_json()["cache"]["last_load"]["result"],
+                Value::from(if own { "servable" } else { "rejected" }),
+                "{source}"
+            );
+            assert!(
+                dir.0.join("snapshot.v1").exists(),
+                "{source}: the file is kept"
             );
         }
     }
@@ -2023,6 +2118,45 @@ mod tests {
                 "/spec/backends/0/tls/ca_file".to_string()
             )]
         );
+        // The client CA bundle of a listener is confined too, and a reference names no path.
+        assert!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] =
+                    json!({"ca_file": "/etc/gateway/clients.pem"});
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] =
+                    json!({"ca_file": "/etc/elsewhere/clients.pem"});
+            }),
+            [(
+                "PATH_NOT_ALLOWED".to_string(),
+                "/spec/listeners/0/client_auth/ca_file".to_string()
+            )]
+        );
+        assert!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] = json!({"ca_ref": "client-ca"});
+            })
+            .is_empty()
+        );
     }
 
     fn first_apply() -> (
@@ -2113,7 +2247,7 @@ mod tests {
     /// waits for the `acked` signal (fired by hand here), and a stop that
     /// races the hand-over is a NACK. The readiness thread firing `acked`
     /// and `early_stop` reaching `run_args` need a real control plane and
-    /// are covered by the Task 12 end-to-end tests.
+    /// are covered by the end-to-end tests.
     #[test]
     fn the_first_snapshot_is_handed_over_and_its_ack_waits_for_the_signal() {
         let out = run_child("managed::tests::hand_over_child");

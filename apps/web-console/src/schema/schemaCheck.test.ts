@@ -110,7 +110,7 @@ describe('checkSchema: E1a contract', () => {
 
 describe('checkSchema: E1a messages', () => {
   it('filters on every policy kind of the schema, in the order of the schema branches', () => {
-    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'api_key']) {
+    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'api_key', 'client_cert']) {
       expect(POLICY_KINDS).toContain(kind);
     }
     const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);

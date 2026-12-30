@@ -1,0 +1,32 @@
+[
+  {
+    "description": "a def used in two places",
+    "schema": { "$defs": { "id": { "type": "string", "minLength": 3 } },
+                "properties": { "a": { "$ref": "#/$defs/id" }, "list": { "items": { "$ref": "#/$defs/id" } } } },
+    "tests": [
+      { "description": "valid", "instance": { "a": "abc", "list": ["abc", "defg"] }, "expect": "valid" },
+      { "description": "a too short", "instance": { "a": "ab" }, "expect": { "keyword": "minLength", "pointer": "/a" } },
+      { "description": "a list element of the wrong type", "instance": { "list": ["abc", 5] }, "expect": { "keyword": "type", "pointer": "/list/1" } }
+    ]
+  },
+  {
+    "description": "a chain of defs",
+    "schema": { "$ref": "#/$defs/a",
+                "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/c" }, "c": { "type": "integer" } } },
+    "tests": [
+      { "description": "an integer", "instance": 4, "expect": "valid" },
+      { "description": "a string", "instance": "4", "expect": { "keyword": "type", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "defs refer to each other without a cycle",
+    "schema": { "properties": { "order": { "$ref": "#/$defs/order" } },
+                "$defs": { "order": { "required": ["line"], "properties": { "line": { "$ref": "#/$defs/line" } } },
+                           "line": { "type": "object", "required": ["qty"], "properties": { "qty": { "type": "integer", "minimum": 1 } } } } },
+    "tests": [
+      { "description": "valid", "instance": { "order": { "line": { "qty": 2 } } }, "expect": "valid" },
+      { "description": "no line", "instance": { "order": {} }, "expect": { "keyword": "required", "pointer": "/order" } },
+      { "description": "bad quantity", "instance": { "order": { "line": { "qty": 0 } } }, "expect": { "keyword": "minimum", "pointer": "/order/line/qty" } }
+    ]
+  }
+]

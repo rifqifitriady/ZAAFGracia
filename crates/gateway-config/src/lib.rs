@@ -5,6 +5,7 @@
 mod api_key;
 mod authorization;
 mod cidr;
+mod client_auth;
 mod compile;
 mod cors;
 mod duplicate;
@@ -24,11 +25,16 @@ mod structure;
 pub use api_key::{key_header_problem, normalised as normalised_header};
 pub use authorization::{consumer_ok, is_consumer_id, is_slug};
 pub use cidr::{Cidr, CidrSet};
+pub use client_auth::{
+    CaSource, CaSourceOwned, CertMapping, CertRevocation, ClientAuth, ClientAuthMode,
+    ClientCertIdentity, ClientCertPolicy, CompiledClientAuth, DEFAULT_MAX_CHAIN_DEPTH,
+    MAX_CERT_ENTRIES,
+};
 pub use compile::{
     CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,
     CompiledClientIp, CompiledConfig, CompiledEndpoint, CompiledHealth, CompiledIpAccess,
-    CompiledListener, CompiledMatch, CompiledPassiveHealth, CompiledRoute, JwksUrl, PathRule,
-    compile_config, parse_jwks_url,
+    CompiledListener, CompiledMatch, CompiledPassiveHealth, CompiledRoute, ConfigSource, JwksUrl,
+    PathRule, compile_config, parse_jwks_url,
 };
 pub use cors::{
     AllowedOrigins, CompiledCors, Preflight, PreflightDecision, PreflightDenial, normalise_origin,
@@ -41,7 +47,7 @@ pub use filters::{
     Operations,
 };
 pub use model::*;
-pub use parse::parse_config;
+pub use parse::{parse_config, parse_config_in};
 pub use path::has_dot_segment;
 pub use protected::{
     PROTECTED_REQUEST_HEADERS, PROTECTED_RESPONSE_HEADERS, is_protected_request_header,

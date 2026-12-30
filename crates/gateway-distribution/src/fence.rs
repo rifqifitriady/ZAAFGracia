@@ -155,7 +155,7 @@ mod tests {
         }
     }
 
-    /// Review A23: when several rows could apply, the first in table order
+    /// When several rows could apply, the first in table order
     /// decides.
     #[test]
     fn the_first_matching_row_wins_when_several_faults_combine() {

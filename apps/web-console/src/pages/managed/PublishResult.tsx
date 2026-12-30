@@ -15,7 +15,7 @@ const t = publishStrings.result;
 
 /**
  * What a 201 turns the dialog into. Its tone is neutral: the control plane stored a revision, no node has it yet.
- * The fleet reading is the fail-closed one (Task 11), so nothing here describes the generation before, and a newer
+ * The fleet reading is the fail-closed one, so nothing here describes the generation before, and a newer
  * generation than this one is never described as this one.
  */
 export function PublishResult({ revision, recovered = false, onDone }: { revision: PublishedRevision; recovered?: boolean; onDone: () => void }) {

@@ -725,6 +725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-schema"
+version = "0.2.0"
+dependencies = [
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "gateway-telemetry"
 version = "0.2.0"
 dependencies = [

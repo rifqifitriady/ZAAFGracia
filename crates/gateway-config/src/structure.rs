@@ -9,7 +9,10 @@ use crate::error::{Problem, codes};
 use crate::model::*;
 use crate::protected::{is_protected_request_header, is_protected_response_header};
 
-pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
+/// `allow_empty_tables` is true only for the Kubernetes source (see
+/// `CompileContext::allows_empty_tables`); every other source needs at least
+/// one backend and one route.
+pub(crate) fn check(config: &NativeConfig, allow_empty_tables: bool) -> Vec<Problem> {
     let mut c = Checker::default();
     c.identifier("/metadata/name", &config.metadata.name);
     let spec = &config.spec;
@@ -46,6 +49,7 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         if let Some(client_ip) = &l.client_ip {
             check_client_ip(&mut c, &format!("{p}/client_ip"), client_ip);
         }
+        c.problems.extend(crate::client_auth::check_listener(i, l));
     }
 
     c.length("/spec/admin/socket_path", &spec.admin.socket_path, 1, 512);
@@ -103,7 +107,11 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         c.range("/spec/timeouts/stream_idle_ms", v, 1000, 86_400_000);
     }
 
-    c.min_items("/spec/backends", spec.backends.len(), 1);
+    c.min_items(
+        "/spec/backends",
+        spec.backends.len(),
+        usize::from(!allow_empty_tables),
+    );
     for (i, b) in spec.backends.iter().enumerate() {
         let p = format!("/spec/backends/{i}");
         c.identifier(&format!("{p}/id"), &b.id);
@@ -129,7 +137,11 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
         }
     }
 
-    c.min_items("/spec/routes", spec.routes.len(), 1);
+    c.min_items(
+        "/spec/routes",
+        spec.routes.len(),
+        usize::from(!allow_empty_tables),
+    );
     for (i, r) in spec.routes.iter().enumerate() {
         let p = format!("/spec/routes/{i}");
         c.identifier(&format!("{p}/id"), &r.id);
@@ -241,6 +253,9 @@ pub(crate) fn check(config: &NativeConfig) -> Vec<Problem> {
             Policy::Authorization(a) => check_authorization(&mut c, &p, a),
             Policy::ResponseCache(cache) => check_response_cache(&mut c, &p, cache),
             Policy::ApiKey(k) => c.identifier(&format!("{p}/credential_set"), &k.credential_set),
+            Policy::ClientCert(cert) => {
+                c.problems.extend(crate::client_auth::check_policy(i, cert))
+            }
         }
     }
 

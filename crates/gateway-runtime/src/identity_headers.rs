@@ -469,6 +469,22 @@ mod tests {
         finish_upstream_request(&mut r, Some(&id), &CredentialPlan::default(), |_| Ok(())).unwrap();
         assert_eq!(names(&r), ["authorization", "host"]);
     }
+
+    #[test]
+    fn a_verified_token_policy_that_does_not_forward_removes_the_credential_of_any_identity() {
+        // The identity is a certificate's (forwarding its credential), the
+        // policy step saw a verified token whose policy does not forward.
+        let mut id = identity(json!({}), "alice");
+        id.forward = false;
+        id.forward_credential = true;
+        let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
+        let drop = CredentialPlan {
+            remove_authorization: true,
+            ..CredentialPlan::default()
+        };
+        finish_upstream_request(&mut r, Some(&id), &drop, |_| Ok(())).unwrap();
+        assert_eq!(names(&r), ["host"]);
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,112 @@
+[
+  {
+    "description": "type names",
+    "schema": { "type": "string" },
+    "tests": [
+      { "description": "a string", "instance": "a", "expect": "valid" },
+      { "description": "an empty string", "instance": "", "expect": "valid" },
+      { "description": "a number", "instance": 1, "expect": { "keyword": "type", "pointer": "" } },
+      { "description": "null", "instance": null, "expect": { "keyword": "type", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "integer accepts a float with no fraction",
+    "schema": { "type": "integer" },
+    "tests": [
+      { "description": "1", "instance": 1, "expect": "valid" },
+      { "description": "1.0", "instance": 1.0, "expect": "valid" },
+      { "description": "1e2", "instance": 1e2, "expect": "valid" },
+      { "description": "1.5", "instance": 1.5, "expect": { "keyword": "type", "pointer": "" } },
+      { "description": "a numeric string", "instance": "1", "expect": { "keyword": "type", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "number accepts integers and floats",
+    "schema": { "type": "number" },
+    "tests": [
+      { "description": "an integer", "instance": 3, "expect": "valid" },
+      { "description": "a float", "instance": -3.25, "expect": "valid" },
+      { "description": "a boolean", "instance": true, "expect": { "keyword": "type", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "type as an array is a union",
+    "schema": { "type": ["string", "null"] },
+    "tests": [
+      { "description": "a string", "instance": "a", "expect": "valid" },
+      { "description": "null", "instance": null, "expect": "valid" },
+      { "description": "an object", "instance": {}, "expect": { "keyword": "type", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "enum of scalars and null",
+    "schema": { "enum": ["red", 2, true, null] },
+    "tests": [
+      { "description": "a member", "instance": "red", "expect": "valid" },
+      { "description": "2.0 equals 2", "instance": 2.0, "expect": "valid" },
+      { "description": "null", "instance": null, "expect": "valid" },
+      { "description": "not a member", "instance": "blue", "expect": { "keyword": "enum", "pointer": "" } },
+      { "description": "false is not a member", "instance": false, "expect": { "keyword": "enum", "pointer": "" } },
+      { "description": "an array", "instance": ["red"], "expect": { "keyword": "enum", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "enum keeps 0 and false apart, and 1 and true",
+    "schema": { "enum": [0, 1] },
+    "tests": [
+      { "description": "0", "instance": 0, "expect": "valid" },
+      { "description": "false", "instance": false, "expect": { "keyword": "enum", "pointer": "" } },
+      { "description": "true", "instance": true, "expect": { "keyword": "enum", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "const",
+    "schema": { "const": "v1" },
+    "tests": [
+      { "description": "equal", "instance": "v1", "expect": "valid" },
+      { "description": "different", "instance": "v2", "expect": { "keyword": "const", "pointer": "" } },
+      { "description": "different type", "instance": 1, "expect": { "keyword": "const", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "string length counts code points",
+    "schema": { "minLength": 2, "maxLength": 3 },
+    "tests": [
+      { "description": "two", "instance": "ab", "expect": "valid" },
+      { "description": "three", "instance": "abc", "expect": "valid" },
+      { "description": "two code points in four bytes each", "instance": "\ud83d\ude00\ud83d\ude00", "expect": "valid" },
+      { "description": "one code point", "instance": "\ud83d\ude00", "expect": { "keyword": "minLength", "pointer": "" } },
+      { "description": "four", "instance": "abcd", "expect": { "keyword": "maxLength", "pointer": "" } },
+      { "description": "not a string", "instance": 12345, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "number bounds",
+    "schema": { "minimum": 0, "maximum": 10 },
+    "tests": [
+      { "description": "the minimum", "instance": 0, "expect": "valid" },
+      { "description": "the maximum", "instance": 10, "expect": "valid" },
+      { "description": "below", "instance": -0.5, "expect": { "keyword": "minimum", "pointer": "" } },
+      { "description": "above", "instance": 10.5, "expect": { "keyword": "maximum", "pointer": "" } },
+      { "description": "not a number", "instance": "11", "expect": "valid" }
+    ]
+  },
+  {
+    "description": "exclusive number bounds",
+    "schema": { "exclusiveMinimum": 0, "exclusiveMaximum": 10 },
+    "tests": [
+      { "description": "inside", "instance": 5, "expect": "valid" },
+      { "description": "the lower bound", "instance": 0, "expect": { "keyword": "exclusiveMinimum", "pointer": "" } },
+      { "description": "the upper bound", "instance": 10, "expect": { "keyword": "exclusiveMaximum", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "boolean schemas",
+    "schema": { "properties": { "yes": true, "no": false } },
+    "tests": [
+      { "description": "yes present", "instance": { "yes": 1 }, "expect": "valid" },
+      { "description": "no present", "instance": { "no": 1 }, "expect": { "keyword": "false", "pointer": "/no" } },
+      { "description": "no absent", "instance": {}, "expect": "valid" }
+    ]
+  }
+]

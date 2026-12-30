@@ -30,7 +30,7 @@ export function ManagedTrafficMap() {
   }
   return (
     <Suspense fallback={<p>{strings.traffic.loading}</p>}>
-      <TrafficMapPage fromLabel={source.kind === 'revision' ? publishStrings.traffic.fromRevision : undefined} notice={publishStrings.traffic.notice} />
+      <TrafficMapPage managed fromLabel={source.kind === 'revision' ? publishStrings.traffic.fromRevision : undefined} notice={publishStrings.traffic.notice} />
     </Suspense>
   );
 }

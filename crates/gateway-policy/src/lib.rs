@@ -6,6 +6,7 @@
 pub mod api_key;
 mod authorization;
 pub mod base32;
+mod client_cert;
 pub mod credential_set;
 mod decision;
 mod identity;
@@ -16,6 +17,9 @@ mod rate_limit;
 pub mod registry;
 
 pub use authorization::Authorization;
+pub use client_cert::{
+    ClientCertEvidence, ClientCertInfo, ClientCertReason, ClientCertRules, MAX_SANS, TrustStamp,
+};
 pub use decision::{KeyReason, Rejection};
 pub use identity::{
     AuthMethod, Identity, IdentityInvalid, IdentityRules, MAX_VALUE_BYTES, MAX_VALUES,

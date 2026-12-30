@@ -128,6 +128,55 @@ fn check_rejects_oversized_file() {
     assert_eq!(stdout_json(&out)["errors"][0]["code"], "CONFIG_TOO_LARGE");
 }
 
+/// The Kubernetes controller's document for a Gateway without routes.
+fn empty_table_document() -> Vec<u8> {
+    let text = std::fs::read_to_string(example("gateway-minimal.json")).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    doc["spec"]["backends"] = json!([]);
+    doc["spec"]["routes"] = json!([]);
+    serde_json::to_vec(&doc).unwrap()
+}
+
+#[test]
+fn check_refuses_an_empty_table_unless_the_context_is_kubernetes() {
+    let path = temp_file("empty-table.json", &empty_table_document());
+    let path = path.to_str().unwrap();
+    let plain = gatewayd(&["check", "--config", path, "--output", "json"]);
+    assert_eq!(plain.status.code(), Some(1));
+    let refused = String::from_utf8_lossy(&plain.stderr).to_string()
+        + &String::from_utf8_lossy(&plain.stdout);
+    assert!(refused.contains("/spec/routes"), "{refused}");
+
+    let out = gatewayd(&[
+        "check",
+        "--config",
+        path,
+        "--context",
+        "kubernetes",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = stdout_json(&out);
+    assert_eq!(body["valid"], true);
+    assert_eq!(body["context"], "kubernetes");
+    assert_eq!(body["counts"]["routes"], 0);
+    assert_eq!(body["warnings"][0]["code"], "NO_ROUTES");
+    assert_eq!(body["warnings"][0]["pointer"], "/spec/routes");
+}
+
+#[test]
+fn check_context_belongs_to_a_configuration_file() {
+    let out = gatewayd(&[
+        "check",
+        "--managed",
+        "/nonexistent/bootstrap.json",
+        "--context",
+        "kubernetes",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[test]
 fn check_without_config_flag_exits_two() {
     assert_eq!(gatewayd(&["check"]).status.code(), Some(2));
@@ -1420,7 +1469,8 @@ fn check_warns_that_references_cannot_be_resolved_offline() {
         "metadata": { "name": "refs" },
         "spec": {
             "listeners": [{ "id": "https", "address": "127.0.0.1:8443", "protocol": "HTTPS", "http2": false,
-                            "tls": { "certificate_ref": "edge-cert", "private_key_ref": "edge-key" } }],
+                            "tls": { "certificate_ref": "edge-cert", "private_key_ref": "edge-key" },
+                            "client_auth": { "ca_ref": "client-ca" } }],
             "admin": { "socket_path": "/run/gateway/admin.sock" },
             "telemetry": { "metrics_address": "127.0.0.1:9090", "log_level": "info" },
             "limits": { "max_in_flight": 1024, "max_header_bytes": 32768, "max_body_bytes": 16777216 },
@@ -1454,7 +1504,8 @@ fn check_warns_that_references_cannot_be_resolved_offline() {
         pointers,
         [
             "/spec/listeners/0/tls/certificate_ref",
-            "/spec/listeners/0/tls/private_key_ref"
+            "/spec/listeners/0/tls/private_key_ref",
+            "/spec/listeners/0/client_auth/ca_ref"
         ]
     );
     assert!(
@@ -1568,6 +1619,58 @@ fn key_document() -> PathBuf {
     }));
     doc["spec"]["routes"][0]["policy_ids"] = json!(["ip-limit", "partner-key", "partner-authz"]);
     temp_file("explain-key.json", &serde_json::to_vec(&doc).unwrap())
+}
+
+#[test]
+fn explain_lists_a_client_certificate_policy_beside_an_api_key_policy() {
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(key_document()).unwrap()).unwrap();
+    let listener = &mut doc["spec"]["listeners"][0];
+    listener["protocol"] = json!("HTTPS");
+    listener["tls"] = json!({
+        "certificate_file": "/etc/gateway/tls/server.pem",
+        "private_key_file": "/etc/gateway/tls/server.key"
+    });
+    listener["client_auth"] = json!({"ca_file": "/etc/gateway/tls/clients.pem"});
+    doc["spec"]["policies"].as_array_mut().unwrap().push(json!({
+        "id": "partner-mtls", "kind": "client_cert",
+        "mappings": [{"san_uri": "spiffe://acme/orders", "consumer": "orders", "scopes": ["orders:read"]}]
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] =
+        json!(["ip-limit", "partner-key", "partner-mtls", "partner-authz"]);
+    let path = temp_file("explain-key-cert.json", &serde_json::to_vec(&doc).unwrap());
+    let args = [
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ];
+    let out = gatewayd(&[&args[..], &["--output", "json"]].concat());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        stdout_json(&out)["authentication"]["authenticators"],
+        json!([
+            {
+                "policy_id": "partner-key", "method": "api_key", "header": "x-partner-key",
+                "credential_set": "partners", "forward_credential": false
+            },
+            {"policy_id": "partner-mtls", "method": "client_cert"}
+        ])
+    );
+    let text = String::from_utf8_lossy(&gatewayd(&args).stdout).to_string();
+    assert!(
+        text.contains("authentication: client certificate `partner-mtls`"),
+        "{text}"
+    );
 }
 
 #[test]

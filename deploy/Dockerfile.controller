@@ -1,10 +1,15 @@
 # ZAAF Gracia Kubernetes controller image. The build context is the repository root.
-#   docker build -f deploy/Dockerfile.controller -t zaaf-gracia-controller:0.1.0 .
-# K1b ships the controller skeleton: watches, leader election, work queue, health and metrics. The
-# `gatewayd` binary that the reconcile loop uses to validate documents is added in K1c.
-# Run read-only, with the config mounted:
+#   docker build -f deploy/Dockerfile.controller --build-context gatewayd=DIR -t zaaf-gracia-controller:0.1.0 .
+# DIR holds the release `gatewayd` binary for the target architecture, the way the gateway image's build
+# context does (CI stages it; nothing is compiled here). The controller runs `gatewayd check --context
+# kubernetes` on every document it builds, so the image carries the binary and the same OpenSSL runtime
+# package as the gateway image. The distributor core (python/distributor-core) is built into a wheel and
+# installed next to the controller; its third-party packages come from `requirements-runtime.lock`.
+# `check` writes nothing, so it runs with a read-only root file system and the config mounted:
 #   docker run --read-only -v ./controller.json:/etc/gateway-controller/controller.json:ro \
 #     zaaf-gracia-controller:0.1.0 check --config /etc/gateway-controller/controller.json
+# `run` writes each document it vets to a private directory under /tmp, so with a read-only root file
+# system /tmp must be writable (`--tmpfs /tmp`, or an emptyDir in a pod).
 # - The service account token and CA come from the pod; outside a cluster set `kube.api_server`.
 # - SIGTERM stops leader work, releases the Lease and exits within a few seconds; the manifests set
 #   terminationGracePeriodSeconds: 30.
@@ -22,10 +27,13 @@ RUN apt-get update \
 WORKDIR /src
 COPY python/controller/pyproject.toml python/controller/README.md python/controller/requirements-build.lock python/controller/requirements-runtime.lock ./
 COPY python/controller/src ./src
+COPY python/distributor-core/pyproject.toml python/distributor-core/README.md /core/
+COPY python/distributor-core/src /core/src
 # /opt/build (pip and setuptools) builds the wheel and stays in this stage. /opt/controller is made
 # without pip and receives the runtime lock and the wheel, installed by the build environment's pip.
 RUN python3 -m venv /opt/build \
  && /opt/build/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-build.lock \
+ && /opt/build/bin/python -m pip wheel --disable-pip-version-check --no-deps --no-build-isolation --wheel-dir /wheels /core \
  && /opt/build/bin/python -m pip wheel --disable-pip-version-check --no-deps --no-build-isolation --wheel-dir /wheels . \
  && python3 -m venv --without-pip /opt/controller \
  && /opt/build/bin/python -m pip --python /opt/controller/bin/python install --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements-runtime.lock \
@@ -40,13 +48,14 @@ FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d150
 # hadolint ignore=DL3008
 RUN apt-get update \
  && apt-get -y upgrade --no-install-recommends \
- && apt-get install -y --no-install-recommends ca-certificates python3 \
+ && apt-get install -y --no-install-recommends ca-certificates libssl3t64 python3 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 controller \
  && useradd --system --uid 10001 --gid controller --no-create-home \
       --home-dir /nonexistent --shell /usr/sbin/nologin controller
 
 COPY --from=build /opt/controller /opt/controller
+COPY --from=gatewayd --chmod=0755 gatewayd /usr/local/bin/gatewayd
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 8472
 USER 10001:10001

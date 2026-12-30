@@ -16,7 +16,7 @@ from gateway_distributor.interfaces import NoLanes
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.sessions import Session
 from gateway_distributor.snapshot import SetSnapshot
-from gateway_distributor.testing import MemoryView, snapshot_of
+from gateway_distributor.testing import MemoryView, ToggleGate, snapshot_of
 
 UNAVAILABLE, DEADLINE = grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED
 
@@ -114,6 +114,24 @@ def test_messages_a_lane_owes_are_written_after_the_snapshot_and_a_host_without_
         await node.close()
         plain, _, _, _ = make_core()
         assert isinstance(plain.lanes, NoLanes)
+
+    run(scenario)
+
+
+def test_a_closed_gate_stops_a_message_a_lane_owes_like_any_other_write() -> None:
+    async def scenario() -> None:
+        lanes, gate = FakeLanes(), ToggleGate()
+        core, source, registry, _ = make_core(lanes=lanes, gate=gate)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = MemoryView(SET_A, default=snapshot_of(SET_A, 1))
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        node.send(apply_result(await node.next_snapshot()))
+        gate.set(serving=False)
+        lanes.owed = [pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=77))]
+        core.sessions.by_node["edge-1"].poke_lane()
+        assert await node.ended() == (UNAVAILABLE, "not_leader")
+        assert node.context.written.empty(), "the lane's message was not written"
 
     run(scenario)
 

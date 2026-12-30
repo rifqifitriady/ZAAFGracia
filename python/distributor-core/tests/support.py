@@ -4,7 +4,7 @@ one stream in-process, with the in-memory doubles of `gateway_distributor.testin
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -119,6 +119,7 @@ def make_core(
     secrets: MemorySecrets | None = None,
     lanes: LaneHost | None = None,
     immediate_heartbeat: bool = False,
+    on_refused: Callable[[str], None] | None = None,
 ) -> tuple[DistributorCore, MemorySource, MemoryRegistry, RecordingStatus]:
     source = source if source is not None else MemorySource()
     registry = registry if registry is not None else MemoryRegistry()
@@ -133,6 +134,7 @@ def make_core(
         secrets=secrets,
         lanes=lanes,
         immediate_heartbeat=immediate_heartbeat,
+        on_refused=on_refused,
     )
     return core, source, registry, status
 

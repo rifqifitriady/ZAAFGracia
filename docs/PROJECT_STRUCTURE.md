@@ -16,6 +16,7 @@ api-gateway-mvp/
 │   └── web-console/README.md  # konsep tersedia, source frontend belum dibuat
 ├── crates/
 │   ├── gateway-config/{Cargo.toml,src/,tests/,README.md}
+│   ├── gateway-schema/{Cargo.toml,src/,tests/,README.md}  # E5a: subset JSON Schema, checker dan validator terbatas; belum dipakai crate lain
 │   ├── gateway-distribution/{Cargo.toml,src/,tests/}  # C2 managed client
 │   ├── gateway-runtime/{Cargo.toml,src/lib.rs,README.md}
 │   ├── gateway-policy/{Cargo.toml,src/lib.rs,README.md}
@@ -24,7 +25,7 @@ api-gateway-mvp/
 ├── python/
 │   ├── control-plane/{pyproject.toml,requirements.lock,src/gateway_control/,tests/,README.md}  # C1, C2
 │   ├── distributor-core/{pyproject.toml,README.md,scripts/gen_proto.sh,src/gateway_distributor/,tests/}  # K1a: inti stream distributor, satu-satunya salinan kode proto yang di-generate
-│   ├── controller/{pyproject.toml,requirements.lock,src/gateway_controller/,tests/,README.md}  # K1b: kerangka (settings, kube, watch, queue, leader, health, metrics)
+│   ├── controller/{pyproject.toml,requirements.lock,requirements-runtime.lock,src/gateway_controller/,tests/,README.md}  # K1b: kerangka (settings, kube, watch, queue, leader, health, metrics); K1c: ownership, adapter, ledger, distribution, status, reconcile, service
 │   └── plugin-server/{pyproject.toml,requirements.lock,requirements-dev.lock,src/{gateway_plugin_sdk/,gateway_plugin_server/},scripts/gen_proto.sh,tests/,README.md}  # C4a: kontrak; C4c: server, SDK, loader, limits, watchdog
 ├── experiments/pingora-spike/{Cargo.toml,src/,README.md}
 ├── contracts/
@@ -49,8 +50,8 @@ api-gateway-mvp/
 ├── tests/performance/plugin_profile.py  # C4d: profil latensi plugin Python, skenario A sampai E (spec C4 §16); dijalankan manual di VM lab
 ├── deploy/tests/{install-managed-dryrun.sh,plugin-smoke.sh,plugin-managed-smoke.sh,units-hardening.sh}  # plugin-smoke.sh: uji host Linux untuk plugin server (C4c); plugin-managed-smoke.sh: node managed dengan plugin server (C4d); units-hardening.sh: memeriksa baris hardening (LimitCORE=0 dan sandbox dasar) pada unit systemd (E2a)
 ├── docs/evidence/python-plugin-c4d/  # C4d: catatan bukti; run Linux CI pertama sudah tercatat, hasil profil per arsitektur dari VM lab belum
-├── tools/{check_blueprint.py,proto-gen/}
-├── scripts/check-tls-backend.sh
+├── tools/{check_blueprint.py,proto-gen/,schema-oracle/}  # schema-oracle: E5a, crate uji dengan workspace dan Cargo.lock sendiri (pustaka JSON Schema acuan), di luar workspace gateway
+├── scripts/{check-tls-backend.sh,check-schema-limits.sh}  # check-schema-limits.sh: cek mutasi manual untuk setiap batas dan aturan gateway-schema (bukan bagian CI)
 ├── artifacts/README.md
 └── docs/
     ├── README.md
@@ -82,6 +83,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Workspace | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | Exact dependency dan toolchain; tidak menambah semua feature TLS |
 | Binary | `apps/gatewayd/Cargo.toml`, `apps/gatewayd/src/{main,cli,lifecycle,admin}.rs` | Wiring dan proses; algoritma routing tidak berada di CLI |
 | Config | `crates/gateway-config/Cargo.toml`, `crates/gateway-config/src/{lib,model,error,parse,structure,compile,route,path,request,cidr,cors,filters,duplicate,protected,secret,python_plugin,response_cache}.rs` | Native config → compiled/runtime model; bebas Pingora/Lua |
+| Schema | `crates/gateway-schema/Cargo.toml`, `crates/gateway-schema/src/{lib,limits,keyword,problem,text,pointer,pattern,totals,compile,validate}.rs`, `crates/gateway-schema/tests/`, `scripts/check-schema-limits.sh`, `tools/schema-oracle/` | E5a: pemeriksa subset "ZAAF request schema subset v1" (ADR-023) dan validator terbatas (kedalaman, anggaran langkah, tenggat); murni, tanpa I/O, hanya bergantung pada `serde_json` dan `regex`; `pattern` mengikuti ECMA 262 dengan flag `u` untuk subset yang diterima; pustaka referensi `jsonschema` hanya ada di `tools/schema-oracle`, di luar workspace; dipakai nanti oleh `gateway-config` (E5b1), `gateway-runtime` (E5b2) dan `apps/gatewayd` (E5c) |
 | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
 | Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,plugin_step,python_set,python_plugin}.rs`, `crates/gateway-runtime/src/python_plugin/{circuit,client,describe,error,gate,output,request,socket}.rs`, `crates/gateway-runtime/src/cache/{admin,admission,eligibility,hooks,key,route,store}.rs` | Adapter Pingora, resource registry dan bounded I/O; cache respons lokal (E4a): kunci, kelayakan request, admisi respons, store ber-batas, hook Pingora |
 | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
@@ -100,7 +102,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Ingress/migration | controller Ingress/IngressClass/EndpointSlice adapters, own policy CRD/ExtensionRef and importer | R3; target only, no vendor CRD ownership claim |
 | Edge transport/issuer | service graph/chain/ForwardAuth/transport adapters, cert resolver, optional L4/QUIC adapter paths | R4–R7; code not yet created; pin dependency/TLS boundary during feasibility |
 | CP schema | `python/control-plane/src/gateway_control/migrations/{0001_initial,0002_distribution}.sql` | C1: deployment set, draft, validasi, revision, audit, outbox dan role override; C2: set_epochs, node_identities, node_status |
-| Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,reconcile,translate,permissions,status,distribution}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib |
+| Controller | `python/controller/pyproject.toml`, `python/controller/src/gateway_controller/{main,watch,queue,leader,service,reconcile,ownership,adapter,validate,tls_secrets,ledger,distribution,status,translate,permissions}.py` | Adapter Kubernetes, tanpa PostgreSQL wajib. K1c: `service` (menyambung controller, ledger, distributor dan status), `ownership` (set id, class claim, otorisasi pod), `adapter` (Gateway menjadi dokumen native), `validate` (`gatewayd check`), `tls_secrets`, `ledger` (ConfigMap), `distribution` (host untuk inti distributor), `status`; `translate` dan `permissions` menyusul di K2/K3 |
 | Plugin server | `python/plugin-server/pyproject.toml`, `python/plugin-server/src/gateway_plugin_server/{main,config,limits,schema,strict_json,manifest,loader,uds,server,watchdog}.py`, `python/plugin-server/src/gateway_plugin_sdk/{types,hook}.py`, `contracts/config/python-plugin-v1.schema.json` | Runtime plugin terpisah (C4c), tanpa DB/admin credential; satu proses, satu event loop; plugin dimuat sekali saat start |
 | Generated contracts | `crates/gateway-distribution/src/proto/gateway.control.v1.rs` dan `crates/gateway-runtime/src/proto/gateway.plugin.v1.rs` (`cargo run -p proto-gen`), `python/distributor-core/src/gateway_distributor/proto/` dan `python/plugin-server/src/gateway_plugin_server/proto/` (`scripts/gen_proto.sh` pada masing-masing) | Dihasilkan dari `contracts/proto`, di-commit, diperiksa drift di CI. Menaikkan `grpcio-tools` berarti membangkitkan ulang kedua pohon Python |
 | Linux packaging | `deploy/vm/{gatewayd.service,gatewayd-managed.service,gateway-plugin.service,gatewayd.service.d/python-plugins.conf,gatewayd-managed.service.d/python-plugins.conf,gateway-control.service,gateway-distributor.service,plugin-server.json,install.sh,uninstall.sh}` | User, directories, permissions, lifecycle; uninstall tidak menghapus config tanpa opsi eksplisit; `gatewayd-managed.service` untuk node managed (C3, `docs/runbooks/managed.md`); opsi `--with-python-plugins` memasang plugin server dan hanya itu yang dihapus `uninstall.sh` (C4c, `docs/runbooks/python-plugins.md`); pada node managed dipasang bersama drop-in `gatewayd-managed.service.d` (C4d, bagian 8 runbook yang sama); `gateway-control.service` dan `gateway-distributor.service` adalah unit contoh untuk control plane dan distributor dengan core dump mati (E2a, `docs/runbooks/managed.md` bagian 14a), tidak dipasang dan tidak ikut tarball rilis |

@@ -214,6 +214,10 @@ fn authentication_lines(config: &CompiledConfig, route: &CompiledRoute) -> Vec<S
                 a["header"].as_str().unwrap_or(""),
                 a["credential_set"].as_str().unwrap_or("")
             ),
+            Some("client_cert") => format!(
+                "authentication: client certificate `{}`",
+                a["policy_id"].as_str().unwrap_or("")
+            ),
             _ => format!(
                 "authentication: JWT `{}`",
                 a["policy_id"].as_str().unwrap_or("")
@@ -241,6 +245,9 @@ fn route_auth(config: &CompiledConfig, route: &CompiledRoute) -> (Vec<Value>, Ve
                 "credential_set": key.credential_set,
                 "forward_credential": key.forward_credential.unwrap_or(false),
             })),
+            Some(Policy::ClientCert(_)) => {
+                authenticators.push(json!({ "policy_id": id, "method": "client_cert" }));
+            }
             Some(Policy::Authorization(_)) => authorization.push(id.clone()),
             _ => {}
         }

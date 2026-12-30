@@ -2,10 +2,10 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gateway_config::{CompiledConfig, Problem};
+use gateway_config::{CompileContext, CompiledConfig, Problem};
 use serde_json::json;
 
-use crate::cli::{CheckArgs, Output};
+use crate::cli::{CheckArgs, CheckContext, Output};
 use crate::{config_file, exit, output};
 
 /// The whole `--probe-plugins` run, every server together (spec 7).
@@ -22,7 +22,11 @@ struct Probed {
 }
 
 pub fn run(args: &CheckArgs, path: &Path) -> u8 {
-    let config = match config_file::load(path) {
+    let context = match args.context {
+        CheckContext::Standalone => CompileContext::standalone(),
+        CheckContext::Kubernetes => CompileContext::kubernetes(),
+    };
+    let config = match config_file::load_in(path, &context) {
         Ok(config) => config,
         Err(error) => {
             output::problems(args.output, &error.problems);
@@ -45,6 +49,9 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
     let mut warnings = unresolved_references(&spec.listeners);
     warnings.extend(gateway_runtime::authorization_warnings(&config));
     warnings.extend(gateway_runtime::credential_warnings(&config));
+    if spec.routes.is_empty() {
+        warnings.push(gateway_runtime::no_routes_warning());
+    }
     match args.output {
         Output::Json => {
             let mut body = json!({
@@ -61,6 +68,9 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
                     "python_plugins": config.python_plugins.len(),
                 }
             });
+            if args.context == CheckContext::Kubernetes {
+                body["context"] = json!("kubernetes");
+            }
             if let Some(probed) = &probed {
                 body["plugin_servers_probed"] = json!(probed.servers);
                 body["plugin_servers_unverified"] = json!(probed.unverified.len());
@@ -123,21 +133,35 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
 fn unresolved_references(listeners: &[gateway_config::Listener]) -> Vec<Problem> {
     let mut warnings = Vec::new();
     for (i, listener) in listeners.iter().enumerate() {
-        let Some(tls) = &listener.tls else { continue };
-        for (name, value) in [
-            ("certificate_ref", &tls.certificate_ref),
-            ("private_key_ref", &tls.private_key_ref),
-        ] {
-            if value.is_some() {
-                warnings.push(Problem::new(
-                    "SECRET_REF_UNRESOLVED",
-                    format!("/spec/listeners/{i}/tls/{name}"),
-                    "the secret is resolved by the control plane when the revision is published; check does not verify it",
-                ));
+        if let Some(tls) = &listener.tls {
+            for (name, value) in [
+                ("certificate_ref", &tls.certificate_ref),
+                ("private_key_ref", &tls.private_key_ref),
+            ] {
+                if value.is_some() {
+                    warnings.push(unresolved(format!("/spec/listeners/{i}/tls/{name}")));
+                }
             }
+        }
+        if listener
+            .client_auth
+            .as_ref()
+            .is_some_and(|auth| auth.ca_ref.is_some())
+        {
+            warnings.push(unresolved(format!(
+                "/spec/listeners/{i}/client_auth/ca_ref"
+            )));
         }
     }
     warnings
+}
+
+fn unresolved(pointer: String) -> Problem {
+    Problem::new(
+        "SECRET_REF_UNRESOLVED",
+        pointer,
+        "the secret is resolved when the revision is published (by the control plane, or by the controller under the kubernetes context); check does not verify it",
+    )
 }
 
 /// Exit 3 for a server that cannot be reached, 1 for one that answers wrongly.

@@ -2162,7 +2162,7 @@ mod tests {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
-    /// m4 of the Tasks 5–6 review: a probe that ends just as the janitor
+    /// A probe that ends just as the janitor
     /// drops the last generation holding its backend must not recreate the
     /// series the prune just removed.
     #[test]

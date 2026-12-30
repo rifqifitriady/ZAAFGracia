@@ -39,6 +39,7 @@ MAX_LIST_BYTES = 8 * 1024 * 1024  # one list page
 MAX_OBJECT_BYTES = 4 * 1024 * 1024  # one object read or written (a Lease is under 1 KiB)
 WATCH_POOL_MARGIN = 4  # list pages and API discovery next to the long-lived watches
 CONTROL_POOL_SIZE = 4
+SECRET_POOL_SIZE = 8  # TLS Secret reads: as many connections as the reader runs in parallel, none shared with the Lease
 PARTIAL_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 PARTIAL_OBJECT = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json"
 _REASON_RE = re.compile(r"[^A-Za-z]")
@@ -71,6 +72,7 @@ GATEWAYS = Resource("gateway.networking.k8s.io", "v1", "gateways")
 PODS = Resource("", "v1", "pods")
 LEASES = Resource("coordination.k8s.io", "v1", "leases")
 CONFIG_MAPS = Resource("", "v1", "configmaps")
+SECRETS = Resource("", "v1", "secrets")
 
 
 class ApiError(Exception):
@@ -200,7 +202,8 @@ class KubeClient:
     """`verify` is an `ssl.SSLContext` (built from the pod's CA file, as the repository's other
     services do) or `True` for the system store; `False` is refused. `max_streams` is how many list
     and watch requests may be open at once: the controller passes its informer count, and the
-    Lease and writes use a pool of their own (`control_client`)."""
+    Lease and writes use a pool of their own (`control_client`), and so do the reads of Secrets
+    (`secrets_client`): a burst of Secret reads never waits for, or holds up, either of the others."""
 
     def __init__(
         self,
@@ -211,6 +214,7 @@ class KubeClient:
         max_streams: int = 8,
         client: httpx2.AsyncClient | None = None,
         control_client: httpx2.AsyncClient | None = None,
+        secrets_client: httpx2.AsyncClient | None = None,
     ) -> None:
         if verify is False:
             raise ValueError("TLS verification cannot be switched off")
@@ -234,9 +238,18 @@ class KubeClient:
             limits=httpx2.Limits(max_connections=CONTROL_POOL_SIZE, max_keepalive_connections=CONTROL_POOL_SIZE),
         )
 
+        self.secrets = secrets_client or httpx2.AsyncClient(
+            verify=verify,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx2.Timeout(CONTROL_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            limits=httpx2.Limits(max_connections=SECRET_POOL_SIZE, max_keepalive_connections=SECRET_POOL_SIZE),
+        )
+
     async def aclose(self) -> None:
         await self.http.aclose()
         await self.control.aclose()
+        await self.secrets.aclose()
 
     def _headers(self, accept: str = "application/json") -> dict[str, str]:
         return {"authorization": f"Bearer {self.token.get()}", "accept": accept, "accept-encoding": "identity"}
@@ -361,7 +374,7 @@ class KubeClient:
         return WatchEvent(kind, obj)
 
     async def get(self, resource: Resource, name: str) -> dict[str, Any]:
-        return await self._request("GET", f"{resource.collection}/{name}")
+        return await self._request("GET", f"{resource.collection}/{name}", pool=self.secrets if resource.plural == "secrets" else None)
 
     async def update(self, resource: Resource, name: str, obj: dict[str, Any]) -> dict[str, Any]:
         """PUT. The object carries `metadata.resourceVersion`, which makes it a compare-and-swap: a

@@ -706,7 +706,7 @@ def test_adopt_replays_its_stored_outcome(env) -> None:
     assert again is first and stored is first and again_data == data == serialise(BASE) and seq == 1
 
 
-# --- Task 5: rollback seq under the lock, outcomes after a restart, startup reconcile, shared lock ---
+# --- rollback seq under the lock, outcomes after a restart, startup reconcile, shared lock ---
 
 
 def test_a_rollback_with_a_stale_applied_seq_is_refused_under_the_lock(env) -> None:

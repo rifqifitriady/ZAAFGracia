@@ -8,6 +8,7 @@ import {
   Plus,
   ShieldBan,
   ShieldCheck,
+  Stamp,
   Trash2,
   type LucideIcon,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   authorization: ShieldCheck,
   response_cache: Database,
   api_key: KeySquare,
+  client_cert: Stamp,
 };
 
 /** At most three origins, then "+N more". */
@@ -115,6 +117,19 @@ function Facts({ policy }: { policy: Policy }) {
         </>
       );
     }
+    case 'client_cert':
+      return (
+        <>
+          <div>
+            <dt>{t.certMappings}</dt>
+            <dd>{t.certEntries(policy.mappings.length)}</dd>
+          </div>
+          <div>
+            <dt>{t.certRevoked}</dt>
+            <dd>{(policy.revoked ?? []).length === 0 ? t.none : t.certEntries((policy.revoked ?? []).length)}</dd>
+          </div>
+        </>
+      );
     case 'authorization':
       return (
         <>
@@ -245,6 +260,7 @@ export function PoliciesPage() {
                 { value: 'authorization', label: t.filterAuthorization, count: count('authorization') },
                 { value: 'api_key', label: t.filterApiKey, count: count('api_key') },
                 { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
+                { value: 'client_cert', label: t.filterClientCert, count: count('client_cert') },
               ]}
             />
           </div>
@@ -297,6 +313,7 @@ export function PoliciesPage() {
                     {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
                     {policy.kind === 'authorization' && <p className={r.note}>{t.authorizationNote}</p>}
                     {policy.kind === 'api_key' && <p className={r.note}>{t.apiKeyNote}</p>}
+                    {policy.kind === 'client_cert' && <p className={r.note}>{t.clientCertNote}</p>}
                     {blocked?.id === policy.id && (
                       <p className={r.blocked} role="alert">
                         {t.deleteBlocked(blocked.routes)}

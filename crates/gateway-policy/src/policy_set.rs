@@ -12,6 +12,7 @@ use gateway_config::{CredentialSetDecl, JwksUrl, JwtPolicy, Policy, RateLimitKey
 
 use crate::api_key;
 use crate::authorization::Authorization;
+use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules};
 use crate::decision::{KeyReason, Rejection};
 use crate::identity::{AuthMethod, Identity, IdentityRules};
 use crate::jwks::JwksCache;
@@ -56,6 +57,8 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// A `client_cert` policy: the mapping of a verified certificate.
+    ClientCert(ClientCertRules),
     /// An `authorization` policy: stateless, evaluated after the route's
     /// authenticators and before its rate limits.
     Authorization(Authorization),
@@ -102,6 +105,9 @@ pub struct RequestFacts<'a> {
     /// proxy reported through the listener's `client_ip` header. `None`
     /// only for non-IP sockets.
     pub client_ip: Option<IpAddr>,
+    /// What the connection's TLS handshake found in the client certificate;
+    /// `None` when no certificate was presented.
+    pub client_cert: Option<&'a ClientCertEvidence>,
 }
 
 /// The time a request is evaluated at: monotonic for freshness and buckets,
@@ -222,6 +228,7 @@ fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyS
                 .unwrap_or(false),
             no_claims: Arc::from(Vec::new()),
         },
+        Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
@@ -316,6 +323,7 @@ impl PolicySet {
                     Policy::IpAccess(_)
                     | Policy::Cors(_)
                     | Policy::Authorization(_)
+                    | Policy::ClientCert(_)
                     | Policy::ResponseCache(_)
                     | Policy::ApiKey(_) => None,
                 };
@@ -354,6 +362,7 @@ impl PolicySet {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
                 PolicyState::RateLimit { .. }
                 | PolicyState::Authorization(_)
+                | PolicyState::ClientCert(_)
                 | PolicyState::ApiKey { .. }
                 | PolicyState::Native => None,
             })
@@ -399,10 +408,12 @@ impl PolicySet {
     /// `decide` for a route that may bind an `api_key` policy: `keys` holds
     /// the values of the header of each such policy (`api_key_headers`).
     ///
-    /// Several authenticators on one route: every credential the client
-    /// presents must verify, and at least one must be presented. A valid key
-    /// beside an invalid token is a refusal. The identity is the first
-    /// verified policy in `policy_ids` order.
+    /// Several authenticators on one route (spec 7.2): every credential the
+    /// client presents must verify, and at least one must be presented. A
+    /// credential that is absent is not a failure while another route
+    /// authenticator verifies; one that is present and wrong always is (a
+    /// valid key beside an invalid token is a refusal). The identity is the
+    /// first verified policy in `policy_ids` order.
     pub fn decide_with(
         &self,
         policy_ids: &[String],
@@ -416,6 +427,11 @@ impl PolicySet {
         let mut drop_authorization = false;
         let mut other_authenticator = false;
         let mut unavailable: Option<Rejection> = None;
+        // With nothing presented the 401 carries the challenge of every bound
+        // method that has one (`response_headers`). A client certificate has
+        // none: a route that binds only `client_cert` policies answers with
+        // the certificate's own `missing` refusal.
+        let mut challenge_bound = false;
         for id in policy_ids {
             let Some(prepared) = self.by_id.get(id) else {
                 return Evaluation::refused(None, None, Rejection::InvalidToken);
@@ -439,10 +455,19 @@ impl PolicySet {
                     AuthMethod::ApiKey,
                     self.check_api_key(id, prepared, keys, now),
                 ),
+                PolicyState::ClientCert(rules) => (
+                    AuthMethod::ClientCert,
+                    match rules.authenticate(id, request.client_cert, unix_seconds(now.wall)) {
+                        Ok(found) => Presented::Verified(Box::new(found)),
+                        Err(ClientCertReason::Missing) => Presented::Absent,
+                        Err(reason) => Presented::Failed(Rejection::ClientCert(reason)),
+                    },
+                ),
                 _ => continue,
             };
             authenticators += 1;
             other_authenticator |= method != AuthMethod::ApiKey;
+            challenge_bound |= method != AuthMethod::ClientCert;
             let this = Attempt {
                 policy_id: id.clone(),
                 method,
@@ -474,7 +499,12 @@ impl PolicySet {
             if let Some(rejection) = unavailable.filter(|_| !other_authenticator) {
                 return Evaluation::refused(None, attempt, rejection);
             }
-            return Evaluation::refused(None, attempt, Rejection::MissingToken);
+            let missing = if challenge_bound {
+                Rejection::MissingToken
+            } else {
+                Rejection::ClientCert(ClientCertReason::Missing)
+            };
+            return Evaluation::refused(None, attempt, missing);
         }
         for id in policy_ids {
             if let Some(PolicyState::Authorization(authorization)) =
@@ -757,8 +787,8 @@ pub struct Evaluation {
     /// false`: the `Authorization` header must not reach the upstream. This
     /// is a fact about the JWT policy, not about the identity: when a key
     /// and a token are both presented and verified, the identity is the
-    /// first of them and this flag still follows the token. An `api_key`
-    /// identity alone never sets it.
+    /// first of them and this flag still follows the token. An `api_key` or
+    /// a certificate identity alone never sets it.
     pub drop_authorization: bool,
 }
 
@@ -771,6 +801,13 @@ impl Evaluation {
             drop_authorization: false,
         }
     }
+}
+
+/// Whole seconds since the Unix epoch, for the expiry of a client
+/// certificate; a clock before it reads as 0.
+fn unix_seconds(wall: SystemTime) -> i64 {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// True for an `Authorization` value that is empty or names a scheme other
@@ -834,8 +871,9 @@ fn check_jwt(
     let token = match request.authorization {
         [] => return Err(Rejection::MissingToken),
         // One header of another scheme (or an empty one) is not a Bearer
-        // credential: nothing was presented to this authenticator, and a
-        // key on the same route may still authenticate the request.
+        // credential: nothing was presented to this authenticator, and
+        // another one on the same route (a key, a client certificate) may
+        // still authenticate the request.
         [one] if not_bearer(one) => return Err(Rejection::MissingToken),
         // A Bearer credential that is malformed, too long or sent on two
         // lines was presented and is refused, whatever else the request

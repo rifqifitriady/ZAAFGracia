@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::api_key;
 use crate::authorization;
 use crate::cidr::{Cidr, CidrSet};
+use crate::client_auth::{self, CompiledClientAuth};
 use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
 use crate::filters::{CompiledFilters, compile_filters};
@@ -20,16 +21,53 @@ use crate::response_cache::{
     self, CompiledCache, CompiledCacheStore, compile_policy, compile_store,
 };
 
+/// Where a configuration document comes from. It decides which rules the
+/// document must satisfy: only the Kubernetes source may send an empty route
+/// and backend table, because a Gateway without routes is a valid state there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// A file read by `gatewayd serve --config`.
+    #[default]
+    Standalone,
+    /// A snapshot from the control plane through a managed node.
+    Managed,
+    /// A snapshot from the Kubernetes controller through a managed node.
+    Kubernetes,
+}
+
 /// Inputs that change how a configuration compiles. Standalone file mode is
-/// the only context in V2; managed and Kubernetes contexts come later.
+/// the default; managed and Kubernetes contexts name the source of a snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct CompileContext {
-    _private: (),
+    source: ConfigSource,
 }
 
 impl CompileContext {
     pub fn standalone() -> Self {
         Self::default()
+    }
+
+    pub fn managed() -> Self {
+        Self {
+            source: ConfigSource::Managed,
+        }
+    }
+
+    pub fn kubernetes() -> Self {
+        Self {
+            source: ConfigSource::Kubernetes,
+        }
+    }
+
+    pub fn source(&self) -> ConfigSource {
+        self.source
+    }
+
+    /// Whether `spec.routes` and `spec.backends` may be empty. Only the
+    /// Kubernetes source may send an empty table: a Gateway whose routes are
+    /// not attached yet is served as listeners that answer 404.
+    pub fn allows_empty_tables(&self) -> bool {
+        self.source == ConfigSource::Kubernetes
     }
 }
 
@@ -79,6 +117,9 @@ pub struct CompiledListener {
     /// `client_ip` with its defaults resolved (E1a); `None`: the TCP peer
     /// is the client.
     pub client_ip: Option<CompiledClientIp>,
+    /// `client_auth` with its defaults resolved; `None`: the listener
+    /// asks for no client certificate.
+    pub client_auth: Option<CompiledClientAuth>,
 }
 
 /// Resolved `listeners[].client_ip` (E1a).
@@ -289,6 +330,7 @@ pub fn compile_config(
     let mut listeners = Vec::new();
     let mut bound: HashSet<SocketAddr> = HashSet::new();
     for (i, l) in spec.listeners.iter().enumerate() {
+        problems.extend(client_auth::check_protocol(i, l));
         let pointer = format!("/spec/listeners/{i}/address");
         match l.address.parse::<SocketAddr>() {
             Ok(address) if address.port() == 0 => problems.push(Problem::new(
@@ -320,6 +362,10 @@ pub fn compile_config(
                             &mut problems,
                         )
                     }),
+                    client_auth: l
+                        .client_auth
+                        .as_ref()
+                        .and_then(CompiledClientAuth::from_config),
                 });
             }
             Err(_) => problems.push(Problem::new(
@@ -401,7 +447,8 @@ pub fn compile_config(
             Policy::LocalRateLimit(_)
             | Policy::Jwt(_)
             | Policy::ResponseCache(_)
-            | Policy::ApiKey(_) => {}
+            | Policy::ApiKey(_)
+            | Policy::ClientCert(_) => {}
         }
     }
     let cache_store = spec.response_cache_store.as_ref().map(compile_store);
@@ -844,6 +891,47 @@ fn check_policy_binding(
             "a route can bind at most one api_key policy",
         ));
     }
+    let cert_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::ClientCert(_)))
+        .count();
+    if cert_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one client_cert policy",
+        ));
+    }
+    if cert_count > 0 {
+        let has_client_auth = spec
+            .listeners
+            .iter()
+            .find(|l| l.id == route.listener_id)
+            .is_some_and(|l| l.client_auth.is_some());
+        let has_authorization = bound
+            .iter()
+            .any(|(_, p)| matches!(p, Policy::Authorization(_)));
+        for (j, policy) in &bound {
+            let Policy::ClientCert(cert) = policy else {
+                continue;
+            };
+            if !has_client_auth {
+                problems.push(Problem::new(
+                    codes::MISSING_DEPENDENCY,
+                    format!("{pointer}/{j}"),
+                    "a client_cert policy needs client_auth on the route's listener",
+                ));
+            }
+            // A new authenticator is never silently "any holder of a certificate".
+            if !has_authorization && cert.allow_any_authenticated != Some(true) {
+                problems.push(Problem::new(
+                    codes::MISSING_DEPENDENCY,
+                    pointer.clone(),
+                    "a route that binds a client_cert policy also binds an authorization policy, or the policy sets allow_any_authenticated: true",
+                ));
+            }
+        }
+    }
     let cors_count = bound
         .iter()
         .filter(|(_, p)| matches!(p, Policy::Cors(_)))
@@ -859,9 +947,9 @@ fn check_policy_binding(
         if let Policy::LocalRateLimit(limit) = policy {
             let missing = match limit.key {
                 RateLimitKey::ClientIp => None,
-                RateLimitKey::Consumer if jwt_count + api_key_count == 0 => {
-                    Some("a consumer rate limit needs a JWT or api_key policy on the same route")
-                }
+                RateLimitKey::Consumer if jwt_count + api_key_count + cert_count == 0 => Some(
+                    "a consumer rate limit needs a JWT, api_key or client_cert policy on the same route",
+                ),
                 RateLimitKey::JwtSubject if jwt_count == 0 => {
                     Some("a jwt_subject rate limit needs a JWT policy on the same route")
                 }

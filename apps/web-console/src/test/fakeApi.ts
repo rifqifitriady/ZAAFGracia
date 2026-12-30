@@ -44,7 +44,7 @@ export function runtimeResponse(
   };
 }
 
-/** The real response shape (Task 11 report, fix wave): backends carry a separate `ratio_error`. */
+/** The real response shape: backends carry a separate `ratio_error`. */
 export function liveTraffic(): Extract<TrafficResponse, { available: true }> {
   return {
     available: true,
@@ -179,6 +179,8 @@ export function fakeApi(overrides: Partial<ConsoleApi> = {}) {
     })),
     // A base config without telemetry.metrics_address: the console has no traffic to read.
     getTraffic: vi.fn<ConsoleApi['getTraffic']>(async () => ({ available: false as const, reason: 'telemetry_disabled' })),
+    // No history yet: the same "no telemetry" answer the traffic mock gives.
+    getTrafficHistory: vi.fn<ConsoleApi['getTrafficHistory']>(async () => ({ available: false as const, reason: 'telemetry_disabled' })),
   };
   return Object.assign(api, overrides);
 }

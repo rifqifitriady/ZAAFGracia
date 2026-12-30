@@ -1,4 +1,4 @@
-//! `files.allowed_roots` (C3 spec §10.8, closes C2 review L3): node-local
+//! `files.allowed_roots` (C3 spec §10.8): node-local
 //! paths a snapshot names must lie inside a root the bootstrap declares,
 //! first as written (`.` and `..` resolved without touching the disk), then,
 //! when the file exists, after resolving symlinks. The node identity files,

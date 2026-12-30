@@ -144,6 +144,7 @@ fn decide(set: &PolicySet, bound: &[&str], keys: &[&str], auth: &[&str], now: No
         RequestFacts {
             authorization: auth,
             client_ip: None,
+            client_cert: None,
         },
         &[header],
         now,
@@ -242,6 +243,7 @@ fn a_key_in_the_wrong_header_is_not_presented() {
         RequestFacts {
             authorization: &[],
             client_ip: None,
+            client_cert: None,
         },
         &[other],
         at(t, 1),
@@ -751,6 +753,7 @@ fn a_repeated_header_entry_is_two_values_and_a_refusal() {
         RequestFacts {
             authorization: &[],
             client_ip: None,
+            client_cert: None,
         },
         &entries,
         at(t, 1),

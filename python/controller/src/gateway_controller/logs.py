@@ -32,6 +32,12 @@ FIELDS = (
     "version",
     "installation",
     "address",
+    "set_id",
+    "epoch",
+    "generation",
+    "trigger",
+    "error_codes",
+    "content_sha256",
 )
 
 

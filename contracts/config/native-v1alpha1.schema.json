@@ -379,6 +379,64 @@
             "trusted_proxies"
           ],
           "additionalProperties": false
+        },
+        "client_auth": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "enum": [
+                "optional",
+                "required"
+              ],
+              "default": "optional"
+            },
+            "ca_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "ca_ref": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "max_chain_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8,
+              "default": 3
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "ca_file"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "ca_ref"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "required": [
+                "ca_ref"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "ca_file"
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1408,6 +1466,195 @@
             "id",
             "kind",
             "credential_set"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "client_cert"
+            },
+            "mappings": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1000,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "san_uri": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[!-~]+$",
+                    "maxLength": 512
+                  },
+                  "san_dns": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$",
+                    "maxLength": 253
+                  },
+                  "spki_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "consumer": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+                  },
+                  "tenant": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                  },
+                  "scopes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[!-~]{1,32}$"
+                    },
+                    "maxItems": 8
+                  },
+                  "roles": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[!-~]{1,32}$"
+                    },
+                    "maxItems": 8
+                  }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "san_uri"
+                    ],
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "san_dns"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "spki_sha256"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "required": [
+                      "san_dns"
+                    ],
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "san_uri"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "spki_sha256"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "required": [
+                      "spki_sha256"
+                    ],
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "san_uri"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "san_dns"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "required": [
+                  "consumer"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "revoked": {
+              "type": "array",
+              "maxItems": 1000,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "cert_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "spki_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "cert_sha256"
+                    ],
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "spki_sha256"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "required": [
+                      "spki_sha256"
+                    ],
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "cert_sha256"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "additionalProperties": false
+              }
+            },
+            "allow_any_authenticated": {
+              "type": "boolean"
+            },
+            "identity": {
+              "type": "object",
+              "properties": {
+                "forward": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "mappings"
           ],
           "additionalProperties": false
         }

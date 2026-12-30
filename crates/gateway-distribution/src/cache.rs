@@ -26,6 +26,7 @@ use crate::client::{EventLevel, Events};
 use crate::clock::Clock;
 use crate::envelope::{self, PAYLOAD_FORMAT, RevisionKey, VerifiedSnapshot, hex};
 use crate::proto;
+use crate::source::SourceKind;
 use crate::staleness::fresh_at;
 
 pub const SNAPSHOT_FILE: &str = "snapshot.v1";
@@ -229,7 +230,7 @@ pub struct CacheLoad {
     pub at_ms: i64,
     pub result: LoadResult,
     /// The failed check: `permissions`, `too_large`, `checksum`, `format`,
-    /// `node_mismatch`, `envelope` or `stale`.
+    /// `node_mismatch`, `source`, `envelope` or `stale`.
     pub reason: Option<&'static str>,
     /// Intact or servable: the persisted fencing state.
     pub revision: Option<RevisionKey>,
@@ -245,6 +246,9 @@ pub struct Cache {
     node_id: String,
     runtime_version: String,
     capabilities: Vec<String>,
+    /// The source this node takes its configuration from; a cache written
+    /// under another source is not loaded.
+    source: SourceKind,
     clock: Arc<dyn Clock>,
     events: Events,
 }
@@ -278,9 +282,16 @@ impl Cache {
             node_id: node_id.to_string(),
             runtime_version: runtime_version.to_string(),
             capabilities,
+            source: SourceKind::default(),
             clock,
             events,
         })
+    }
+
+    /// The source the node is configured for (default: the control plane).
+    pub fn with_source(mut self, source: SourceKind) -> Self {
+        self.source = source;
+        self
     }
 
     pub fn directory(&self) -> &Path {
@@ -559,7 +570,7 @@ impl Cache {
             max_stale_seconds: stored.max_stale_seconds,
             minimum_runtime_version: stored.minimum_runtime_version.clone(),
         };
-        let verified = envelope::verify(snapshot, &self.runtime_version).ok()?;
+        let verified = envelope::verify_for(snapshot, &self.runtime_version, self.source).ok()?;
         envelope::missing_capabilities(&verified.required_capabilities, &self.capabilities)
             .is_empty()
             .then_some(verified)
@@ -624,6 +635,16 @@ impl Cache {
                 return load;
             }
         };
+        if !self.source.owns(&stored.revision.source_id) {
+            // Written under another source: it neither serves nor fences, or
+            // a node switched to this source could never accept its first
+            // snapshot (`SOURCE_CHANGED`). The file stays; the first applied
+            // snapshot replaces it.
+            self.reject(SNAPSHOT_FILE, "source", false);
+            load.result = LoadResult::Rejected;
+            load.reason = Some("source");
+            return load;
+        }
         (self.events)(
             EventLevel::Info,
             "cache_loaded",
@@ -960,6 +981,61 @@ pub(crate) mod tests {
         );
         assert_eq!(seen, ["snapshot.v1:envelope"]);
         assert!(dir.join(SNAPSHOT_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn kubernetes_verified(generation: u64) -> VerifiedSnapshot {
+        let mut s = snapshot(2, generation, br#"{"kind":"GatewayConfig"}"#);
+        s.revision.as_mut().unwrap().source_id = format!("kubernetes:{SET}");
+        envelope::verify_for(s, "0.2.0", SourceKind::Kubernetes).unwrap()
+    }
+
+    #[test]
+    fn a_kubernetes_node_loads_its_own_cache_and_a_control_plane_node_does_not() {
+        let dir = private_dir("source-own");
+        let clock = TestClock::new(1_700_000_000_000);
+        let (cache, _) = open(&dir, &clock);
+        let cache = cache.with_source(SourceKind::Kubernetes);
+        cache.store(&kubernetes_verified(4)).unwrap();
+        let load = cache.load();
+        assert_eq!((load.result, load.reason), (LoadResult::Servable, None));
+        assert_eq!(
+            load.snapshot.unwrap().revision.source_id,
+            format!("kubernetes:{SET}")
+        );
+        let (other, seen) = open(&dir, &clock);
+        let load = other.load();
+        assert_eq!(
+            (load.result, load.reason),
+            (LoadResult::Rejected, Some("source"))
+        );
+        assert!(
+            load.revision.is_none(),
+            "another source's cache never fences"
+        );
+        assert!(load.snapshot.is_none());
+        assert_eq!(reasons(&seen), ["snapshot.v1:source"]);
+        assert!(
+            dir.join(SNAPSHOT_FILE).exists(),
+            "the file is not destroyed"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_kubernetes_node_does_not_load_a_control_plane_cache() {
+        let dir = private_dir("source-other");
+        let clock = TestClock::new(1_700_000_000_000);
+        let (cache, _) = open(&dir, &clock);
+        cache.store(&verified(3, 0)).unwrap();
+        let (kube, seen) = open(&dir, &clock);
+        let load = kube.with_source(SourceKind::Kubernetes).load();
+        assert_eq!(
+            (load.result, load.reason),
+            (LoadResult::Rejected, Some("source"))
+        );
+        assert!(load.revision.is_none() && load.snapshot.is_none());
+        assert_eq!(reasons(&seen), ["snapshot.v1:source"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

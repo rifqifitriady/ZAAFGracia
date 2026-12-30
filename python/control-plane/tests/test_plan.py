@@ -166,7 +166,7 @@ def test_a_cohort_with_no_registered_member_left_halts_instead_of_promoting(stat
 
 
 def test_the_two_sets_of_temporary_codes_are_one() -> None:
-    """`plan.classify` (do not halt) and the distributor's resend decision must agree (m1)."""
+    """`plan.classify` (do not halt) and the distributor's resend decision must agree."""
     from gateway_distributor import sessions
 
     assert sessions.TEMPORARY_NACK_CODES == plan.TEMPORARY_CODES == {"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "CREDENTIALS_PENDING"}

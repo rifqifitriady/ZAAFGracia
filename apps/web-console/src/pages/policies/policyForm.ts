@@ -37,6 +37,7 @@ export const NUMERIC_FIELDS = {
   authorization: [] as const,
   api_key: [] as const,
   response_cache: [] as const,
+  client_cert: [] as const,
 };
 
 /** Integer fields that may be left empty: empty text means the key is absent. */

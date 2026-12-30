@@ -58,16 +58,17 @@ class StatusSink(Protocol):
 
 class SourceGate(Protocol):
     """Consulted as soon as a stream's identity is known (before the registry is asked and before the
-    `Hello` is read) and at every heartbeat tick. Always true in the control plane."""
+    `Hello` is read), at every heartbeat tick, before every snapshot is offered, sent or sent again, and before
+    every message of a host's lanes is written. Always true in the control plane."""
 
     def serving(self) -> bool:
         """False: this process is not the one to serve streams (a standby). A `Hello` is refused with
-        `UNAVAILABLE not_leader`, and an open stream ends the same way at its next heartbeat tick."""
+        `UNAVAILABLE not_leader`, and an open stream ends the same way at its next heartbeat tick or its next offer."""
 
     def healthy(self) -> bool:
         """False: the source cannot be trusted to be current. A `Hello` is refused with `UNAVAILABLE
-        source_unhealthy`, and an open stream ends the same way at its next heartbeat tick, sending
-        nothing."""
+        source_unhealthy`, and an open stream ends the same way at its next heartbeat tick or its next offer,
+        sending nothing."""
 
 
 class SecretProvider(Protocol):

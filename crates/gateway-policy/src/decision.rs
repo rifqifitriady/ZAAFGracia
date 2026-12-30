@@ -1,5 +1,6 @@
 //! The outcome of a route's native policies.
 
+use crate::client_cert::ClientCertReason;
 use crate::registry::KeyFailure;
 
 /// Why a presented API key was refused. Closed; the client sees one 401 for
@@ -63,6 +64,10 @@ pub enum Rejection {
     Forbidden,
     /// The route's rate-limit bucket for this key is empty.
     RateLimited { retry_after_secs: u64 },
+    /// The connection's client certificate did not authenticate the request.
+    /// The client sees one 401 whatever the reason; the log and the metric
+    /// carry it.
+    ClientCert(ClientCertReason),
 }
 
 impl Rejection {
@@ -71,7 +76,8 @@ impl Rejection {
             Rejection::MissingToken
             | Rejection::InvalidToken
             | Rejection::InvalidIdentity
-            | Rejection::InvalidKey(_) => 401,
+            | Rejection::InvalidKey(_)
+            | Rejection::ClientCert(_) => 401,
             Rejection::Forbidden => 403,
             Rejection::KeysUnavailable
             | Rejection::CredentialsUnavailable
@@ -86,7 +92,8 @@ impl Rejection {
             Rejection::MissingToken
             | Rejection::InvalidToken
             | Rejection::InvalidIdentity
-            | Rejection::InvalidKey(_) => "unauthorized",
+            | Rejection::InvalidKey(_)
+            | Rejection::ClientCert(_) => "unauthorized",
             Rejection::Forbidden => "forbidden",
             Rejection::KeysUnavailable => "jwks_unavailable",
             Rejection::CredentialsUnavailable => "credentials_unavailable",
@@ -105,6 +112,7 @@ impl Rejection {
             Rejection::InvalidKey(reason) => Some(reason.as_str()),
             Rejection::CredentialsUnavailable => Some("unavailable"),
             Rejection::CredentialsStale => Some("stale_set"),
+            Rejection::ClientCert(reason) => Some(reason.as_str()),
             Rejection::KeysUnavailable | Rejection::Forbidden | Rejection::RateLimited { .. } => {
                 None
             }
@@ -121,11 +129,14 @@ impl Rejection {
             Rejection::InvalidToken | Rejection::InvalidIdentity => {
                 vec![("www-authenticate", "Bearer error=\"invalid_token\"".into())]
             }
+            // A certificate is not offered in a challenge: there is no scheme
+            // for the client to retry with.
             Rejection::InvalidKey(_)
             | Rejection::KeysUnavailable
             | Rejection::CredentialsUnavailable
             | Rejection::CredentialsStale
-            | Rejection::Forbidden => vec![],
+            | Rejection::Forbidden
+            | Rejection::ClientCert(_) => vec![],
             Rejection::RateLimited { retry_after_secs } => {
                 vec![("retry-after", retry_after_secs.to_string())]
             }

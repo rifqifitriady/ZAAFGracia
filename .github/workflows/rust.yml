@@ -143,3 +143,32 @@ jobs:
           path: ${{ runner.temp }}/cores
           if-no-files-found: ignore
           retention-days: 14
+
+  # gateway-schema is checked against a reference JSON Schema library in a crate of its own
+  # (tools/schema-oracle: its own workspace and Cargo.lock), so the library is never part of the
+  # gateway workspace, its lock file or any binary. Native packages are not needed: nothing here
+  # links OpenSSL.
+  schema-oracle:
+    name: Schema oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustc "+$RUST_TOOLCHAIN" -Vv
+      - name: Check formatting
+        run: cargo "+$RUST_TOOLCHAIN" fmt --manifest-path tools/schema-oracle/Cargo.toml -- --check
+      - name: Lint
+        run: cargo "+$RUST_TOOLCHAIN" clippy --manifest-path tools/schema-oracle/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Compare gateway-schema with the reference library
+        run: cargo "+$RUST_TOOLCHAIN" test --manifest-path tools/schema-oracle/Cargo.toml --locked
+      - name: The reference library is not in the gateway lock file
+        run: |
+          if grep -q 'name = "jsonschema"' Cargo.lock; then
+            echo "jsonschema is in the gateway Cargo.lock" >&2
+            exit 1
+          fi

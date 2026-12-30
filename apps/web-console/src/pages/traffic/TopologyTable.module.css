@@ -1,0 +1,356 @@
+/* The topology table. Existing tokens only. */
+.card {
+  margin: 0;
+  padding: var(--space-6);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+.title {
+  font-size: 18px;
+}
+.intro {
+  margin: var(--space-1) 0 var(--space-4);
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.quiet {
+  color: var(--color-muted);
+  font-size: 14px;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-4);
+}
+.search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  min-width: min(100%, 320px);
+}
+.search svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--color-muted);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  outline: none;
+}
+.search:focus-within {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 2px;
+}
+.count {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.tableWrap {
+  overflow-x: auto;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.table thead th {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+.table td,
+.table tbody th[scope='row'] {
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+  text-align: left;
+}
+.listenerRow th {
+  padding: var(--space-3) var(--space-3);
+  background: var(--color-surface-subtle);
+  text-align: left;
+  font-weight: 500;
+}
+.listenerHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.listenerId {
+  font-weight: 600;
+}
+.meta {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.unknown th {
+  background: var(--color-warning-tint);
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.emptyRow td {
+  color: var(--color-muted);
+  font-style: italic;
+}
+.routeRow {
+  cursor: pointer;
+}
+.routeRow:hover,
+.lit {
+  background: var(--color-selection);
+}
+/* The marker sits on the first cell: a shadow on a row is not painted by every engine in a collapsed-border table. */
+.selected {
+  background: var(--color-selection);
+}
+.selected > :first-child {
+  box-shadow: inset 4px 0 0 var(--color-primary);
+}
+.routeRow:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: -3px;
+}
+.routeCell {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.link {
+  color: var(--color-primary-hover);
+  font-weight: 600;
+}
+.chips {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.match {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.host {
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+.path {
+  display: block;
+  max-width: 28ch;
+  overflow-wrap: anywhere;
+}
+.upstreams {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.upstreams li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 4ch;
+  align-items: center;
+  gap: var(--space-2);
+}
+.upstreamId {
+  overflow-wrap: anywhere;
+}
+.bar {
+  display: block;
+  block-size: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-subtle);
+  overflow: hidden;
+}
+.barFill {
+  display: block;
+  block-size: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--color-primary);
+}
+.share {
+  color: var(--color-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.live {
+  display: grid;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The upstream cards under the table. */
+.upstreamSection {
+  margin-top: var(--space-6);
+}
+.subtitle {
+  margin: 0 0 var(--space-3);
+  font-size: 15px;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.upstreamCard {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-tile);
+  background: var(--color-surface);
+  min-width: 0;
+}
+.missing {
+  border-color: var(--color-danger);
+  background: var(--color-danger-tint);
+}
+.cardHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.cardId {
+  font-weight: 600;
+}
+.danger {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: 13px;
+  font-weight: 500;
+}
+.usedBy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.chipLink {
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--color-selection);
+  color: var(--color-primary-hover);
+  font-weight: 500;
+}
+.liveLine {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Below 900 px the table becomes one block per route: the header row is hidden and each cell shows its own label. */
+@media (max-width: 899px) {
+  .table,
+  .table tbody,
+  .listenerRow,
+  .listenerRow > th,
+  .emptyRow,
+  .emptyRow > td {
+    display: block;
+  }
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .table tbody {
+    margin-bottom: var(--space-4);
+  }
+  .routeRow {
+    display: block;
+    margin-bottom: var(--space-2);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-tile);
+  }
+  /* The row is one block here, so the marker runs along the whole block instead of the first cell. */
+  .selected {
+    box-shadow: inset 4px 0 0 var(--color-primary);
+  }
+  .selected > :first-child {
+    box-shadow: none;
+  }
+  /* Two classes: the wide-screen cell rules (padding, bottom border) have a higher specificity than one class. */
+  .table .routeRow > th,
+  .table .routeRow > td {
+    display: grid;
+    grid-template-columns: 5.5rem minmax(0, 1fr);
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 0;
+  }
+  .routeRow > td::before,
+  .routeRow > th::before {
+    content: attr(data-label);
+    color: var(--color-muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .path {
+    max-width: none;
+  }
+  /* A narrow value column: the id and the share share the first line, the bar gets the line below. */
+  .routeRow .upstreams li {
+    grid-template-columns: minmax(0, 1fr) 4ch;
+  }
+  .routeRow .upstreams li > .bar {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .routeRow .upstreamId {
+    overflow-wrap: break-word;
+  }
+}
+
+/* Forced colours drop shadows and backgrounds: mark the selected and the lit row with the system colours instead. */
+@media (forced-colors: active) {
+  .selected > :first-child {
+    border-inline-start: 4px solid Highlight;
+  }
+  .routeRow:not(:focus-visible):is(:hover, .lit) {
+    outline: 1px dashed CanvasText;
+    outline-offset: -1px;
+  }
+}
+
+/* In a stacked block the row itself carries the marker. */
+@media (forced-colors: active) and (max-width: 899px) {
+  .selected {
+    border-inline-start: 4px solid Highlight;
+  }
+  .selected > :first-child {
+    border-inline-start: 0;
+  }
+}

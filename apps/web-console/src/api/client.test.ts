@@ -182,7 +182,7 @@ describe('console API client', () => {
     expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ operation_id: OP4 });
   });
 
-  it('builds the activity query without URLSearchParams.size, which older browsers lack (Task 7 M4)', async () => {
+  it('builds the activity query without URLSearchParams.size, which older browsers lack', async () => {
     const size = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
     Object.defineProperty(URLSearchParams.prototype, 'size', { configurable: true, get: () => undefined });
     try {
@@ -204,13 +204,24 @@ describe('console API client', () => {
     expect(init.headers['X-ZAAF-Console']).toBeUndefined();
   });
 
+  it('reads the traffic history for all routes or one route with a plain GET', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => respond(200, { available: true, days: 35, now_ms: 1, hours: [], routes: [] }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.getTrafficHistory();
+    await api.getTrafficHistory('orders & more');
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/runtime/traffic/history');
+    expect(fetchMock.mock.calls[0]![1]!.method).toBe('GET');
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/runtime/traffic/history?route=orders%20%26%20more');
+    expect(fetchMock.mock.calls[1]![1]!.headers).toEqual({});
+  });
+
   it('does not treat a 403 re-auth answer as a lost session', () => {
     expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(401, 'unauthenticated', 'x', {}))).toBe(true);
   });
 
-  describe('request deadlines (Task 8 M2)', () => {
+  describe('request deadlines', () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
 
@@ -236,7 +247,7 @@ describe('console API client', () => {
       expect(signals[0]!.aborted).toBe(true);
     });
 
-    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome, Task 9 I1)', async () => {
+    it('gives Apply and Rollback 60 s, then reports no answer (an unknown outcome)', async () => {
       const { fetchMock, signals } = hanging();
       const api = createHttpConsoleApi(fetchMock);
       const apply = api.apply(1, OP1).catch((e: unknown) => e);
