@@ -1,6 +1,13 @@
 import { act, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { strings } from '../i18n/strings';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import userEvent from '@testing-library/user-event';
+import { render } from '@testing-library/react';
+import { ApiProvider } from '../api/ApiContext';
+import { loadDemoConfig } from '../draft/demo';
+import { ExampleSeedProvider } from '../draft/exampleSeed';
+import { appRoutes } from '../routes';
 import { renderApp } from '../test/renderApp';
 import { navigation, plannedItems } from './nav';
 
@@ -104,6 +111,26 @@ describe('app shell', () => {
     await user.keyboard('{ArrowDown}{Enter}');
     expect(await screen.findByRole('heading', { level: 1, name: 'Edit policy ip-limit' })).toBeInTheDocument();
     expect(find).toHaveValue('');
+  });
+
+  it.each([
+    ['legacy-idp', 'introspection'],
+    ['partner-key', 'api_key'],
+    ['partner-mtls', 'client_cert'],
+  ])('opens the policy list from the hit of the read-only policy %s (%s)', async (id) => {
+    const router = createMemoryRouter(appRoutes, { initialEntries: ['/'] });
+    const user = userEvent.setup();
+    render(
+      <ApiProvider api={null}>
+        <ExampleSeedProvider seed={async () => loadDemoConfig()}>
+          <RouterProvider router={router} />
+        </ExampleSeedProvider>
+      </ApiProvider>,
+    );
+    await user.type(await screen.findByRole('combobox', { name: 'Find in draft' }), id);
+    await user.click(await screen.findByRole('option', { name: new RegExp(id) }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Policies' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/policies');
   });
 
   it('opens a route picked with the pointer', async () => {

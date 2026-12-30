@@ -33,7 +33,8 @@ const validate = ajv.compile(schema);
 describe('introspection configuration parity cases', () => {
   it('is a version 1 file with unique ids', () => {
     expect(cases.version).toBe(1);
-    expect(all.length).toBeGreaterThanOrEqual(90);
+    // Pinned, not derived from the file: dropping a case is a deliberate edit of this file and of the Rust test.
+    expect(all.length).toBe(102);
     expect(new Set(all.map((entry) => entry.id)).size).toBe(all.length);
   });
 
@@ -50,8 +51,10 @@ describe('introspection configuration parity cases', () => {
         refused += 1;
       }
     }
-    expect(accepted).toBe(all.filter((entry) => entry.schema === 'accept').length);
-    expect(refused).toBe(all.filter((entry) => entry.schema === 'refuse').length);
+    expect(accepted + refused).toBe(all.length);
+    // The Rust parser accepts 46 and refuses 56; the schema is stricter on the two explicit-null cases only.
+    expect(accepted).toBe(44);
+    expect(refused).toBe(58);
   });
 
   it('reports each refusal at the pointer the Rust parser reports, or below it', () => {

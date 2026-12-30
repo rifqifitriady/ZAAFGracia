@@ -346,7 +346,7 @@ export const strings = {
     certEntries: (count: number) => `${count} entr${count === 1 ? 'y' : 'ies'}`,
     clientCertNote: 'Written in the configuration file or through the API; the console keeps it as it is.',
     introspectionNote:
-      'Written in the configuration file or through the API; the console keeps it as it is. Managed nodes only: its client secret is a secret reference.',
+      'Written in the configuration file or through the API; the console keeps it as it is. Managed nodes only: its client credential is a secret reference.',
     introspectionEndpoint: 'Introspection endpoint',
     cacheTtl: 'Longest lifetime',
     cacheBody: 'Largest body',

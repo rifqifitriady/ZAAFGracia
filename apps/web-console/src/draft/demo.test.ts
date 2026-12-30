@@ -19,6 +19,18 @@ const inRange = (n: number, max = 35) => n >= 20 && n <= max;
 
 /** The kinds the contract lists, read from the schema so a new kind makes this test fail until the demo shows it. */
 const defs = schema.$defs as unknown as Record<string, { oneOf: Array<{ properties: Record<string, { const?: string }> }> }>;
+/** The pattern the schema gives the property `name`, found wherever the property is declared. */
+function patternOf(node: unknown, name: string): string | undefined {
+  if (node === null || typeof node !== 'object') return undefined;
+  const record = node as Record<string, unknown>;
+  const own = (record['properties'] as Record<string, { pattern?: string }> | undefined)?.[name]?.pattern;
+  if (own !== undefined) return own;
+  for (const child of Object.values(record)) {
+    const found = patternOf(child, name);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
 const kindsOf = (def: string, field: string) => defs[def]!.oneOf.map((branch) => branch.properties[field]!.const!);
 
 describe('the demonstration configuration of example mode', () => {
@@ -145,6 +157,14 @@ describe('the demonstration configuration of example mode', () => {
     }
     // The introspection policies name a secret reference (`client_secret_ref`, `token_ref`), never a value; only the
     // names of those fields and of the `client_secret_basic` method contain the word.
+    // Every reference value matches the schema's own pattern for a reference name, so it is a name, never a secret.
+    const refs = JSON.stringify(spec.policies).match(/"(?:client_secret_ref|token_ref)":"[^"]*"/g) ?? [];
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+    for (const field of ['client_secret_ref', 'token_ref']) {
+      const pattern = patternOf(schema, field);
+      expect(pattern, `${field} has a pattern in the schema`).toBeDefined();
+      for (const ref of refs.filter((r) => r.startsWith(`"${field}"`))) expect(JSON.parse(`{${ref}}`)[field]).toMatch(new RegExp(pattern!));
+    }
     const withoutFieldNames = text.replace(/client_secret_(basic|ref)/g, '');
     expect(withoutFieldNames).not.toMatch(/BEGIN [A-Z ]*(KEY|CERTIFICATE)|password|passwd|secret|api[_-]?key=|bearer /i);
   });
