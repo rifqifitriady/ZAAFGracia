@@ -89,9 +89,9 @@ def test_required_capabilities_follow_the_document() -> None:
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [
                 {"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"},
-                {"kind": "authorization"}, {"kind": "client_cert"}, {"kind": "api_key"},
+                {"kind": "authorization"}, {"kind": "client_cert", "credential_set": "certs"}, {"kind": "api_key"},
             ],
-            "credential_sets": [{"id": "partners", "kind": "api_key"}],
+            "credential_sets": [{"id": "partners", "kind": "api_key"}, {"id": "certs", "kind": "client_cert"}],
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],

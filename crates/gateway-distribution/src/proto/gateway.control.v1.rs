@@ -187,6 +187,11 @@ pub struct CredentialConsumer {
 }
 /// An API key's verifier. `mac` is HMAC-SHA-256 under verifier key
 /// `vk_version`; the key itself is never in this message.
+///
+/// In a set of kind CLIENT_CERT the same message carries a certificate match:
+/// `lookup_id` is the 10-byte id of the entry (so a delta can remove it),
+/// `match_kind` and `match_value` say what it matches, and `vk_version` and
+/// `mac` stay empty.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CredentialEntry {
     /// 10 raw bytes.
@@ -205,14 +210,29 @@ pub struct CredentialEntry {
     /// The consumer's id (a delta only: indexes shift when consumers change).
     #[prost(string, tag = "6")]
     pub consumer_id: ::prost::alloc::string::String,
+    /// Client certificates only. Not CERT_MATCH_UNSPECIFIED there.
+    #[prost(enumeration = "CertMatchKind", tag = "7")]
+    pub match_kind: i32,
+    /// UTF-8 for a URI or DNS name, 32 raw bytes for a key hash.
+    #[prost(bytes = "vec", tag = "8")]
+    pub match_value: ::prost::alloc::vec::Vec<u8>,
 }
+/// A revoked credential: by `lookup_id` (an API key or a registered
+/// client-certificate entry), or, in a client-certificate set only, by the
+/// fingerprint of a certificate nobody registered (`revoked_kind` and
+/// `revoked_value`, 32 raw bytes, with `lookup_id` empty).
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CredentialRevoked {
     #[prost(bytes = "vec", tag = "1")]
     pub lookup_id: ::prost::alloc::vec::Vec<u8>,
-    /// The original expiry of the revoked credential.
+    /// The original expiry of the revoked credential, or the `not_after` of the
+    /// revoked certificate.
     #[prost(int64, tag = "2")]
     pub until_unix: i64,
+    #[prost(enumeration = "CertRevokedKind", tag = "3")]
+    pub revoked_kind: i32,
+    #[prost(bytes = "vec", tag = "4")]
+    pub revoked_value: ::prost::alloc::vec::Vec<u8>,
 }
 /// Sensitive: the key is held in memory only. The generated Debug is skipped
 /// on purpose and replaced by a redacting one (gateway-distribution).
@@ -338,8 +358,9 @@ impl ApplyStatus {
 pub enum CredentialKind {
     Unspecified = 0,
     ApiKey = 1,
-    /// Reserved for client certificates: a node NACKs it with
-    /// CREDENTIAL_SET_INVALID until they can be distributed as a set.
+    /// A set of client certificates: entries name a SAN or a key hash instead of
+    /// carrying a verifier, and there are no verifier keys. A node that does not
+    /// know the kind NACKs it with CREDENTIAL_SET_INVALID.
     ClientCert = 2,
 }
 impl CredentialKind {
@@ -360,6 +381,70 @@ impl CredentialKind {
             "CREDENTIAL_KIND_UNSPECIFIED" => Some(Self::Unspecified),
             "CREDENTIAL_KIND_API_KEY" => Some(Self::ApiKey),
             "CREDENTIAL_KIND_CLIENT_CERT" => Some(Self::ClientCert),
+            _ => None,
+        }
+    }
+}
+/// What a client-certificate entry matches. A message of another kind never
+/// sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CertMatchKind {
+    CertMatchUnspecified = 0,
+    CertMatchSanUri = 1,
+    CertMatchSanDns = 2,
+    CertMatchSpkiSha256 = 3,
+}
+impl CertMatchKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::CertMatchUnspecified => "CERT_MATCH_UNSPECIFIED",
+            Self::CertMatchSanUri => "CERT_MATCH_SAN_URI",
+            Self::CertMatchSanDns => "CERT_MATCH_SAN_DNS",
+            Self::CertMatchSpkiSha256 => "CERT_MATCH_SPKI_SHA256",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CERT_MATCH_UNSPECIFIED" => Some(Self::CertMatchUnspecified),
+            "CERT_MATCH_SAN_URI" => Some(Self::CertMatchSanUri),
+            "CERT_MATCH_SAN_DNS" => Some(Self::CertMatchSanDns),
+            "CERT_MATCH_SPKI_SHA256" => Some(Self::CertMatchSpkiSha256),
+            _ => None,
+        }
+    }
+}
+/// What a revoked certificate fingerprint names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CertRevokedKind {
+    CertRevokedUnspecified = 0,
+    CertRevokedCertSha256 = 1,
+    CertRevokedSpkiSha256 = 2,
+}
+impl CertRevokedKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::CertRevokedUnspecified => "CERT_REVOKED_UNSPECIFIED",
+            Self::CertRevokedCertSha256 => "CERT_REVOKED_CERT_SHA256",
+            Self::CertRevokedSpkiSha256 => "CERT_REVOKED_SPKI_SHA256",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CERT_REVOKED_UNSPECIFIED" => Some(Self::CertRevokedUnspecified),
+            "CERT_REVOKED_CERT_SHA256" => Some(Self::CertRevokedCertSha256),
+            "CERT_REVOKED_SPKI_SHA256" => Some(Self::CertRevokedSpkiSha256),
             _ => None,
         }
     }

@@ -23,6 +23,7 @@ NAMES = (
     "jwt_identity", "authorization",
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
     "credential_sets", "api_key",  # the credential channel, and the `api_key` policy kind
+    "client_cert_sets",  # a `client_cert` policy that names a key set; listed by a managed gatewayd only.
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
@@ -102,5 +103,11 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("credential_sets")
     if "api_key" in kinds:
         required.append("api_key")
+    # A `client_cert` policy with `credential_set` reads a key set of certificates: the field is unknown to a node
+    # without the dynamic form, and the set needs the channel, which `credential_sets` already requires.
+    if any(
+        policy.get("kind") == "client_cert" and "credential_set" in policy for policy in _objects(spec.get("policies"))
+    ):
+        required.append("client_cert_sets")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

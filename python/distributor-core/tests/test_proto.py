@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 # descriptor and changed with the package; nothing on the wire carries it. A field, number, name or
 # type change fails here until this constant is updated on purpose, together with `DESCRIPTOR_SHA256`
 # in `python/control-plane/tests/test_proto.py` (the two tests fail for the same changes).
-WIRE_SHA256 = "42b7f703d0e3bb2cd319365b36c83ca8acf742add6a97285d776fc0a812c1400"
+WIRE_SHA256 = "8e4467bbfef7b3afe8b4889cc4b446597299c39c64d1e832d5a8858b8a7c27cc"
 FORMER_FILE_NAME = "gateway_control/proto/gateway/control/v1/control.proto"
 
 
