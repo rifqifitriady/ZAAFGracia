@@ -64,7 +64,7 @@ describe('the demonstration configuration of example mode', () => {
 
   it('shows every policy kind and every plugin kind the contract has', () => {
     const policyKinds = kindsOf('policy', 'kind');
-    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache']);
+    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'client_cert']);
     const used = countBy(spec.policies, (p) => p.kind);
     for (const kind of policyKinds) expect(used.get(kind) ?? 0, kind).toBeGreaterThanOrEqual(2);
 

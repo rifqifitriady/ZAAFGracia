@@ -5,6 +5,7 @@ mod access_log;
 mod cache;
 mod capability;
 mod cert_cell;
+mod client_auth;
 mod client_ip;
 mod cors;
 mod deadline;
@@ -44,6 +45,9 @@ pub use capability::{
 };
 pub use cert_cell::{
     CellAccept, CertCell, LeafMaterial, ListenerCerts, RegisteredCells, Staged, listener_certs,
+};
+pub use client_auth::{
+    ClientAuthAccept, MAX_CA_CERTS, TrustBundle, TrustCell, harden, read_certificate,
 };
 pub use deadline::{DEADLINE_EXCEEDED, Deadline};
 pub use events::{

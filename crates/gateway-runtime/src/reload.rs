@@ -975,6 +975,103 @@ mod tests {
         assert_eq!(leaf_der("rot-refused"), before);
     }
 
+    /// The edge certificate and key, the secret `client-ca`, and `extra`
+    /// secrets nothing names. Every call makes new certificates.
+    fn bundle_with_client_ca(extra: &[&str]) -> SecretBundle {
+        let (cert, key) = pems(3600);
+        let mut entries = vec![
+            secret("edge-cert", cert),
+            secret("edge-key", key),
+            secret("client-ca", pems(3600).0),
+        ];
+        for id in extra {
+            entries.push(secret(id, pems(3600).0));
+        }
+        SecretBundle::from_entries(entries).unwrap()
+    }
+
+    /// A reloader whose first generation serves `listener` by reference and
+    /// asks for client certificates verified against the secret `client-ca`.
+    fn client_ca_reloader(listener: &str, bundle: &SecretBundle) -> (Reloader, Value) {
+        let mut doc = doc();
+        doc["spec"]["listeners"][0]["id"] = json!(listener);
+        doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+        doc["spec"]["listeners"][0]["tls"] =
+            json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+        doc["spec"]["listeners"][0]["client_auth"] = json!({ "ca_ref": "client-ca" });
+        doc["spec"]["routes"][0]["listener_id"] = json!(listener);
+        let loaded = compile(&bytes(&doc)).ok().unwrap();
+        let (first, first_sha256) = (loaded.config, loaded.sha256);
+        crate::tls::listener_tls_with(&first.listeners, bundle, listener_certs()).unwrap();
+        let snapshot = Snapshot::prepare(first, 1).unwrap();
+        let generation = Generation::new(snapshot);
+        let mut parts = parts();
+        parts.initial_sha256 = first_sha256;
+        parts.store = Arc::new(SnapshotStore::new_shared(Arc::clone(&generation.snapshot)));
+        parts.tracker = Arc::new(GenerationTracker::new(generation));
+        let reloader = Reloader::new_managed(parts, Box::new(compile))
+            .with_first_secrets(secrets_fingerprint(bundle));
+        (reloader, doc)
+    }
+
+    #[test]
+    fn a_client_ca_secret_is_a_reference_of_the_node_and_a_new_one_replaces_the_trust_bundle() {
+        let (reloader, doc) = client_ca_reloader("ca-ref-ok", &bundle_with_client_ca(&[]));
+        let cell = listener_certs()
+            .trust_cell("ca-ref-ok")
+            .expect("a trust cell for the listener");
+        assert_eq!(cell.generation(), 1);
+        // The secret names the CA, so the revision is accepted. Its bytes are
+        // another CA, so the old one is gone and live connections verified
+        // under it lose their standing.
+        let outcome =
+            reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &bundle_with_client_ca(&[]));
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied { generation: 2, .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(cell.generation(), 2);
+        assert_eq!(cell.current().len(), 1);
+    }
+
+    #[test]
+    fn a_secret_nothing_names_and_a_client_ca_the_bundle_lacks_are_still_refused() {
+        let (reloader, doc) = client_ca_reloader("ca-ref-refused", &bundle_with_client_ca(&[]));
+        let cell = listener_certs().trust_cell("ca-ref-refused").unwrap();
+        let seen = |outcome: ReloadOutcome| match outcome {
+            ReloadOutcome::Invalid(problems) => problems
+                .iter()
+                .map(|p| (p.code, p.pointer.clone()))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            seen(reloader.apply_snapshot(
+                Trigger::Managed,
+                &bytes(&doc),
+                &bundle_with_client_ca(&["stray"])
+            )),
+            [(
+                gateway_config::SECRET_UNREFERENCED,
+                "/secrets/stray".to_string()
+            )]
+        );
+        let (cert, key) = pems(3600);
+        let without_ca =
+            SecretBundle::from_entries(vec![secret("edge-cert", cert), secret("edge-key", key)])
+                .unwrap();
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &without_ca)),
+            [(
+                gateway_config::SECRET_MISSING,
+                "/spec/listeners/0/client_auth/ca_ref".to_string()
+            )]
+        );
+        // Nothing was applied: the generation and the trust bundle stay.
+        assert_eq!(reloader.active().generation, 1);
+        assert_eq!(cell.generation(), 1);
+    }
+
     #[test]
     fn a_generation_that_is_not_published_does_not_rotate_the_certificate() {
         let failing: Box<PrepareFn> =

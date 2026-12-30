@@ -402,6 +402,18 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
                 cwd.join(private_key),
             ));
         }
+        // The client CA bundle of a listener is a file the node reads at every
+        // reload, so it is confined like the certificate files.
+        if let Some(ca_file) = listener
+            .client_auth
+            .as_ref()
+            .and_then(|auth| auth.ca_file.as_deref())
+        {
+            paths.push((
+                format!("/spec/listeners/{i}/client_auth/ca_file"),
+                cwd.join(ca_file),
+            ));
+        }
     }
     for (i, backend) in spec.backends.iter().enumerate() {
         if let Some(ca_file) = &backend.tls.ca_file {
@@ -1953,6 +1965,45 @@ mod tests {
                 "PATH_NOT_ALLOWED".to_string(),
                 "/spec/backends/0/tls/ca_file".to_string()
             )]
+        );
+        // The client CA bundle of a listener is confined too, and a reference names no path.
+        assert!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] =
+                    json!({"ca_file": "/etc/gateway/clients.pem"});
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] =
+                    json!({"ca_file": "/etc/elsewhere/clients.pem"});
+            }),
+            [(
+                "PATH_NOT_ALLOWED".to_string(),
+                "/spec/listeners/0/client_auth/ca_file".to_string()
+            )]
+        );
+        assert!(
+            codes(|doc| {
+                doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+                doc["spec"]["listeners"][0]["tls"] = json!({
+                    "certificate_file": "/etc/gateway/tls.crt",
+                    "private_key_file": "/etc/gateway/tls.key",
+                });
+                doc["spec"]["listeners"][0]["client_auth"] = json!({"ca_ref": "client-ca"});
+            })
+            .is_empty()
         );
     }
 
