@@ -17,7 +17,7 @@ import psycopg
 import pytest
 from conftest import insert_set
 
-from gateway_control import api_keys
+from gateway_control import api_keys, credential_api
 from gateway_control.credential_sets import (
     SetTooLarge,
     StateCert,
@@ -352,3 +352,39 @@ def test_the_size_estimate_is_an_upper_bound_of_the_serialized_set(database: str
     message = full_message(load(database, set_id), WRAP, set_id)
     assert len(message.credentials) == 50 and len([r for r in message.revoked if r.revoked_kind]) == 6 and len([r for r in message.revoked if not r.revoked_kind]) == 3
     assert message.ByteSize() <= estimated
+
+
+def test_the_per_entry_and_per_consumer_costs_are_the_ones_the_documents_state(database: str) -> None:
+    """docs/OPERATIONS.md ("Limits") works out how many entries fit from these costs; if one changes, the documents change."""
+    set_id = UUID(insert_set(database, "cert-costs"))
+    claims = ["s" * 31 + str(n) for n in range(8)]
+    roles = ["r" * 31 + str(n) for n in range(8)]
+
+    async def measure() -> tuple[int, int, int, int]:
+        conn = await connect(database)
+        try:
+            await make_set(conn, set_id)
+            base = await store.estimated_bytes(conn, set_id, KEY_SET)
+            async with conn.transaction():
+                await store.create_consumer(conn, set_id, KEY_SET, "largest", "default", None, claims, roles, "test")
+            with_consumer = await store.estimated_bytes(conn, set_id, KEY_SET)
+            await add_entry(conn, set_id, "orders", "san_uri", "spiffe://acme/" + "u" * 498)
+            with_uri = await store.estimated_bytes(conn, set_id, KEY_SET)
+            await add_entry(conn, set_id, "orders", "san_dns", ".".join(["d" * 63] * 3 + ["d" * 61]))
+            with_dns = await store.estimated_bytes(conn, set_id, KEY_SET)
+            return with_consumer - base, with_uri - with_consumer, with_dns - with_uri, with_dns
+        finally:
+            await conn.close()
+
+    consumer, uri, dns, _ = asyncio.run(measure())
+    assert credential_api.MAX_CLAIM_BYTES == 512  # and the API takes 8 scopes and 8 roles at most
+    credential_api.ConsumerCreate(id="largest", scopes=claims, roles=roles)
+    with pytest.raises(ValueError):
+        credential_api.ConsumerCreate(id="largest", scopes=[*claims, "x"], roles=roles)
+    assert consumer == 96 + 512 + 8 * 16 == 736  # the most one consumer costs: 8 scopes and 8 roles of 32 bytes
+    assert uri == 64 + 512 == 576  # a URI of the longest 512 characters
+    assert dns == 64 + 253 == 317  # a DNS name of the longest 253 characters
+    room = store.MAX_SET_BYTES - store.MAX_CONSUMERS * 120  # 1,000 consumers of about 120 bytes each
+    assert (room // uri, room // dns) == (3_068, 5_575)
+    room_largest = store.MAX_SET_BYTES - store.MAX_CONSUMERS * consumer
+    assert (room_largest, room_largest // uri) == (1_151_436, 1_999)

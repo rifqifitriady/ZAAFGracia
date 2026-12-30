@@ -171,10 +171,14 @@ def access_lines(node: ManagedNode) -> list[dict[str, Any]]:
     return [line for line in node.lines() if "request_id" in line]
 
 
-def last_reason(node: ManagedNode, status: int) -> str | None:
-    """`auth_reason` of the newest access-log line with this status."""
-    found = wait_for(lambda: [line for line in access_lines(node) if line.get("status") == status], 10, f"an access-log line with status {status}")
-    return found[-1].get("auth_reason")
+def reason_of(node: ManagedNode, refused: httpx.Response) -> str | None:
+    """`auth_reason` in the access-log line of this very response, found by the request id of its body (the line is
+    written after the response, so it is waited for)."""
+    request_id = refused.json()["request_id"]
+    line = wait_for(
+        lambda: next((entry for entry in access_lines(node) if entry.get("request_id") == request_id), None), 10, "the access-log line of the refusal"
+    )
+    return line.get("auth_reason")
 
 
 def running(cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any, pki: Pki, *, max_stale_seconds: int = 600) -> tuple[Certs, ManagedNode, int]:
@@ -223,7 +227,7 @@ def test_an_unregistered_certificate_is_401_unmapped(
     refused = get(port, pki, stranger)
     assert refused.status_code == 401 and refused.json()["code"] == "unauthorized"
     assert "www-authenticate" not in refused.headers
-    assert last_reason(node, 401) == "unmapped"
+    assert reason_of(node, refused) == "unmapped"
     # A certificate the listener's CA does not vouch for never reaches the route.
     foreign = TestCa(pki.clients.directory, "foreign test CA").issue_client("foreign", ["spiffe://acme/known"])
     with pytest.raises((httpx.TransportError, ssl.SSLError, OSError)):
@@ -247,7 +251,7 @@ def test_a_registration_applies_without_a_new_revision(
     admitted(port, pki, later, "the later certificate to be admitted")
     assert len(node.applied()) == applied, "a registration is not a configuration revision"
     assert cp.call("GET", f"/deployment-sets/{certs.set_id}").json()["generation"] == generation
-    assert node.managed().get("revision") == managed_before.get("revision")
+    assert node.managed()["active"] == managed_before["active"], "the node runs the same snapshot and generation"
     assert node.proc.poll() is None and len(node.events("managed_started")) == 1, "the node restarted"
 
 
@@ -279,7 +283,7 @@ def test_a_revoked_fingerprint_is_refused_on_a_live_keepalive_connection(
         refused, refused_port = answers[-1]
         assert refused.json()["code"] == "unauthorized"
         assert refused_port in ports, "the refusal came on the connection that was open before the revocation"
-    assert last_reason(node, 401) == "revoked"
+    assert reason_of(node, refused) == "revoked"
     assert code(port, pki, partner) == 401
     assert code(port, pki, other) == 200, "only the revoked certificate is refused, not another one of the same name"
 
@@ -299,8 +303,9 @@ def test_a_revoked_key_hash_refuses_a_reissued_certificate(
     # The operator chooses `until` for a key: after it no certificate of that key can still be valid.
     certs.revoke("spki_sha256", original.spki_sha256, expiry(2))
     wait_for(lambda: code(port, pki, original) == 401, BOUND_SECONDS, "the revoked key to be refused")
-    assert code(port, pki, renewed) == 401, "a certificate issued later for the same key is refused too"
-    assert last_reason(node, 401) == "revoked"
+    reissued = get(port, pki, renewed)
+    assert reissued.status_code == 401, "a certificate issued later for the same key is refused too"
+    assert reason_of(node, reissued) == "revoked"
     assert code(port, pki, replaced) == 200, "a new key for the same name is not affected"
 
 
@@ -314,7 +319,8 @@ def test_two_registrations_of_different_consumers_are_ambiguous(
     wait_for(lambda: code(port, pki, both) == 200, BOUND_SECONDS, "the first registration to be applied")
     certs.register("other", "san_dns", "orders.acme.test")
     wait_for(lambda: code(port, pki, both) == 401, BOUND_SECONDS, "the second registration to make the certificate ambiguous")
-    assert last_reason(node, 401) == "ambiguous"
+    ambiguous = get(port, pki, both)
+    assert ambiguous.status_code == 401 and reason_of(node, ambiguous) == "ambiguous"
 
 
 def test_rotation_with_overlap(cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any, pki: Pki) -> None:
@@ -329,7 +335,8 @@ def test_rotation_with_overlap(cp: ControlPlane, start_node: Callable[..., Manag
 
     certs.unregister(old_entry["id"])
     wait_for(lambda: code(port, pki, old) == 401, BOUND_SECONDS, "the old certificate to be refused")
-    assert last_reason(node, 401) == "unmapped"
+    removed = get(port, pki, old)
+    assert removed.status_code == 401 and reason_of(node, removed) == "unmapped"
     assert code(port, pki, new) == 200
 
 
@@ -385,7 +392,8 @@ def test_a_revoked_fingerprint_is_written_to_the_fence_and_stays_refused_after_a
     cp.start_distributor()
     cp.start_api()
     wait_for(lambda: code(port, pki, kept) == 200, 60, "the node to receive its set once the control plane is back")
-    assert code(port, pki, revoked) == 401 and last_reason(node, 401) == "revoked"
+    refused_again = get(port, pki, revoked)
+    assert refused_again.status_code == 401 and reason_of(node, refused_again) == "revoked"
 
 
 def test_a_stale_set_answers_503_credentials_stale(
@@ -401,6 +409,8 @@ def test_a_stale_set_answers_503_credentials_stale(
     cp.halt()
     wait_for(lambda: code(port, pki, partner) == 503, 180, "the key set to go stale")
     assert get(port, pki, partner).json()["code"] == "credentials_stale"
+    nobody = get(port, pki)
+    assert nobody.status_code == 503 and nobody.json()["code"] == "credentials_stale", "a route that needs the set cannot say who is unknown"
     assert get(port, pki, None, "/open/page").status_code == 200
 
     cp.start_distributor()
@@ -455,17 +465,24 @@ def test_a_revocation_reaches_the_node_within_the_bound(
         certs.register(f"latency-{n}", "san_uri", f"spiffe://acme/latency/{n}")
         admitted(port, pki, leaf)
         with tls_client(pki, leaf) as live:
-            assert live.get(url, headers=HOST).status_code == 200
+            with live.stream("GET", url, headers=HOST) as first:
+                opened = local_port(first)
+                first.read()
+            assert first.status_code == 200
             certs.revoke("cert_sha256", leaf.cert_sha256, not_after(leaf))
             started = time.monotonic()
             while True:
-                status = live.get(url, headers=HOST).status_code
-                if status == 401:
+                with live.stream("GET", url, headers=HOST) as response:
+                    connection = local_port(response)
+                    response.read()
+                if response.status_code == 401:
                     break
-                assert status == 200, status
+                assert response.status_code == 200, response.status_code
                 assert time.monotonic() - started < SPEC_BOUND_SECONDS * 2, "the revocation did not reach the node"
                 time.sleep(0.1)
             elapsed.append(time.monotonic() - started)
+            assert connection == opened, "the refusal came on the connection that was open before the revocation"
+            assert reason_of(node, response) == "revoked"
     ordered = sorted(elapsed)
     print(
         f"\nrevocation latency over {LATENCY_RUNS} runs (revoke answered to first 401, 100 ms polling): "
