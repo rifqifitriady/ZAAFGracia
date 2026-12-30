@@ -14,7 +14,4 @@ Lihat [PRD terbaru](../../docs/PRD.md), [UI/UX](../../docs/ui/WEB_CONSOLE_DESIGN
 
 ## controller-config.json (K1b, K1c)
 
-Configuration of `gateway-controller`: one set (the Gateway `gateway-system/public`, served by the pods of the StatefulSet
-`public-dp`), its two listeners and one TLS Secret, and the distributor's listen address and certificates. Check it with
-`gateway-controller check --config examples/kubernetes/controller-config.json`. The ledger ConfigMap (`zaaf-gracia-ledger`), the Lease,
-the GatewayClass, the StatefulSet and the Secrets are created by the operator; the manifests that do so arrive with K1d.
+Konfigurasi `gateway-controller`: satu set (Gateway `gateway-system/public`, dilayani pod StatefulSet `public-dp`), dua listener dan satu Secret TLS-nya, serta alamat listen dan sertifikat distributor. Periksa dengan `gateway-controller check --config examples/kubernetes/controller-config.json`. ConfigMap ledger (`zaaf-gracia-ledger`), Lease, GatewayClass, StatefulSet dan Secret dibuat oleh operator; manifest yang membuatnya menyusul di K1d.

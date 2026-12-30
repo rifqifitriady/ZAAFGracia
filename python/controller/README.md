@@ -35,7 +35,9 @@ What it does:
 - Stops sending and closes the streams at once when it loses the Lease or its source turns unhealthy.
 
 What it does not do yet (owner slice in brackets): manifests, the node-pool side and the `kind` suite
-(K1d); routes (K2).
+(K1d); routes (K2; until then a request to a listener answers 404). A Gateway that uses `spec.addresses`,
+a listener protocol other than `HTTP` and `HTTPS`, `tls.mode: Passthrough`, `tls.options`, more than one
+certificate reference or a reference into another namespace is not accepted.
 
 ## Install
 
@@ -66,8 +68,10 @@ gateway-controller takeover --config FILE --class NAME                    # clai
 
 `fence` and `takeover` are the two operator actions. They reach the API server through the `kube` section of
 the config file and need `update` on the ledger ConfigMap and `patch` on the GatewayClass; the API server's
-audit log is the record of who ran them. A running leader meets a fence at its next ledger write, which can be
-up to one resync period away; restart the leader to apply it at once.
+audit log is the record of who ran them. A running leader meets a fence at its next ledger write or, for a set
+the one-day bound refused, at the next retry of that set (at most 5 minutes later); restart the leader to apply
+it at once. Choose an `--epoch` above the ledger's current value and above the epoch every node of the set runs
+(`gatewayd_managed_epoch`), or the nodes refuse the next revision with `EPOCH_STALE`.
 
 Exit codes: 0 ok, 1 an internal task died (the process was stopped in order and the Lease released) or an
 operator action failed, 2 invalid config or arguments, 3 the health or distributor address cannot be bound.
@@ -93,7 +97,7 @@ the parser accepts. An example is `examples/kubernetes/controller-config.json`.
 | `sets[]` | One entry per Gateway served: `gateway{namespace,name}`, `data_plane{namespace,statefulset,pod_labels}`, `listeners[]{gateway_listener,address,http2}` and `tls_secrets[]`. A Gateway not listed here is never sent to a node. |
 | `defaults` | The node's limits and timeouts and the two bootstrap-owned values of the document (`admin_socket_path`, `metrics_address`). |
 | `distributor` | Needed once `sets` is not empty: `listen{address}`, `certificate_file`, `private_key_file`, `client_ca_file`. Without it the process only observes, as K1b did. |
-| `source_lease_seconds` | Default 60, from 30 to 3600: how long a node keeps serving without contact. |
+| `source_lease_seconds` | Default 60, from 30 to 3600: how long a node keeps serving without contact; after that it answers 503 `config_stale` (see below). |
 | `ledger` | `config_map` (default `zaaf-gracia-ledger`, pre-created by the operator) and `retention_seconds` (default 86400). |
 | `secrets` | `poll_seconds` (default 30, from 5 to 3600) of the named-Secret reads. |
 | `validator` | `binary` (default `gatewayd`, looked up on PATH) and `timeout_seconds` (default 5). |
@@ -105,7 +109,8 @@ are `api_unreachable`, `crd_missing:<resource>`, `crd_version_unsupported`, `rba
 `unauthorized`, `lease_missing`, `informer_overflow`, `informers_not_synced`, `class_claimed` (another installation holds a class we would serve),
 `ledger_unavailable`, `validator_unavailable`, `config_invalid`, `internal_error`. A Gateway CRD that is not installed is a
 reason, never "no Gateways". Metrics are Prometheus text, cluster-internal only; every label is a closed
-set and the series count is capped at 1024.
+set, a configured set's Gateway name (at most 200) or the version the check program reports
+(`gateway_controller_info{version,gatewayd_version}`), and the series count is capped at 1024.
 
 After an API failure an informer is trusted again only when a list has replaced its store, or when an
 event or a bookmark arrives on the resumed watch; a watch that is accepted and stays quiet does not
@@ -124,6 +129,29 @@ and the named TLS Secrets (one `get` each; never a list or a watch of Secrets). 
 ConfigMap, the class claim annotation and the `status` subresource of Gateways and GatewayClasses. It never
 creates or deletes anything and never reads an Event or a Namespace; a test pins this list.
 
+The RBAC of the controller's service account (design section 14): `get`, `list`, `watch` on `gatewayclasses`,
+and `patch` on each served class and on its `status`; `get`, `list`, `watch` on `gateways` and `patch` on
+`gateways/status` in each watched namespace; `list` and `watch` on `pods` in each data-plane namespace; `get`
+and `update` on the Lease and on the ledger ConfigMap; `get` on each Secret a set lists in `tls_secrets`, by
+name. A name added to `tls_secrets` needs the same name in the Role; until then the listener reports
+`secret_forbidden`.
+
+## Failure behaviour and upgrades
+
+- The source lease fails closed. Every snapshot carries `source_lease_seconds` (60 s by default) as the
+  node's staleness limit. While the controller sends nothing (no replica leads, the Lease was not renewed for
+  15 s, an informer has been unsynced for more than 15 s, the ledger cannot be read, or the check program is
+  broken), a node keeps serving that long after the last message and then answers 503 `config_stale` until a
+  leader serves it again. Stopping every replica for longer than the lease takes the data plane out of
+  service; raise `source_lease_seconds` (up to 3600) before planned maintenance.
+- A node saves its last contact at most every 60 s, so after a crash restart (not a clean one) with a lease
+  of 60 s it usually judges its disk cache stale and waits for a leader instead of starting from the cache.
+- Upgrade order: a `gatewayd` older than this release rejects a bootstrap that has `source`
+  (`BOOTSTRAP_INVALID`), so upgrade the data-plane image before the first node starts with
+  `"source": "kubernetes"`, and build the controller image with the `gatewayd` of the same release.
+
+The [Kubernetes runbook](../../docs/runbooks/kubernetes.md) has the full install and recovery steps.
+
 ## Tests
 
 `pytest` runs with no cluster, no Docker and no network, against a real `gatewayd` binary where a node test asks for one. `tests/fake_kube.py` is an in-process fake API
@@ -139,5 +167,7 @@ holds the distro's `python3`, `libssl3t64`, the packages of `requirements-runtim
 (twelve on Linux, hash-checked), the controller, the distributor core and the `gatewayd` binary
 (a named build context, `--build-context gatewayd=DIR`; nothing is compiled in the image); it has no `pip`, no `setuptools` and no test tools, and the CI job
 checks that. The job also scans the built image with Trivy and fails on a high or critical finding that
-has a fix. The process runs as uid 10001, works on a read-only root file system, turns core dumps off and
-never writes the service account token to its output.
+has a fix, and runs the controller's own check runner inside the image as uid 10001 with a read-only root
+file system and a writable `/tmp`. The process runs as uid 10001, works on a read-only root file system as
+long as `/tmp` is writable (an `emptyDir`: the node check writes each document there), turns core dumps off
+and never writes the service account token to its output.
