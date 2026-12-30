@@ -1674,8 +1674,9 @@ fn explain_lists_a_client_certificate_policy_beside_an_api_key_policy() {
 }
 
 /// `gateway.json` with an introspection policy (and an authorization policy)
-/// on its route; `client_auth` is the policy's own block.
-fn introspection_document(client_auth: Value) -> PathBuf {
+/// on its route; `client_auth` is the policy's own block. Each test passes its own
+/// file name, because tests run in parallel and share the temporary directory.
+fn introspection_document(file_name: &str, client_auth: Value) -> PathBuf {
     let mut doc: Value =
         serde_json::from_slice(&std::fs::read(example("gateway.json")).unwrap()).unwrap();
     let policies = doc["spec"]["policies"].as_array_mut().unwrap();
@@ -1689,12 +1690,13 @@ fn introspection_document(client_auth: Value) -> PathBuf {
         "id": "partner-authz", "kind": "authorization", "require": {"scopes_any": ["orders:read"]}
     }));
     doc["spec"]["routes"][0]["policy_ids"] = json!(["ip-limit", "partner-idp", "partner-authz"]);
-    temp_file("introspection.json", &serde_json::to_vec(&doc).unwrap())
+    temp_file(file_name, &serde_json::to_vec(&doc).unwrap())
 }
 
 #[test]
 fn explain_names_an_introspection_policy_as_such_and_not_as_a_jwt_policy() {
     let path = introspection_document(
+        "introspection-explain.json",
         json!({"type": "client_secret_basic", "client_id": "gateway",
                "client_secret_ref": "idp-client-secret"}),
     );
@@ -1746,7 +1748,7 @@ fn check_reports_the_secret_references_of_an_introspection_policy_as_unresolved(
             "/spec/policies/1/client_auth/token_ref",
         ),
     ] {
-        let path = introspection_document(client_auth);
+        let path = introspection_document("introspection-check.json", client_auth);
         let out = gatewayd(&[
             "check",
             "--config",
