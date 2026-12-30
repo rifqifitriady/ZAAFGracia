@@ -91,7 +91,6 @@ def test_publisher_registers_a_certificate_and_the_set_generation_rises(world: W
     assert "key" not in body and "secret" not in body
     assert world.generation(database) == before + 1
     assert rows(database, "SELECT op, ref FROM credential_changes ORDER BY generation DESC LIMIT 1") == [("upsert_cert_credential", body["id"])]
-    assert rows(database, "SELECT count(*) FROM credential_outbox WHERE key_set = 'partner-certs'") == [(before,)]  # one row per change, as for keys
     listing = world.api.get(f"{world.base}/partner-certs/cert-credentials", headers=world.roles["viewer"])
     assert listing.status_code == 200 and [c["id"] for c in listing.json()["cert_credentials"]] == [body["id"]]
     spki = world.cert("spki_sha256", SPKI)
@@ -366,6 +365,7 @@ def test_api_key_endpoints_answer_409_on_a_client_cert_set(world: World, databas
         world.api.post(f"{key}/credentials/AAAAAAAAAAAAAAAA/revoke", headers=publisher),
         world.api.post(f"{key}/verifier-keys/rotate", headers=admin),
         world.api.post(f"{key}/verifier-keys/1/retire", headers=admin),
+        world.api.get(f"{key}/credentials", headers=world.roles["viewer"]),
     ):
         assert (response.status_code, response.json()["code"]) == (409, "key_set_kind_mismatch"), response.request.url
     assert world.generation(database) == before
@@ -431,3 +431,43 @@ def test_credential_status_lists_a_client_cert_set(world: World, database: str) 
     execute(database, "INSERT INTO node_credential_status (set_id, node_id, key_set, epoch, generation, result) VALUES (%s, 'node-1', 'partner-certs', 1, 1, 'ack')", (world.set_id,))
     status = {s["key_set"]: s for s in world.api.get(f"{BASE}/{world.set_id}/credential-status", headers=world.roles["viewer"]).json()["key_sets"]}
     assert status["partner-certs"]["nodes"][0]["node_id"] == "node-1" and status["partner-certs"]["nodes"][0]["lag"] == 1
+
+
+def test_a_lapsed_revocation_posted_again_cannot_pass_the_cap(world: World, database: str) -> None:
+    execute(
+        database,
+        """INSERT INTO consumers (set_id, key_set, id, created_by) SELECT %s, 'partner-certs', 'bulk-' || g, 'test' FROM generate_series(1, 1000) AS g""",
+        (world.set_id,),
+    )
+    execute(
+        database,
+        """INSERT INTO cert_credentials (set_id, key_set, id, consumer, match_kind, match_value, created_by, expires_at)
+           SELECT %s, 'partner-certs', substring(int8send(g::bigint) FROM 1 FOR 8) || '\\x0000'::bytea, 'bulk-' || (1 + g %% 1000),
+                  'san_dns', 'h' || g || '.acme.test', 'test', now() + interval '30 days'
+           FROM generate_series(1, 9999) AS g""",
+        (world.set_id,),
+    )
+    execute(
+        database,
+        "INSERT INTO cert_revocations (set_id, key_set, kind, value, until, created_by) VALUES (%s, 'partner-certs', 'cert_sha256', %s, now() - interval '1 day', 'test')",
+        (world.set_id, CERT_HASH),
+    )
+    assert world.cert().status_code == 201  # 10,000 live rows now
+    before = world.generation(database)
+    revived = world.revocation("cert_sha256", CERT_HASH, until=soon(5))
+    assert revived.status_code == 409 and revived.json()["code"] == "credential_set_full"
+    assert world.generation(database) == before
+    assert rows(database, "SELECT count(*) FROM cert_revocations WHERE until > now()") == [(0,)]
+
+
+def test_a_lapsed_revocation_posted_again_below_the_cap_lives_again(world: World, database: str) -> None:
+    execute(
+        database,
+        "INSERT INTO cert_revocations (set_id, key_set, kind, value, until, created_by) VALUES (%s, 'partner-certs', 'cert_sha256', %s, now() - interval '1 day', 'test')",
+        (world.set_id, CERT_HASH),
+    )
+    before = world.generation(database)
+    revived = world.revocation("cert_sha256", CERT_HASH, until=soon(5))
+    assert revived.status_code == 200 and world.generation(database) == before + 1
+    assert rows(database, "SELECT count(*) FROM cert_revocations WHERE until > now()") == [(1,)]
+

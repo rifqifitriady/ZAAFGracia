@@ -494,7 +494,7 @@ async def delete_consumer(
 async def list_credentials(request: Request, key_set: str, access: SetAccess = Depends(set_access("viewer"))) -> JSONResponse:
     now = datetime.now(UTC)
     async with get_services(request).db.connection() as conn, conn.transaction():
-        await _live(conn, access.deployment_set.id, key_set)
+        _require_kind(await _live(conn, access.deployment_set.id, key_set), store.KIND_API_KEY)
         rows = await store.list_credentials(conn, access.deployment_set.id, key_set)
     return JSONResponse({"credentials": [credential_json(r, now) for r in rows]})
 
@@ -662,9 +662,9 @@ async def create_cert_credential(
         body = await read_json(request, CertCredentialBody)
         entry.details["match_kind"] = body.match_kind
         _note_consumer(entry, body.consumer)
-        if body.match_kind == "spki_sha256":
-            _note_hash(entry, body.match_value)
         _check_match(body.match_kind, body.match_value)
+        if body.match_kind == "spki_sha256":
+            _note_hash(entry, body.match_value)  # only a value that is a hash: a refused one is never written down
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
@@ -767,7 +767,11 @@ async def create_cert_revocation(
                     raise _cap_problem(error) from None
                 changed = True
             elif until > existing.until:
-                row, changed = await store.extend_cert_revocation(conn, set_id, key_set, body.kind, body.value, until), True
+                try:
+                    row = await store.extend_cert_revocation(conn, set_id, key_set, body.kind, body.value, until)
+                except psycopg.errors.CheckViolation as error:  # a lapsed revocation brought back into a full set
+                    raise _cap_problem(error) from None
+                changed = True
             else:
                 row, changed = existing, False  # idempotent: nothing changes and no generation is taken
             if changed:

@@ -323,3 +323,32 @@ def test_a_set_that_fits_is_sent_whole(database: str) -> None:
 
     asyncio.run(build())
     assert full_message(load(database, set_id), WRAP, set_id).ByteSize() < store.MAX_SET_BYTES
+
+
+def test_the_size_estimate_is_an_upper_bound_of_the_serialized_set(database: str) -> None:
+    set_id = UUID(insert_set(database, "cert-bound"))
+
+    async def build() -> int:
+        conn = await connect(database)
+        try:
+            await make_set(conn, set_id)
+            await conn.execute(
+                "INSERT INTO consumers (set_id, key_set, id, created_by) SELECT %s, %s, 'bulk-' || g, 'test' FROM generate_series(0, 9) AS g", (set_id, KEY_SET)
+            )
+            for n in range(40):  # long URIs, short names, hashes: the three kinds of entry at their extremes
+                await add_entry(conn, set_id, f"bulk-{n % 10}", "san_uri", f"spiffe://acme/{n:03d}/" + "x" * (480 - n))
+            for n in range(5):
+                await add_entry(conn, set_id, "orders", "san_dns", f"h{n}.a.test")
+                await add_entry(conn, set_id, "billing", "spki_sha256", f"{n:02x}" * 32)
+            for entry_id in [await add_entry(conn, set_id, "billing", "san_dns", f"gone{n}.a.test") for n in range(3)]:
+                await revoke_entry(conn, set_id, entry_id)
+            for n in range(6):
+                await deny(conn, set_id, "cert_sha256" if n % 2 else "spki_sha256", f"{n + 16:02x}" * 32, in_days(3000 + n))
+            return await store.estimated_bytes(conn, set_id, KEY_SET)
+        finally:
+            await conn.close()
+
+    estimated = asyncio.run(build())
+    message = full_message(load(database, set_id), WRAP, set_id)
+    assert len(message.credentials) == 50 and len([r for r in message.revoked if r.revoked_kind]) == 6 and len([r for r in message.revoked if not r.revoked_kind]) == 3
+    assert message.ByteSize() <= estimated

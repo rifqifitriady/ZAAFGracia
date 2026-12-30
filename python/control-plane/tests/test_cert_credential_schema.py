@@ -3,6 +3,8 @@ counts revoked entries and unregistered revocations, and the changelog."""
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 
 import psycopg
@@ -237,3 +239,77 @@ def test_a_changelog_ref_can_name_a_fingerprint(conn: psycopg.Connection) -> Non
         conn.execute(insert, (SET, 3, "x" * 129))
     with pytest.raises(psycopg.errors.CheckViolation):
         conn.execute(insert, (SET, 4, ""))
+
+
+def test_a_lapsed_revocation_cannot_be_revived_past_the_cap(conn: psycopg.Connection) -> None:
+    fill(conn, 9_999)
+    deny(conn, "01" * 32, until=GONE)  # lapsed: not counted
+    add(conn, 50_000)  # 10,000 live now
+    with pytest.raises(psycopg.errors.CheckViolation, match="credential_set_full"):
+        conn.execute("UPDATE cert_revocations SET until = now() + interval '1 day'")
+    assert count(conn, "SELECT count(*) FROM cert_revocations WHERE until > now()") == 0
+
+
+def test_a_revocation_can_be_extended_below_the_cap(conn: psycopg.Connection) -> None:
+    fill(conn, 9_990)
+    deny(conn, "01" * 32, until=GONE)
+    conn.execute("UPDATE cert_revocations SET until = now() + interval '1 day'")  # revived: 9,991 live
+    conn.execute("UPDATE cert_revocations SET until = now() + interval '5 days'")  # live to live: no new slot
+    deny(conn, "02" * 32)
+    assert count(conn, "SELECT (SELECT count(*) FROM cert_credentials) + (SELECT count(*) FROM cert_revocations WHERE until > now())") == 9_992
+
+
+def test_a_live_revocation_extended_at_the_cap_keeps_its_slot(conn: psycopg.Connection) -> None:
+    fill(conn, 9_999)
+    deny(conn, "01" * 32)  # 10,000 live
+    conn.execute("UPDATE cert_revocations SET until = until + interval '1 day'")
+
+
+def test_no_other_update_can_bring_an_entry_back(conn: psycopg.Connection) -> None:
+    """An entry's expiry can only be shortened and a revocation is final, so a lapsed entry never counts again."""
+    add(conn, 1, expires=GONE)
+    with pytest.raises(psycopg.errors.RestrictViolation, match="shortened"):
+        conn.execute("UPDATE cert_credentials SET expires_at = now() + interval '1 day'")
+    conn.execute("UPDATE cert_credentials SET revoked_at = now(), revoked_by = 'tester'")
+    with pytest.raises(psycopg.errors.RestrictViolation):
+        conn.execute("UPDATE cert_credentials SET expires_at = now() + interval '1 day'")
+
+
+@pytest.mark.parametrize("order", ["revocation-first", "entry-first"])
+def test_a_revocation_and_an_entry_at_the_cap_cannot_both_pass(conn: psycopg.Connection, database: str, order: str) -> None:
+    fill(conn, 9_999)
+    outcomes: list[str] = []
+
+    def first_op(c: psycopg.Connection) -> None:
+        if order == "revocation-first":
+            deny(c, "01" * 32)
+        else:
+            add(c, 60_000)
+
+    def second_insert() -> None:
+        with psycopg.connect(database, autocommit=True) as other:
+            try:
+                if order == "revocation-first":
+                    add(other, 60_001)
+                else:
+                    deny(other, "02" * 32)
+                outcomes.append("inserted")
+            except psycopg.errors.CheckViolation:
+                outcomes.append("full")
+
+    with psycopg.connect(database) as first:
+        first_op(first)  # not committed yet: holds the key set row
+        worker = threading.Thread(target=second_insert)
+        worker.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = conn.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").fetchone()
+            if waiting and waiting[0] == 1:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("the second insert did not wait for the first")
+        first.commit()
+    worker.join(timeout=10)
+    assert outcomes == ["full"]
+    assert count(conn, "SELECT (SELECT count(*) FROM cert_credentials) + (SELECT count(*) FROM cert_revocations)") == 10_000

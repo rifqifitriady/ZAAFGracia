@@ -168,3 +168,9 @@ CREATE TRIGGER cert_credentials_cap BEFORE INSERT ON cert_credentials
     FOR EACH ROW EXECUTE FUNCTION cert_set_cap();
 CREATE TRIGGER cert_revocations_cap BEFORE INSERT ON cert_revocations
     FOR EACH ROW EXECUTE FUNCTION cert_set_cap();
+
+-- A revocation that has lapsed keeps its row, and extending it brings it back into the count: the same check runs
+-- when an update takes `until` from the past to the future. (Nothing else can bring a counted row back: an entry's
+-- expiry can only be shortened and a revocation of an entry is final.)
+CREATE TRIGGER cert_revocations_cap_revived BEFORE UPDATE OF until ON cert_revocations
+    FOR EACH ROW WHEN (OLD.until <= now() AND NEW.until > now()) EXECUTE FUNCTION cert_set_cap();
