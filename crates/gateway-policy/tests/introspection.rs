@@ -176,6 +176,17 @@ fn the_ttl_is_the_smaller_of_the_setting_and_the_time_to_exp() {
     assert_eq!(ttl, Some(Duration::from_secs(20)));
     let (_, ttl) = active(read(&i, &answer(json!({"exp": NOW + 1000}))));
     assert_eq!(ttl, Some(Duration::from_secs(300)));
+    // An exp too large for a Duration is the setting, not a panic.
+    for exp in [
+        json!(1e20),
+        json!(1e300),
+        json!(f64::MAX),
+        json!(u64::MAX),
+        serde_json::from_str("99999999999999999999").unwrap(),
+    ] {
+        let (_, ttl) = active(read(&i, &answer(json!({ "exp": exp }))));
+        assert_eq!(ttl, Some(Duration::from_secs(300)), "exp {exp}");
+    }
     // No exp: the answer serves this request only.
     let (_, ttl) = active(read(&i, &answer(json!({"exp": null}))));
     assert_eq!(ttl, None);
@@ -183,6 +194,39 @@ fn the_ttl_is_the_smaller_of_the_setting_and_the_time_to_exp() {
     let none = introspection(json!({"cache_ttl_seconds": 0}));
     let (_, ttl) = active(read(&none, &answer(json!({}))));
     assert_eq!(ttl, None);
+}
+
+#[test]
+fn dates_of_any_size_are_judged_without_a_panic() {
+    let i = introspection(json!({"cache_ttl_seconds": 300}));
+    let huge = [
+        json!(1e20),
+        json!(1e300),
+        json!(f64::MAX),
+        serde_json::from_str("99999999999999999999").unwrap(),
+    ];
+    for value in huge {
+        // Far in the future: not yet valid.
+        for name in ["nbf", "iat"] {
+            assert_eq!(
+                read(&i, &answer(json!({ name: value }))),
+                Verdict::Inactive,
+                "{name} {value}"
+            );
+        }
+        // Far in the past: already valid.
+        let past = json!(-value.as_f64().unwrap());
+        for name in ["nbf", "iat"] {
+            let (_, ttl) = active(read(&i, &answer(json!({ name: past }))));
+            assert_eq!(ttl, Some(Duration::from_secs(300)), "{name} {past}");
+        }
+        // An exp that far back is long expired.
+        assert_eq!(
+            read(&i, &answer(json!({"exp": past}))),
+            Verdict::Inactive,
+            "exp {past}"
+        );
+    }
 }
 
 #[test]

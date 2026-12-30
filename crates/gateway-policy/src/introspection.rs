@@ -511,8 +511,12 @@ impl Introspection {
         };
         // `exp` is what makes an answer reusable: without it the answer serves this
         // request only, because nothing says when the token stops being valid.
-        let ttl = exp
-            .map(|exp| Duration::from_secs_f64((exp - now).max(0.0)).min(self.settings.cache_ttl));
+        // The smaller of the two is chosen in seconds as a float, before it becomes a
+        // `Duration`: an `exp` far beyond what a `Duration` holds must not panic.
+        let ttl = exp.map(|exp| {
+            let seconds = (exp - now).clamp(0.0, self.settings.cache_ttl.as_secs_f64());
+            Duration::from_secs_f64(seconds)
+        });
         Ok(Verdict::Active {
             identity,
             ttl: ttl.filter(|ttl| !ttl.is_zero()),
