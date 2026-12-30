@@ -1,0 +1,100 @@
+[
+  {
+    "description": "array bounds",
+    "schema": { "minItems": 1, "maxItems": 3 },
+    "tests": [
+      { "description": "one", "instance": [1], "expect": "valid" },
+      { "description": "empty", "instance": [], "expect": { "keyword": "minItems", "pointer": "" } },
+      { "description": "four", "instance": [1, 2, 3, 4], "expect": { "keyword": "maxItems", "pointer": "" } },
+      { "description": "not an array", "instance": "abcd", "expect": "valid" }
+    ]
+  },
+  {
+    "description": "object bounds",
+    "schema": { "minProperties": 1, "maxProperties": 2 },
+    "tests": [
+      { "description": "one", "instance": { "a": 1 }, "expect": "valid" },
+      { "description": "empty", "instance": {}, "expect": { "keyword": "minProperties", "pointer": "" } },
+      { "description": "three", "instance": { "a": 1, "b": 2, "c": 3 }, "expect": { "keyword": "maxProperties", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "required reports the object, not the missing name",
+    "schema": { "properties": { "order": { "required": ["id", "sku"] } } },
+    "tests": [
+      { "description": "complete", "instance": { "order": { "id": 1, "sku": "a" } }, "expect": "valid" },
+      { "description": "one missing", "instance": { "order": { "id": 1 } }, "expect": { "keyword": "required", "pointer": "/order" } },
+      { "description": "both missing", "instance": { "order": {} }, "expect": { "keyword": "required", "pointer": "/order" } },
+      { "description": "no order at all", "instance": {}, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "properties apply to present members",
+    "schema": { "properties": { "a": { "type": "integer" }, "b": { "type": "string" } } },
+    "tests": [
+      { "description": "both right", "instance": { "a": 1, "b": "x" }, "expect": "valid" },
+      { "description": "an extra member is fine", "instance": { "a": 1, "z": null }, "expect": "valid" },
+      { "description": "a wrong", "instance": { "a": "x" }, "expect": { "keyword": "type", "pointer": "/a" } },
+      { "description": "declared properties are checked in name order", "instance": { "b": 1, "a": "x" }, "expect": { "keyword": "type", "pointer": "/a" } }
+    ]
+  },
+  {
+    "description": "items apply to every element",
+    "schema": { "items": { "type": "integer", "minimum": 0 } },
+    "tests": [
+      { "description": "empty", "instance": [], "expect": "valid" },
+      { "description": "good", "instance": [0, 1, 2], "expect": "valid" },
+      { "description": "the first wrong element is reported", "instance": [0, -1, "x"], "expect": { "keyword": "minimum", "pointer": "/1" } },
+      { "description": "a wrong type", "instance": [0, 1, "x"], "expect": { "keyword": "type", "pointer": "/2" } }
+    ]
+  },
+  {
+    "description": "nested pointers use declared names and indexes",
+    "schema": { "properties": { "rows": { "items": { "properties": { "qty": { "minimum": 1 } } } } } },
+    "tests": [
+      { "description": "valid", "instance": { "rows": [{ "qty": 1 }, { "qty": 2 }] }, "expect": "valid" },
+      { "description": "second row", "instance": { "rows": [{ "qty": 1 }, { "qty": 0 }] }, "expect": { "keyword": "minimum", "pointer": "/rows/1/qty" } }
+    ]
+  },
+  {
+    "description": "pointer escapes",
+    "schema": { "properties": { "a/b": { "properties": { "c~d": { "type": "string" } } } } },
+    "tests": [
+      { "description": "slash and tilde", "instance": { "a/b": { "c~d": 1 } }, "expect": { "keyword": "type", "pointer": "/a~1b/c~0d" } }
+    ]
+  },
+  {
+    "description": "additionalProperties false",
+    "schema": { "properties": { "a": true }, "additionalProperties": false },
+    "tests": [
+      { "description": "only declared", "instance": { "a": 1 }, "expect": "valid" },
+      { "description": "empty", "instance": {}, "expect": "valid" },
+      { "description": "an extra member, reported at the object", "instance": { "a": 1, "zz": 2 }, "expect": { "keyword": "additionalProperties", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "additionalProperties with a schema",
+    "schema": { "properties": { "a": { "type": "string" } }, "additionalProperties": { "type": "integer" } },
+    "tests": [
+      { "description": "a is not additional", "instance": { "a": "x", "n": 1 }, "expect": "valid" },
+      { "description": "an additional member of the wrong type", "instance": { "a": "x", "n": "y" }, "expect": { "keyword": "additionalProperties", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "a violation below an undeclared member is reported at its object",
+    "schema": { "properties": { "known": { "additionalProperties": { "type": "array", "items": { "type": "string" } } } } },
+    "tests": [
+      { "description": "inside the array", "instance": { "known": { "client-chosen": ["ok", 7] } }, "expect": { "keyword": "additionalProperties", "pointer": "/known" } },
+      { "description": "the member itself", "instance": { "known": { "client-chosen": 7 } }, "expect": { "keyword": "additionalProperties", "pointer": "/known" } },
+      { "description": "valid", "instance": { "known": { "x": ["a"] } }, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "items false",
+    "schema": { "items": false },
+    "tests": [
+      { "description": "empty", "instance": [], "expect": "valid" },
+      { "description": "one element", "instance": [1], "expect": { "keyword": "false", "pointer": "/0" } }
+    ]
+  }
+]

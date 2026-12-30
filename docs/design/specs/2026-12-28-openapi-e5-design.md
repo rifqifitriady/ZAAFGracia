@@ -1,6 +1,6 @@
 # ZAAF Gracia — E5: OpenAPI draft import and request schema validation (M2-extension)
 
-Date: 2026-12-28 (revised). Status: **accepted by the owner on 2026-12-28; nothing is implemented yet.** The decisions are listed in §3 and §17. Statements about code refer to `main` at 6084442; statements about Pingora refer to the 0.9.1 sources (`pingora-core`, `pingora-proxy`). Statements about other libraries come from their public documentation and are listed in §16 as still to be verified before coding.
+Date: 2026-12-28 (revised). Status: **accepted by the owner on 2026-12-28; E5a (the pure schema crate) was implemented on 2026-12-29 and 2026-12-30 and nothing from E5b1 onwards is.** The decisions are listed in §3 and §17. Statements about code refer to `main` at 6084442; statements about Pingora refer to the 0.9.1 sources (`pingora-core`, `pingora-proxy`). Statements about other libraries come from their public documentation and are listed in §16 as still to be verified before coding.
 Builds on: V1 (strict config, `gatewayd check`/`explain`), V2/V7 (runtime limits, access log, metrics), U2 (local console draft/validate/diff flow), E1 (request order, capability names, error shape), C2/C3 (managed capability gate). Sources: `docs/IMPLEMENTATION_PLAN.md` §8 E5, `docs/PRD.md` FR-39, FR-53, NFR-12, `docs/CAPABILITY_GAP_ANALYSIS.md` row S1/S2, `docs/TECHNICAL_DESIGN.md` (E5 paragraph), `docs/ACCEPTANCE_MATRIX.md` rows FR-39, FR-53, NFR-12, `docs/adr/DECISIONS.md`, `docs/OPERATIONS.md` (body limits, stream timeouts), `crates/gateway-config/src/{model,structure,compile,error,route,duplicate}.rs`, `crates/gateway-runtime/src/{proxy,limits,capability,snapshot}.rs`, `apps/gatewayd/src/{cli,check,explain,config_file,exit,serve}.rs`, `python/local-console/src/zaaf_console/{gatewayd,drafts,diff,api_console}.py`, `python/control-plane/src/gateway_control/validate.py`, `apps/web-console/src/schema/generated/`, the E1, E2 and E4 specs.
 Scope: five slices (§14). **E5a** the pinned subset and a pure schema library. **E5b1** configuration fields, checks and a refusal seam. **E5b2** request validation in the data plane. **E5c** the local importer (`gatewayd import openapi`). **E5d** the local console flow. **E5e** (optional) YAML input and a managed one-click import. OpenAPI export and client SDKs (FR-53, plan box E11) are out (§15).
 
@@ -67,8 +67,8 @@ Decided here. The ones with real alternatives have the options considered in §4
 |---|---|
 | OpenAPI versions | 3.0.x and 3.1.x accepted; 2.0 and 3.2 rejected by name. Both accepted versions are normalised into one internal subset, "ZAAF request schema subset v1". |
 | Input format | JSON only in E5a to E5d. YAML is a separate optional slice (E5e). |
-| Validator | A small own validator in a new pure crate, with a step budget. The reference library is used only as a test-time oracle. |
-| `pattern` | Supported with the linear-time `regex` engine and hard limits; separable. |
+| Validator | A small own validator in a new pure crate, with a step budget. The reference library is used only as a test-time oracle, in a tool crate of its own outside the gateway workspace (`tools/schema-oracle`). |
+| `pattern` | Supported with the linear-time `regex` engine and hard limits; follows ECMA 262 with the `u` flag for the accepted subset (2026-12-29); separable. |
 | `format`, `discriminator`, `readOnly`/`writeOnly` | Reported as not enforced; never silently dropped. |
 | Where import runs | `gatewayd import openapi` (Rust) plus the local console. Not in the control plane. |
 | Config shape | A top-level `spec.schemas` list and a route field `request_validation` that references a schema by id (author decision; alternatives in D8). |
@@ -116,17 +116,17 @@ Most published specs are YAML, so JSON-only means users convert first.
 | Option | Trade-off |
 |---|---|
 | A. Not in v1 | No regex risk. String schemas lose validation. |
-| B. **Linear-time engine (`regex` crate) with limits** | No catastrophic backtracking. Syntax differs from ECMA 262: no look-around or back-references (rejected at compile), and `\d`, `\w`, `\s`, `\b` are Unicode-aware, so the gateway can accept slightly more than ECMA would. The report warns about those classes. The backend stays the authority. |
+| B. **Linear-time engine (`regex` crate) with limits** | No catastrophic backtracking. The engine is not an ECMA 262 engine, so the compiler reads the whole pattern and rewrites it into text the engine reads the way ECMA 262 does with the `u` flag (decided 2026-12-29; the engine's own Unicode `\s` and `.` differ from ECMA 262 on U+FEFF, U+0085, `\r`, U+2028 and U+2029). `.` excludes `\n`, `\r`, U+2028 and U+2029. `\d`, `\w` and `\b` have the ASCII meaning (`[0-9]`, `[0-9A-Za-z_]`, an ASCII word boundary), because the Unicode forms compile to programs of 100 KiB to several MiB. `\s` and `\S` match exactly the ECMA 262 white space and line terminator set. Only an ECMA-compatible subset is accepted; everything else is `SCHEMA_PATTERN_INVALID`, and the problem never repeats the pattern text. Refused: inline flags and every `(?` other than `(?:` and a named group with an ASCII name, look-around, back-references, `&&`, `--` and `~~` and nested or POSIX classes inside a class, a class escape at an end of a range (`[\w-.]`, which only legacy mode reads), `\p` names outside General_Category, identity escapes that `u` mode does not allow, and every escape only the `regex` crate has. Supported by rewriting, because ECMA 262 has them: `[\b]` (backspace), `\cX`, `\0`, `[]` and `[^]`. `PATTERN_UNICODE_CLASS` is raised only for `\p{..}` and `\P{..}`, whose meaning comes from the engine's Unicode tables. The backend stays the authority. |
 | C. Backtracking ECMA engine with a limit | Hostile patterns can still burn CPU, which the plan's "hostile regex" test box is meant to exclude. Not chosen. |
 
-**Decision: B.** It is the last task of E5a and can be cut without touching the rest.
+**Decision: B.** It is the last task of E5a and can be cut without touching the rest. Decided 2026-12-29: `pattern` follows ECMA 262 with the `u` flag as described in the row above, and the compiler refuses what the two engines read differently. A pattern that is refused, or too large for the program limit, means the operation is imported without validation (§7) or is a check error in a hand-written configuration; it is never dropped silently.
 
 ### D5. Library or own validator
 
 | Option | Trade-off |
 |---|---|
 | A. A JSON Schema library at runtime (the maintained `jsonschema` crate: HTTP and file resolving off, `offline`, `regex` engine) | Full coverage and a large test base. Its documentation shows no depth or time budget, so the time cap would be a watchdog we cannot interrupt. Larger dependency tree. Error text must be filtered. |
-| B. **Own bounded validator for the subset** (crate `gateway-schema`) | Deterministic cost: step and depth counters sit in the loop. Errors are a closed keyword set. Risk is our own bugs, reduced by a conformance corpus and a differential test against the library, **as a dev-dependency only**. |
+| B. **Own bounded validator for the subset** (crate `gateway-schema`) | Deterministic cost: step and depth counters sit in the loop. Errors are a closed keyword set. Risk is our own bugs, reduced by a conformance corpus and a differential test against the library, **run from a tool crate outside the gateway workspace, with its own `Cargo.lock`** (decided 2026-12-29; a dev-dependency would have entered the gateway lock file). |
 | C. Library in the importer, own validator at runtime | Two copies of the subset can drift. Not chosen. |
 
 **Decision: B.**
@@ -254,6 +254,8 @@ The rule behind the last row: **assertions are never dropped; annotations may be
 
 **Evaluation order and reporting** (so the corpus, the runtime and the reference agree). Keywords run in this fixed order inside one schema: `type`, `enum`, `const`, string bounds and `pattern`, number bounds, array bounds, object bounds, `required`, `properties`, `additionalProperties`, `items`, `allOf`, `anyOf`, `oneOf`. Properties are visited in the schema's stored order (sorted by name), never in the order the client sent them. The first violation found ends the check. A failed `allOf`, `anyOf` or `oneOf` is reported **at the combinator**: its keyword name and the instance pointer of the node, never an inner branch (which would show which branch was closest). `oneOf` evaluates every branch and fails when zero or more than one match. A failed `required` reports the keyword `required` and the pointer of the object; the missing name is not returned. Step cost: one step per (instance node, schema node) pair, one per branch evaluated, and for `pattern` one plus the string length divided by 64.
 
+**Amendments made while building E5a (2026-12-29).** The reading the code and its tests use where the text above was silent: (1) a pair costs 1 when it is entered, a `$ref` itself costs 0, each branch of `allOf`, `anyOf` and `oneOf` that is evaluated costs 1 more, and `pattern` costs `1 + length / 64` in addition, charged before the search runs; `minLength`, `maxLength` and the collecting and sorting of an object's undeclared keys are not charged (bounded by the 64 KiB body and the deadline). (2) A `$ref` may sit next to annotations only; a sibling that is a known assertion is `SCHEMA_INVALID`, and a sibling the subset does not know is `SCHEMA_UNSUPPORTED_KEYWORD`. The compiler does not percent-decode a `$ref`: it reads `#/$defs/<name>` with the RFC 6901 `~1` and `~0` escapes only, so the importer (§5.1) writes references already decoded. (3) `$defs` is accepted at the schema root only (below it is `SCHEMA_UNSUPPORTED_KEYWORD`), and `$schema` only at the root and only as the 2020-12 URI. The schema root must be an object: `true` and `false` are accepted below it only (a root boolean is `SCHEMA_INVALID`; §5.1 handles an empty or `true` schema in the importer). (4) `uniqueItems: false` is an ignored annotation, `true` is unsupported; an integral float such as `2.0` is accepted where a count is expected; `enum` may repeat a value. (5) A budget hit anywhere, also inside a branch, ends the run as a budget and never as "branch did not match"; the stop is sticky. (6) The compiler guards its own work with `MAX_SOURCE_JSON_DEPTH` 64 (a schema document nested deeper is `SCHEMA_LIMIT_EXCEEDED`), at most 32 reported problems (then `truncated`) and text cut at 128 bytes. (7) The depth limit of the validator can only fire when it is lower than the schema's own depth, because the validator never walks deeper than the schema; the byte pre-scan of §5.3 is the depth defence for a body. (8) `pattern` is an unanchored search that follows ECMA 262 with the `u` flag, as decided in D4 on 2026-12-29: `.` excludes `\n`, `\r`, U+2028 and U+2029; `\d`, `\w` and `\b` are ASCII; `\s` and `\S` match ECMA 262 exactly; only the ECMA-compatible subset is accepted and the rest is `SCHEMA_PATTERN_INVALID`; `PATTERN_UNICODE_CLASS` is raised only for `\p{..}` and `\P{..}`.
+
 ### 5.3 Caps
 
 One column per side. The compiler limit is the only limit for a schema; the importer never emits more than the compiler accepts.
@@ -272,14 +274,14 @@ One column per side. The compiler limit is the only limit for a schema; the impo
 | Serialized size of one schema | up to the compiler limit | 32 KiB |
 | Serialized size of all `spec.schemas` | up to the compiler limit | 1 MiB |
 | Schema nesting depth | up to the compiler limit | 16 |
-| `pattern` | n/a | 128 bytes each, 16 per schema, 128 per configuration; regex `size_limit` 64 KiB and `dfa_size_limit` 256 KiB; applied only to strings up to 8,192 bytes (a longer string under a `pattern` is a violation of `pattern`) |
+| `pattern` | n/a | 128 bytes each, 16 per schema, 128 per configuration; regex `size_limit` 256 KiB (raised from 64 KiB on 2026-12-29) and `dfa_size_limit` 256 KiB; applied only to strings up to 8,192 bytes (a longer string under a `pattern` is a violation of `pattern`) |
 | `enum` values | n/a | 64 |
 | Branches of `allOf`/`anyOf`/`oneOf` | n/a | 16 |
 | `properties` per object, `required` entries | n/a | 256, 128 |
 
 All new caps fit inside the existing file caps: 1 MiB of schemas leaves room in the 4 MiB configuration file and the 4 MiB console draft. The time cap is checked while walking the document, not by a signal. The byte and depth caps run **before** parsing: a pre-scan rejects depth beyond the cap, so no deep tree is built. Every cap produces a named code; none truncates silently except the report, which says it did.
 
-Regex memory: the lazy DFA cache of each pattern is bounded by `dfa_size_limit`, and caches exist per thread that matches. The worst case is the number of patterns in use times 256 KiB times the number of worker threads; the 128-pattern cap per configuration bounds it. Item L1 confirms the figures.
+Regex memory: each pattern holds a forward and a reverse program of at most `size_limit` (256 KiB) each, and the lazy DFA cache of each pattern is bounded by `dfa_size_limit`, with a forward and a reverse cache per thread that matches. The estimate for the worst case is the number of patterns in use times (2 x 256 KiB plus 2 x 256 KiB times the number of worker threads), which the 128-pattern cap per configuration bounds: 320 MiB for 4 threads (`limits::regex_memory_estimate` in `gateway-schema` returns it). It is an estimate of the compiled programs and the caches that the two configured limits bound, taken from the engine's documented limits and not measured; it is not a bound on total memory, and it leaves out the engine parts these limits do not cover (the one-pass DFA, the bounded backtracker's visited set, the PikeVM cache and the literal prefilters). Real patterns are far smaller. Sizes of the compiled program measured with the locked engine on 2026-12-29: the usual e-mail pattern 696 bytes, `^[\w-]{3,32}$` 4,712, `\w+\s\w+\s\w+` 2,040, `^\S+$` 2,292; `^.{1,100}$` fits (138,184 bytes) while `^.{1,255}$` (352,212 bytes) is refused as `SCHEMA_LIMIT_EXCEEDED` for being too large, and `N = 186` is the largest `^.{1,N}$` that fits, because `.` is rewritten to a class that excludes the four line terminators; `^[\p{L}\p{N}_-]{1,64}$` needs about 3 MiB and is refused. A refused pattern is safe: an imported operation then goes without validation, and `maxLength` bounds a length at no cost. Item L1 is answered by these measurements.
 
 ## 6. Configuration shape, checks and codes
 
@@ -483,7 +485,7 @@ All use the existing gateway error shape. The schema-violation response adds two
 | Body not complete within `read_timeout_ms` | 408 | `request_body_timeout` |
 | Route share or `buffer_bytes` exhausted | 503 | `validation_busy`, with `Retry-After: 1` |
 
-**Safe pointer.** `keyword` is one name from the closed subset list. `pointer` is an RFC 6901 pointer into the **request body**, built only from array indexes and from property names that the schema itself declares. A violation inside an undeclared property is reported at the parent object. For a failed combinator it is the node of the combinator (§5.2). For `required` it is the object; the missing name is not returned. The pointer is cut at 256 bytes. Values, messages from the body and schema locations are never sent. The same keyword and pointer go to the access log.
+**Safe pointer.** `keyword` is one name from the closed subset list, or `false`. `pointer` is an RFC 6901 pointer into the **request body**, built only from array indexes and from property names that the schema itself declares. A violation inside an undeclared property is reported at the parent object, with the keyword `additionalProperties`. For a failed combinator it is the node of the combinator (§5.2). For `required` it is the object; the missing name is not returned. The pointer is cut at 256 bytes, between two segments, so that it stays a valid pointer. A boolean `false` schema reports the keyword `false` (the one name of the closed list that is not a schema keyword) and the pointer of the instance node. (Decided while building E5a, 2026-12-29.) Values, messages from the body and schema locations are never sent. The same keyword and pointer go to the access log.
 
 ### 8.6 Observability
 
@@ -610,7 +612,7 @@ E5e   (optional) YAML input; managed one-click import                   after E5
 
 U2 and V1 (done) are the plan's prerequisites. V2/V7 (done) cover enforcement. The importer is in the data-plane binary for packaging reasons only (D6); no code path from `serve` reaches it.
 
-Every slice ends with the README of the component it touches, `docs/OPERATIONS.md` (a "Request validation" section and Known limitations), the plan boxes with evidence, the acceptance rows for FR-39 and NFR-12, and a whole-branch review.
+Every slice ends with the README of the component it touches, `docs/OPERATIONS.md` (a "Request validation" section and Known limitations; a slice that changes no operator-visible behaviour, such as E5a, leaves it untouched, because a sentence there would claim something that is not enforced), the plan boxes with evidence, the acceptance rows for FR-39 and NFR-12 (one line each, saying what the slice proves and what it does not), and a whole-branch review.
 
 ## 15. Out of scope
 
@@ -622,7 +624,7 @@ Risks:
 
 - Skipped templated operations lower the first-import coverage. The report says so on every such operation, and the flag exists.
 - Own validator bugs can accept bad input or reject good input. Mitigation: corpus, differential test, hostile generators, `bypass` and `optional` as operator escape hatches.
-- `regex` semantics differ from ECMA 262 (D4). Documented; the backend stays the authority.
+- `regex` and ECMA 262 differ (D4). The compiler accepts only the subset both read the same way and rewrites `.`, `\s`, `\d`, `\w` and `\b`; `\p{..}` uses the engine's Unicode tables and carries `PATTERN_UNICODE_CLASS`. The backend stays the authority.
 - Buffering whole bodies makes validated routes non-streaming. The 64 KiB cap bounds it; larger uploads are refused on those routes.
 - The 64 KiB limit lives in Pingora as a constant. An engine upgrade can change it; the pinned test and the post-read guard make that visible.
 - Self-contained schema entries duplicate shared components (§7). Bounded by the caps; may flag large specs.
@@ -636,8 +638,8 @@ To verify before coding:
 | P3 | Cost of running the validator inline on the request task at the default caps; whether a blocking pool is needed. | Event-loop stalls. |
 | P4 | HTTP/2 downstream: body presence by `is_body_empty()` with and without DATA frames; same cap and timeout behaviour. | Parity. |
 | L1 | `regex` crate: `size_limit` and `dfa_size_limit` semantics, the error for look-around, linear matching, and per-thread cache memory. | D4, §5.3. |
-| L2 | Public JSON Schema test suite: licence and the cases for supported keywords. | Corpus. |
-| L3 | The reference JSON Schema library as a dev-dependency: licence, advisories, and that it builds with HTTP and file resolving disabled. Its documentation lists `offline()`, a custom retriever and a regex engine choice; it states no depth or time budget. | D5. Not added to any `Cargo.toml` by this spec. |
+| L2 | Public JSON Schema test suite: licence and the cases for supported keywords. | Corpus. Answered in E5a (2026-12-29): MIT, files vendored unmodified at commit 5010d028b8ad1ae1cce4ee85e495730cd38f374a with the licence (`crates/gateway-schema/tests/corpus/suite/`). |
+| L3 | The reference JSON Schema library as a test oracle: licence, advisories, and that it builds with HTTP and file resolving disabled. Its documentation lists `offline()`, a custom retriever and a regex engine choice; it states no depth or time budget. | D5. Answered in E5a (2026-12-29): `jsonschema =0.68.0 (MIT) with `default-features = false`, in `tools/schema-oracle` (own workspace and `Cargo.lock`, so not in the gateway lock file or any binary); `cargo deny check advisories` reports no advisory for its lock file; CI runs it as the job `Schema oracle`. |
 | L4 | OpenAPI 3.0, 3.1 and 3.2 specification text: the exact patch ranges, `nullable`, exclusive bounds, `$ref` siblings and `jsonSchemaDialect` rules, and what 3.2 changes. | §5.1, D1. |
 | L5 | The existing duplicate-key scanner on a 2 MiB file and on request bodies (it is written for config). | Reuse. |
 
@@ -655,6 +657,7 @@ The owner accepted the decision of each option set in §4 and the points below o
 | Keyword subset and `format` | Core plus `allOf`, `anyOf`, `oneOf` and `pattern`; `format` reported, not enforced | D3 |
 | `discriminator`, `readOnly`, `writeOnly` | Annotations, reported | D3 |
 | `pattern` | Included, linear-time engine with the stated limits | D4 |
+| `pattern` dialect (2026-12-29) | ECMA 262 with the `u` flag: `.` and `\s`/`\S` as ECMA 262, `\d \w \b` ASCII, only the ECMA-compatible subset accepted, `size_limit` 256 KiB | D4, §5.2 (8), §5.3 |
 | Validation library | Own bounded validator; a third-party library only in tests | D5 |
 | Where import runs | `gatewayd import openapi`, run by the local console; not in the control plane | D6 |
 | Re-import | Add-only | D11 |
@@ -667,7 +670,7 @@ Config shape (D8), rejection status codes (D10), `explain --body-file` and the d
 
 **ADR-023 — OpenAPI and JSON Schema subset for draft import and request validation (accepted)**
 
-**Status:** accepted on 2026-12-28. Nothing is implemented yet.
+**Status:** accepted on 2026-12-28; item 5 completed by the owner on 2026-12-29. E5a (the `gateway-schema` crate) is implemented; nothing from E5b1 onwards is.
 
 **Context:** E5 (FR-39) needs an importer that turns an OpenAPI file into a configuration draft, and an opt-in check of request bodies in the data plane. Both read input the project does not control. The plan requires the supported subset to be pinned by an ADR before any code, with unsupported input rejected or flagged.
 
@@ -677,7 +680,7 @@ Config shape (D8), rejection status codes (D10), `explain --body-file` and the d
 2. The importer runs locally as `gatewayd import openapi`. It never follows a reference outside the file, never uses the network, and applies caps on bytes, depth, references, expanded nodes, time and report size. Its result is only a draft merged add-only into the current draft, with provenance, a report and a check by the Rust compiler. Examples, defaults and descriptions are not copied. Templated paths are not imported unless asked.
 3. JSON Schema subset v1 (§5.2): `type`, `enum`, `const`, `required`, `properties`, `additionalProperties`, `items`, size and range bounds, `pattern`, `allOf`, `anyOf`, `oneOf`, local `$defs`/`$ref` without cycles. `format`, `discriminator`, `readOnly`, `writeOnly` are reported and not enforced. Any other assertion keyword makes the schema unsupported. Assertions are never dropped silently.
 4. Validation is a pure, bounded validator owned by the project (crate `gateway-schema`) with a depth limit, a step budget and a time cap. A third-party JSON Schema library may be used only in tests.
-5. `pattern` uses a linear-time regex engine with size limits. Look-around and back-references are rejected.
+5. `pattern` uses a linear-time regex engine with size limits and follows ECMA 262 with the `u` flag (owner, 2026-12-29): the compiler accepts only the subset both engines read the same way and rewrites it (`.` excludes `\n`, `\r`, U+2028 and U+2029; `\d`, `\w` and `\b` are ASCII; `\s` and `\S` are the ECMA 262 set; `[\b]`, `\cX` and `\0` are supported). Look-around, back-references, inline flags and every other construct outside the subset are `SCHEMA_PATTERN_INVALID`.
 6. Validation is opt-in per route through `spec.schemas` and `routes[].request_validation`, compiled at `check` and prepare, run after authentication and rate limit. The body is read before the upstream is contacted and replayed by the proxy engine, so no byte reaches the upstream before it passes. Because the engine's replay buffer holds 64 KiB, validated bodies are capped at 64 KiB. Streams are rejected by default and bypassed only by explicit setting.
 7. Rejections use closed keyword names and pointers built only from declared names and array indexes: 422 for a schema violation, 400 for malformed input.
 

@@ -1,0 +1,94 @@
+[
+  {
+    "description": "allOf reports the combinator, never a branch",
+    "schema": { "allOf": [{ "type": "object" }, { "required": ["a"] }, { "maxProperties": 2 }] },
+    "tests": [
+      { "description": "all hold", "instance": { "a": 1 }, "expect": "valid" },
+      { "description": "the first fails", "instance": [], "expect": { "keyword": "allOf", "pointer": "" } },
+      { "description": "the second fails", "instance": { "b": 1 }, "expect": { "keyword": "allOf", "pointer": "" } },
+      { "description": "the third fails", "instance": { "a": 1, "b": 2, "c": 3 }, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "allOf below a property",
+    "schema": { "properties": { "x": { "allOf": [{ "type": "string" }, { "minLength": 3 }] } } },
+    "tests": [
+      { "description": "valid", "instance": { "x": "abc" }, "expect": "valid" },
+      { "description": "too short", "instance": { "x": "ab" }, "expect": { "keyword": "allOf", "pointer": "/x" } }
+    ]
+  },
+  {
+    "description": "anyOf needs one branch",
+    "schema": { "anyOf": [{ "type": "string" }, { "type": "integer", "minimum": 5 }] },
+    "tests": [
+      { "description": "first", "instance": "x", "expect": "valid" },
+      { "description": "second", "instance": 9, "expect": "valid" },
+      { "description": "none", "instance": 2, "expect": { "keyword": "anyOf", "pointer": "" } },
+      { "description": "none, other type", "instance": null, "expect": { "keyword": "anyOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "anyOf hides which branch was closest",
+    "schema": { "anyOf": [
+      { "properties": { "secret_field": { "type": "string" } }, "required": ["secret_field"] },
+      { "properties": { "other": { "type": "integer" } }, "required": ["other"] } ] },
+    "tests": [
+      { "description": "closest to the first", "instance": { "secret_field": 5 }, "expect": { "keyword": "anyOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "oneOf needs exactly one branch",
+    "schema": { "oneOf": [{ "type": "integer" }, { "type": "number", "minimum": 3 }] },
+    "tests": [
+      { "description": "only the first", "instance": 1, "expect": "valid" },
+      { "description": "only the second", "instance": 3.5, "expect": "valid" },
+      { "description": "both", "instance": 5, "expect": { "keyword": "oneOf", "pointer": "" } },
+      { "description": "neither", "instance": "x", "expect": { "keyword": "oneOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "allOf reports at the combinator even when a branch fails deeper",
+    "schema": { "allOf": [{ "properties": { "a": { "type": "string" } } }] },
+    "tests": [
+      { "description": "valid", "instance": { "a": "x" }, "expect": "valid" },
+      { "description": "the branch fails at a member", "instance": { "a": 1 }, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "oneOf reports at the combinator even when every branch fails deeper",
+    "schema": { "oneOf": [
+      { "properties": { "a": { "type": "string" } } },
+      { "properties": { "a": { "type": "boolean" } } } ] },
+    "tests": [
+      { "description": "a string matches the first branch only", "instance": { "a": "x" }, "expect": "valid" },
+      { "description": "both branches fail at a member", "instance": { "a": 1 }, "expect": { "keyword": "oneOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "anyOf holds when several branches match",
+    "schema": { "anyOf": [{ "type": "integer" }, { "minimum": 0 }] },
+    "tests": [
+      { "description": "both branches match", "instance": 5, "expect": "valid" },
+      { "description": "only the second matches", "instance": 0.5, "expect": "valid" },
+      { "description": "neither matches", "instance": -0.5, "expect": { "keyword": "anyOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "additionalProperties sees only its own schema's properties",
+    "schema": { "allOf": [
+      { "properties": { "a": true }, "additionalProperties": false },
+      { "properties": { "b": true } } ] },
+    "tests": [
+      { "description": "only a", "instance": { "a": 1 }, "expect": "valid" },
+      { "description": "a and b: b is additional for the first branch", "instance": { "a": 1, "b": 2 }, "expect": { "keyword": "allOf", "pointer": "" } }
+    ]
+  },
+  {
+    "description": "a combinator inside an undeclared member",
+    "schema": { "additionalProperties": { "anyOf": [{ "type": "string" }, { "type": "null" }] } },
+    "tests": [
+      { "description": "valid", "instance": { "k": "v", "j": null }, "expect": "valid" },
+      { "description": "invalid, reported at the object", "instance": { "k": 5 }, "expect": { "keyword": "additionalProperties", "pointer": "" } }
+    ]
+  }
+]

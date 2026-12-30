@@ -1,0 +1,59 @@
+[
+  {
+    "description": "pattern is an unanchored search",
+    "schema": { "pattern": "b+c" },
+    "tests": [
+      { "description": "inside", "instance": "abbbcd", "expect": "valid" },
+      { "description": "at the start", "instance": "bc", "expect": "valid" },
+      { "description": "no match", "instance": "ac", "expect": { "keyword": "pattern", "pointer": "" } },
+      { "description": "not a string", "instance": 12, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "anchored patterns",
+    "schema": { "properties": { "sku": { "pattern": "^[A-Z]{3}-[0-9]{4}$" } } },
+    "tests": [
+      { "description": "a match", "instance": { "sku": "ABC-1234" }, "expect": "valid" },
+      { "description": "lower case", "instance": { "sku": "abc-1234" }, "expect": { "keyword": "pattern", "pointer": "/sku" } },
+      { "description": "trailing text", "instance": { "sku": "ABC-1234x" }, "expect": { "keyword": "pattern", "pointer": "/sku" } },
+      { "description": "no sku", "instance": {}, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "alternation, groups and dot",
+    "schema": { "properties": { "a": { "pattern": "^(ab)+$" }, "b": { "pattern": "c|d" }, "c": { "pattern": "^.$" } } },
+    "tests": [
+      { "description": "all match", "instance": { "a": "abab", "b": "xdx", "c": "\u00e9" }, "expect": "valid" },
+      { "description": "a does not", "instance": { "a": "aba" }, "expect": { "keyword": "pattern", "pointer": "/a" } },
+      { "description": "b does not", "instance": { "b": "xyz" }, "expect": { "keyword": "pattern", "pointer": "/b" } },
+      { "description": "c has two characters", "instance": { "c": "\u00e9\u20ac" }, "expect": { "keyword": "pattern", "pointer": "/c" } },
+      { "description": "a dot is not a carriage return", "instance": { "c": "\r" }, "expect": { "keyword": "pattern", "pointer": "/c" } }
+    ]
+  },
+  {
+    "description": "an empty string and the empty pattern",
+    "schema": { "properties": { "a": { "pattern": "^$" }, "b": { "pattern": "" } } },
+    "tests": [
+      { "description": "empty", "instance": { "a": "", "b": "" }, "expect": "valid" },
+      { "description": "a not empty", "instance": { "a": "x" }, "expect": { "keyword": "pattern", "pointer": "/a" } },
+      { "description": "any string matches the empty pattern", "instance": { "b": "anything" }, "expect": "valid" }
+    ]
+  },
+  {
+    "description": "the usual e-mail and slug shapes, with the escapes written as ECMA 262 means them",
+    "schema": { "properties": {
+      "email": { "pattern": "^[\\w.+-]+@[\\w-]+\\.[\\w.-]+$" },
+      "slug": { "pattern": "^[\\w-]{3,32}$" },
+      "phone": { "pattern": "^(\\+\\d{1,3})?\\d{9,12}$" },
+      "word": { "pattern": "\\bfoo\\b" }
+    } },
+    "tests": [
+      { "description": "all match", "instance": { "email": "ada.lovelace+news@example.co.id", "slug": "order-42_x", "phone": "+6281234567890", "word": "a foo b" }, "expect": "valid" },
+      { "description": "no domain dot", "instance": { "email": "ada@example" }, "expect": { "keyword": "pattern", "pointer": "/email" } },
+      { "description": "slug too short", "instance": { "slug": "ab" }, "expect": { "keyword": "pattern", "pointer": "/slug" } },
+      { "description": "slug with a space", "instance": { "slug": "order 42" }, "expect": { "keyword": "pattern", "pointer": "/slug" } },
+      { "description": "phone with a dash", "instance": { "phone": "+62-812" }, "expect": { "keyword": "pattern", "pointer": "/phone" } },
+      { "description": "boundary missing", "instance": { "word": "afoo" }, "expect": { "keyword": "pattern", "pointer": "/word" } }
+    ]
+  }
+]
