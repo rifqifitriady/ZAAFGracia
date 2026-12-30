@@ -95,6 +95,13 @@ impl CallError {
 #[async_trait]
 pub trait Transport: Send + Sync + fmt::Debug {
     async fn introspect(&self, token: &str) -> Result<Vec<u8>, CallError>;
+
+    /// The value of the `Authorization` header this transport sends, for tests
+    /// that check which credential a generation was built with.
+    #[cfg(test)]
+    fn authorization_header(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// What a request learned about its token.
@@ -187,6 +194,12 @@ impl Client {
 
     pub fn policy_id(&self) -> &str {
         self.core.policy_id()
+    }
+
+    /// The credential header this client's transport sends.
+    #[cfg(test)]
+    pub(crate) fn authorization_header(&self) -> Option<Vec<u8>> {
+        self.transport.authorization_header()
     }
 
     fn flights(
@@ -347,20 +360,42 @@ impl Client {
     /// the token, the endpoint URL or a credential.
     fn unavailable(&self, reason: &'static str) {
         let mut last = self.last_event.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if last.is_some_and(|at| now.duration_since(at) < EVENT_INTERVAL) {
-            return;
+        if event_due(&mut last, Instant::now()) {
+            emit_unavailable(self.core.policy_id(), reason);
         }
-        *last = Some(now);
-        events::emit(
-            Level::Warn,
-            "introspection_unavailable",
-            json!({ "policy_id": self.core.policy_id(), "reason": reason }),
-        );
     }
 }
 
 const EVENT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Whether the event is due at `now`; when it is, `last` is moved to `now`.
+fn event_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < EVENT_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+fn emit_unavailable(policy_id: &str, reason: &'static str) {
+    events::emit(
+        Level::Warn,
+        "introspection_unavailable",
+        json!({ "policy_id": policy_id, "reason": reason }),
+    );
+}
+
+/// `introspection_unavailable` for a route whose policy has no bound client (a
+/// snapshot that was never given its secrets), at most once per 10 seconds for
+/// the process: a fault in the binding is not allowed to flood the event queue
+/// either.
+pub(crate) fn report_unbound(policy_id: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if event_due(&mut last, Instant::now()) {
+        emit_unavailable(policy_id, "unbound");
+    }
+}
 
 /// The clients of one generation, by policy id. Built after the generation was
 /// prepared, once the secrets are known.
@@ -385,6 +420,12 @@ impl IntrospectionSet {
         self.clients.get(core.policy_id())
     }
 
+    /// The client of the policy `id`.
+    #[cfg(test)]
+    pub(crate) fn client(&self, id: &str) -> Option<&Arc<Client>> {
+        self.clients.get(id)
+    }
+
     pub fn len(&self) -> usize {
         self.clients.len()
     }
@@ -404,6 +445,19 @@ mod tests {
     use tokio::sync::Notify;
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn the_unavailable_event_is_due_once_per_interval() {
+        let start = Instant::now();
+        let mut last = None;
+        assert!(event_due(&mut last, start));
+        assert!(!event_due(&mut last, start + Duration::from_secs(9)));
+        assert!(event_due(&mut last, start + EVENT_INTERVAL));
+        assert!(!event_due(
+            &mut last,
+            start + EVENT_INTERVAL + Duration::from_secs(1)
+        ));
+    }
 
     fn policy(extra: Value) -> IntrospectionPolicy {
         let mut base = json!({

@@ -991,6 +991,15 @@ async fn introspection_step(
         .introspection()
         .and_then(|set| set.for_route(snapshot.policies(), &route.policy_ids))
     else {
+        // Counted and reported like an endpoint that cannot answer, so a fault in the
+        // binding shows in the metrics and the event stream and not only in the access log.
+        telemetry.introspection(
+            core.policy_id(),
+            crate::introspection::outcome::UNAVAILABLE,
+            None,
+            0,
+        );
+        crate::introspection::report_unbound(core.policy_id());
         return Some(Bearer::Failed(
             gateway_policy::Rejection::IntrospectionUnavailable,
         ));
@@ -2832,7 +2841,14 @@ mod tests {
                 gateway_policy::Rejection::IntrospectionUnavailable
             ))
         );
-        assert!(seen.0.lock().unwrap().is_empty());
+        // Each refusal is counted as `unavailable`, so a binding fault is seen in the metrics.
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            [
+                ("idp".to_string(), "unavailable", false, 0),
+                ("idp".to_string(), "unavailable", false, 0)
+            ]
+        );
     }
 
     #[tokio::test]

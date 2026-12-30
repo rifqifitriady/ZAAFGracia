@@ -725,6 +725,85 @@ mod tests {
         assert_eq!(active.introspection().map(|set| set.len()), Some(1));
     }
 
+    fn idp_bundle_with(value: &[u8]) -> SecretBundle {
+        SecretBundle::from_entries(vec![secret("idp-client-secret", value.to_vec())]).unwrap()
+    }
+
+    /// The `Authorization` value the active generation's client for `idp` sends.
+    fn idp_credential(reloader: &Reloader) -> Vec<u8> {
+        reloader
+            .store
+            .load()
+            .introspection()
+            .and_then(|set| set.client("idp"))
+            .and_then(|client| client.authorization_header())
+            .expect("the active generation has a bound client for idp")
+    }
+
+    fn basic(secret: &[u8]) -> Vec<u8> {
+        let mut pair = b"gateway:".to_vec();
+        pair.extend_from_slice(secret);
+        format!("Basic {}", openssl::base64::encode_block(&pair)).into_bytes()
+    }
+
+    #[test]
+    fn a_reload_with_a_rotated_client_secret_builds_a_client_that_sends_the_new_secret() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let document = bytes(&introspection_doc(None));
+        let first = reloader.apply_snapshot(
+            Trigger::Managed,
+            &document,
+            &idp_bundle_with(b"the-first-client-secret"),
+        );
+        assert!(
+            matches!(first, ReloadOutcome::Applied { generation: 2, .. }),
+            "{first:?}"
+        );
+        assert_eq!(idp_credential(&reloader), basic(b"the-first-client-secret"));
+        let before = Arc::clone(reloader.store.load().introspection().unwrap());
+
+        // The same document, a bundle that differs only in the secret: a new generation with
+        // a new set of clients, never the old one carried over with the revoked secret.
+        let second = reloader.apply_snapshot(
+            Trigger::Managed,
+            &document,
+            &idp_bundle_with(b"the-rotated-client-secret"),
+        );
+        assert!(
+            matches!(second, ReloadOutcome::Applied { generation: 3, .. }),
+            "{second:?}"
+        );
+        assert!(!Arc::ptr_eq(
+            &before,
+            reloader.store.load().introspection().unwrap()
+        ));
+        assert_eq!(
+            idp_credential(&reloader),
+            basic(b"the-rotated-client-secret")
+        );
+
+        // A bundle without the secret refuses the reload; the rotated client keeps serving.
+        let third = reloader.apply_snapshot(Trigger::Managed, &document, &SecretBundle::empty());
+        match third {
+            ReloadOutcome::Invalid(problems) => assert_eq!(
+                problems
+                    .iter()
+                    .map(|p| (p.code, p.pointer.clone()))
+                    .collect::<Vec<_>>(),
+                [(
+                    gateway_config::SECRET_MISSING,
+                    "/spec/policies/0/client_auth/client_secret_ref".to_string()
+                )]
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reloader.active().generation, 3);
+        assert_eq!(
+            idp_credential(&reloader),
+            basic(b"the-rotated-client-secret")
+        );
+    }
+
     #[test]
     fn a_snapshot_whose_introspection_ca_file_cannot_be_used_is_refused_and_the_generation_stays() {
         let reloader = Reloader::new_managed(parts(), Box::new(compile));

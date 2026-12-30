@@ -239,27 +239,24 @@ impl Snapshot {
     /// file I/O: call it from the prepare or reload thread, never from the
     /// request path. Errors carry `TLS_UNAVAILABLE`, `TLS_INVALID`,
     /// `SECRET_MISSING` or `INVALID_VALUE` with the pointer of the policy
-    /// field. Calling it again does nothing.
+    /// field.
+    ///
+    /// A snapshot is bound once, before it is published. Calling this again on a
+    /// bound snapshot changes nothing (the first clients stay) and is a
+    /// programming error that a debug build stops: a new secret needs a new
+    /// snapshot, never a second bind of a published one.
     pub fn bind_introspection(&self, secrets: &SecretBundle) -> Result<(), Problem> {
+        debug_assert!(
+            self.introspection.get().is_none(),
+            "an introspection set is bound once: a new secret needs a new snapshot"
+        );
         if self.introspection.get().is_some() {
             return Ok(());
         }
         let mut clients = Vec::new();
         for core in self.policies.introspections() {
-            let Some((i, policy)) = self
-                .config
-                .native
-                .spec
-                .policies
-                .iter()
-                .enumerate()
-                .find_map(|(i, p)| match p {
-                    Policy::Introspection(p) if p.id == core.policy_id() => Some((i, p)),
-                    _ => None,
-                })
-            else {
-                continue;
-            };
+            let (i, policy) =
+                native_introspection(&self.config.native.spec.policies, core.policy_id())?;
             let pointer = format!("/spec/policies/{i}");
             let url = parse_jwks_url(&policy.endpoint).ok_or_else(|| {
                 Problem::new(
@@ -524,6 +521,30 @@ impl SnapshotStore {
     }
 }
 
+/// The document entry (index and policy) of the introspection policy `id`. A
+/// policy the compiled set holds always has one; if that ever stops being true
+/// the bind fails, so a reload is refused with a pointer and never published
+/// with a route that answers 503 to every request.
+fn native_introspection<'a>(
+    policies: &'a [Policy],
+    id: &str,
+) -> Result<(usize, &'a gateway_config::IntrospectionPolicy), Problem> {
+    policies
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| match p {
+            Policy::Introspection(p) if p.id == id => Some((i, p)),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Problem::new(
+                gateway_config::codes::INVALID_VALUE,
+                "/spec/policies",
+                "an introspection policy of the compiled set has no entry in the document",
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +640,18 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "bound once")]
+    fn binding_a_bound_snapshot_again_is_stopped_in_a_debug_build() {
+        let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
+        snapshot
+            .bind_introspection(&bundle(b"s3cret-value"))
+            .unwrap();
+        let _ = snapshot.bind_introspection(&bundle(b"another-secret"));
+    }
+
+    #[cfg(not(debug_assertions))]
     #[test]
     fn binding_twice_keeps_the_first_clients() {
         let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
@@ -629,6 +662,22 @@ mod tests {
         // The second bundle lacks the secret: it is not even looked at.
         snapshot.bind_introspection(&SecretBundle::empty()).unwrap();
         assert_eq!(Arc::as_ptr(snapshot.introspection().unwrap()), first);
+    }
+
+    #[test]
+    fn a_compiled_policy_without_a_document_entry_refuses_the_bind() {
+        // The compiled set and the document agree today; if they ever stop agreeing the
+        // bind must fail, never skip the policy and leave its route answering 503.
+        let error = native_introspection(&[], "idp").unwrap_err();
+        assert_eq!(
+            (error.code, error.pointer.as_str()),
+            (gateway_config::codes::INVALID_VALUE, "/spec/policies")
+        );
+        let snapshot = Snapshot::prepare(config(json!({})), 1).unwrap();
+        let (i, policy) =
+            native_introspection(&snapshot.config().native.spec.policies, "idp").unwrap();
+        assert_eq!((i, policy.id.as_str()), (0, "idp"));
+        assert!(native_introspection(&snapshot.config().native.spec.policies, "other").is_err());
     }
 
     #[test]

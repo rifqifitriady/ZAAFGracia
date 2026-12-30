@@ -207,6 +207,11 @@ impl Transport for HttpsTransport {
         }
         Err(last)
     }
+
+    #[cfg(test)]
+    fn authorization_header(&self) -> Option<Vec<u8>> {
+        Some(self.authorization.expose().to_vec())
+    }
 }
 
 /// `application/json`, with or without parameters, any case.
