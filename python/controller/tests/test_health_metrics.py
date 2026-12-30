@@ -72,9 +72,17 @@ def test_the_series_cap_drops_new_series_and_counts_them() -> None:
 
 def test_the_controller_families_are_present_from_the_start() -> None:
     text = ControllerMetrics("0.1.0").render()
-    assert 'gateway_controller_info{version="0.1.0"} 1' in text
+    assert 'gateway_controller_info{version="0.1.0",gatewayd_version="unknown"} 1' in text  # until the check program answers
     for name in ("leader", "queue_depth", "queue_retries_total", "queue_dropped_total", "relists_total", "watch_restarts_total"):
         assert f"# TYPE gateway_controller_{name} " in text
+
+
+def test_the_info_metric_keeps_one_series_when_the_check_program_version_changes() -> None:
+    metrics = ControllerMetrics("0.1.0")
+    metrics.set_gatewayd_version("0.2.0")
+    metrics.set_gatewayd_version("0.2.1")
+    info = [line for line in metrics.render().splitlines() if line.startswith("gateway_controller_info{")]
+    assert info == ['gateway_controller_info{version="0.1.0",gatewayd_version="0.2.1"} 1']
 
 
 async def fetch(port: int, request: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -159,5 +167,27 @@ def test_counters_keep_full_precision_above_a_million() -> None:
 
 
 def test_the_reason_list_is_closed() -> None:
-    assert "class_claimed" not in health.REASONS  # K1c
+    for reason in ("class_claimed", "ledger_unavailable", "validator_unavailable"):
+        assert reason in health.REASONS
     assert len(set(health.REASONS)) == len(health.REASONS)
+
+
+def test_the_controller_families_exist_and_200_sets_stay_under_the_series_cap() -> None:
+    metrics = ControllerMetrics("0.1.0")
+    text = metrics.render()
+    for name in ("source_healthy", "ledger_cas_conflicts_total", "ledger_behind_nodes_total", "secret_reads_total", "streams_open", "streams_refused_total",
+                 "apply_results_total", "status_writes_total", "ownership_conflicts_total", "node_superseded_total", "snapshots_installed_total", "tls_secrets_loaded"):
+        assert f"# TYPE gateway_controller_{name} " in text
+    for number in range(200):  # the per-set gauges are the only open-ended labels
+        metrics.set_generation.set(number, set=f"team-{number}/gw")
+        metrics.set_ready_nodes.set(1, set=f"team-{number}/gw")
+    for reason in ("not_leading", "lease_stale", "informers_not_synced", "crd_missing", "api_unreachable", "ledger_unavailable", "validator_unavailable", "informer_overflow", "config_invalid"):
+        metrics.source_unhealthy_reason.set(1, reason=reason)
+    for status in ("ack", "nack"):
+        for code in ("none", "RESTART_REQUIRED", "RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "EPOCH_STALE", "GENERATION_STALE", "GENERATION_CONFLICT", "SOURCE_CHANGED",
+                     "SOURCE_KIND_MISMATCH", "CAPABILITY_MISSING", "SECRET_INVALID", "TLS_INVALID", "ENVELOPE_INVALID", "INVALID_VALUE", "SCHEMA_VIOLATION", "free text"):
+            metrics.apply_results.inc(status=status, code=code)
+    metrics.render()
+    assert metrics.registry.series_count() < MAX_SERIES
+    assert metrics.registry.series_dropped == 0
+    assert 'code="free text"' not in metrics.render()

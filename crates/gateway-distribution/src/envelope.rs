@@ -9,11 +9,15 @@ use gateway_config::{
 };
 
 use crate::proto;
+use crate::source::SourceKind;
 
 pub const PAYLOAD_FORMAT: &str = "gateway.example.org/v1alpha1+json";
 pub const MAX_PAYLOAD_BYTES: usize = 4_194_304;
 
 pub const ENVELOPE_INVALID: &str = "ENVELOPE_INVALID";
+/// The snapshot comes from another kind of source than the node is
+/// configured for (`source` in the bootstrap).
+pub const SOURCE_KIND_MISMATCH: &str = "SOURCE_KIND_MISMATCH";
 pub const PAYLOAD_FORMAT_UNSUPPORTED: &str = "PAYLOAD_FORMAT_UNSUPPORTED";
 pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
 pub const PAYLOAD_DIGEST_MISMATCH: &str = "PAYLOAD_DIGEST_MISMATCH";
@@ -178,16 +182,26 @@ fn semver(text: &str) -> Option<(u64, u64, u64)> {
     Some((num(a)?, num(b)?, num(c)?))
 }
 
-fn fail(code: &str, pointer: &str, message: &str) -> Vec<ApplyFailure> {
+fn fail(code: &str, pointer: &str, message: impl Into<String>) -> Vec<ApplyFailure> {
     vec![ApplyFailure::new(code, pointer, message)]
 }
 
-/// Checks the envelope of `snapshot` for a node running `runtime_version`.
-/// The first failing check decides the NACK. `secrets` is checked first; the
-/// values are moved into wiped-on-drop `Secret`s and never logged.
+/// `verify_for` a node whose source is the control plane.
 pub fn verify(
     snapshot: proto::Snapshot,
     runtime_version: &str,
+) -> Result<VerifiedSnapshot, Vec<ApplyFailure>> {
+    verify_for(snapshot, runtime_version, SourceKind::ControlPlane)
+}
+
+/// Checks the envelope of `snapshot` for a node running `runtime_version`
+/// that takes its configuration from `source`. The first failing check
+/// decides the NACK. `secrets` is checked first; the values are moved into
+/// wiped-on-drop `Secret`s and never logged.
+pub fn verify_for(
+    snapshot: proto::Snapshot,
+    runtime_version: &str,
+    source: SourceKind,
 ) -> Result<VerifiedSnapshot, Vec<ApplyFailure>> {
     let mut secrets = snapshot.secrets;
     let bundle = match check_secrets(&mut secrets, &snapshot.secrets_sha256) {
@@ -228,11 +242,21 @@ pub fn verify(
             "the revision is missing",
         ));
     };
-    if revision.source_id != format!("control-plane:{set_id}") {
+    if !source.owns(&revision.source_id) {
+        return Err(fail(
+            SOURCE_KIND_MISMATCH,
+            "/revision/source_id",
+            format!(
+                "this node takes its configuration from the {} source only",
+                source.as_str()
+            ),
+        ));
+    }
+    if revision.source_id != source.source_id(&set_id) {
         return Err(fail(
             ENVELOPE_INVALID,
             "/revision/source_id",
-            "source_id must be control-plane:<deployment_set_id>",
+            format!("source_id must be {}:<deployment_set_id>", source.as_str()),
         ));
     }
     let Some(epoch) = parse_epoch(&revision.epoch) else {
@@ -816,6 +840,59 @@ pub(crate) mod tests {
                 ),
                 "generation {generation}"
             );
+        }
+    }
+
+    fn kubernetes_snapshot(epoch: u64, generation: u64) -> proto::Snapshot {
+        let mut s = snapshot(epoch, generation, b"{}");
+        s.revision.as_mut().unwrap().source_id = format!("kubernetes:{SET}");
+        s
+    }
+
+    #[test]
+    fn a_node_accepts_only_snapshots_of_its_own_source_kind() {
+        let own = verify_for(kubernetes_snapshot(1, 1), "0.2.0", SourceKind::Kubernetes).unwrap();
+        assert_eq!(own.revision.source_id, format!("kubernetes:{SET}"));
+        assert!(verify_for(snapshot(1, 1, b"{}"), "0.2.0", SourceKind::ControlPlane).is_ok());
+        // `verify` is the control-plane form.
+        assert_eq!(code(kubernetes_snapshot(1, 1)), SOURCE_KIND_MISMATCH);
+        let errors =
+            verify_for(snapshot(1, 1, b"{}"), "0.2.0", SourceKind::Kubernetes).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            (errors[0].code.as_str(), errors[0].pointer.as_str()),
+            (SOURCE_KIND_MISMATCH, "/revision/source_id")
+        );
+        assert!(!errors[0].message.contains(SET), "no id in the message");
+    }
+
+    #[test]
+    fn a_source_id_that_names_no_known_prefix_is_a_mismatch_and_a_wrong_set_is_invalid() {
+        for text in ["standalone:x", "x", ""] {
+            let mut s = kubernetes_snapshot(1, 1);
+            s.revision.as_mut().unwrap().source_id = text.into();
+            let errors = verify_for(s, "0.2.0", SourceKind::Kubernetes).unwrap_err();
+            assert_eq!(errors[0].code, SOURCE_KIND_MISMATCH, "{text:?}");
+        }
+        let mut s = kubernetes_snapshot(1, 1);
+        s.revision.as_mut().unwrap().source_id = "kubernetes:other".into();
+        let errors = verify_for(s, "0.2.0", SourceKind::Kubernetes).unwrap_err();
+        assert_eq!(errors[0].code, ENVELOPE_INVALID);
+        assert_eq!(
+            errors[0].message,
+            "source_id must be kubernetes:<deployment_set_id>"
+        );
+    }
+
+    /// The Kubernetes controller sends 30 to 3600 seconds; only the control
+    /// plane keeps a floor of 1800, and that floor is its own, not the node's.
+    #[test]
+    fn a_short_staleness_limit_is_accepted_by_the_node() {
+        for seconds in [1, 30, 3600] {
+            let mut s = kubernetes_snapshot(1, 1);
+            s.max_stale_seconds = seconds;
+            let verified = verify_for(s, "0.2.0", SourceKind::Kubernetes).unwrap();
+            assert_eq!(verified.max_stale_seconds, seconds);
         }
     }
 

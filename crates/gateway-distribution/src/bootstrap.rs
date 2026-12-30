@@ -14,6 +14,7 @@ use gateway_config::Problem;
 use serde_json::{Map, Value};
 
 use crate::paths::{AllowedRoot, normalize};
+use crate::source::SourceKind;
 
 pub const BOOTSTRAP_INVALID: &str = "BOOTSTRAP_INVALID";
 /// Same code `gatewayd` uses for an unreadable configuration file.
@@ -28,7 +29,7 @@ pub const MAX_STARTUP_WAIT_SECONDS: u64 = 120;
 pub const MAX_ALLOWED_ROOTS: usize = 16;
 
 /// Top-level keys and the keys of each section, exactly as the schema lists them.
-pub const TOP_KEYS: [&str; 9] = [
+pub const TOP_KEYS: [&str; 10] = [
     "apiVersion",
     "kind",
     "control_plane",
@@ -38,6 +39,7 @@ pub const TOP_KEYS: [&str; 9] = [
     "cache",
     "files",
     "health",
+    "source",
 ];
 pub const REQUIRED_KEYS: [&str; 6] = [
     "apiVersion",
@@ -88,6 +90,9 @@ pub struct Bootstrap {
     pub allowed_roots: Vec<AllowedRoot>,
     /// The plain-HTTP readiness endpoint; `None`: not served.
     pub health_address: Option<SocketAddr>,
+    /// Who may publish to this node: `control-plane` (default) or
+    /// `kubernetes`.
+    pub source: SourceKind,
 }
 
 impl Bootstrap {
@@ -289,6 +294,10 @@ fn parse_inner(bytes: &[u8], path: PathBuf) -> Result<(Bootstrap, bool), Vec<Pro
         .and_then(|v| object(v, "/health", &HEALTH_KEYS, &HEALTH_KEYS, &mut problems))
         .and_then(|h| h.get("address"))
         .and_then(|v| socket_address(v, "/health/address", &mut problems));
+    let source = top
+        .get("source")
+        .map(|v| source_kind(v, &mut problems))
+        .unwrap_or_default();
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -320,9 +329,24 @@ fn parse_inner(bytes: &[u8], path: PathBuf) -> Result<(Bootstrap, bool), Vec<Pro
             cache,
             allowed_roots,
             health_address,
+            source,
         },
         explicit,
     ))
+}
+
+/// `control-plane` or `kubernetes`.
+fn source_kind(value: &Value, problems: &mut Vec<Problem>) -> SourceKind {
+    match value.as_str().and_then(SourceKind::parse) {
+        Some(kind) => kind,
+        None => {
+            problems.push(invalid(
+                "/source",
+                "must be \"control-plane\" or \"kubernetes\"",
+            ));
+            SourceKind::default()
+        }
+    }
 }
 
 fn default_cache() -> CacheSettings {
@@ -863,6 +887,24 @@ mod tests {
             }]
         );
         assert_eq!(bootstrap.health_address, None);
+    }
+
+    #[test]
+    fn the_source_defaults_to_the_control_plane_and_names_the_kubernetes_source() {
+        assert_eq!(parse_doc(&doc()).unwrap().source, SourceKind::ControlPlane);
+        for (text, kind) in [
+            ("control-plane", SourceKind::ControlPlane),
+            ("kubernetes", SourceKind::Kubernetes),
+        ] {
+            let mut d = doc();
+            d["source"] = json!(text);
+            assert_eq!(parse_doc(&d).unwrap().source, kind, "{text}");
+        }
+        for bad in [json!("Kubernetes"), json!(""), json!(1), json!(null)] {
+            let mut d = doc();
+            d["source"] = bad;
+            assert_eq!(pointers(&d), ["/source"]);
+        }
     }
 
     #[test]

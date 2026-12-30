@@ -193,10 +193,26 @@ pub fn telemetry_warnings(config: &CompiledConfig) -> Vec<Problem> {
     }
 }
 
-/// Everything else: TLS on plain listeners, unbound policies and plugins.
+/// Warning code: the route table is empty, so every request is answered 404.
+pub const NO_ROUTES: &str = "NO_ROUTES";
+
+/// The warning for an empty route table; `gatewayd check` prints the same one.
+pub fn no_routes_warning() -> Problem {
+    Problem::new(
+        NO_ROUTES,
+        "/spec/routes",
+        "no route is configured, so every request is answered 404 until routes are attached",
+    )
+}
+
+/// Everything else: an empty route table, TLS on plain listeners, unbound
+/// policies and plugins.
 fn other_warnings(config: &CompiledConfig) -> Vec<Problem> {
     let spec = &config.native.spec;
     let mut warnings = Vec::new();
+    if spec.routes.is_empty() {
+        warnings.push(no_routes_warning());
+    }
     for (i, l) in spec.listeners.iter().enumerate() {
         if l.protocol == ListenerProtocol::Http && l.tls.is_some() {
             warnings.push(Problem::new(

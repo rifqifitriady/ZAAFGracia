@@ -82,6 +82,11 @@
       },
       "required": ["address"],
       "additionalProperties": false
+    },
+    "source": {
+      "enum": ["control-plane", "kubernetes"],
+      "default": "control-plane",
+      "description": "Who may publish to this node. A node accepts only snapshots whose revision.source_id is <this value>:<set id> (the part before the first colon must equal this value), on the stream and from its disk cache. On the stream a snapshot of another source kind is NACKed SOURCE_KIND_MISMATCH; a disk cache of another source kind is not loaded (cache.last_load.reason source), and nothing is NACKed. It is fixed for the life of the process. Use kubernetes for a node behind the Kubernetes controller."
     }
   },
   "required": ["apiVersion", "kind", "control_plane", "identity", "admin", "telemetry"],

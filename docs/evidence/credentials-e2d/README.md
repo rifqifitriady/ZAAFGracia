@@ -23,7 +23,7 @@ What was run for the static part of this slice (listener `client_auth`, policy `
 
 | Kind | Names |
 |---|---|
-| Capabilities | `client_auth`, `client_cert` (listed by standalone and managed nodes alike: 24 names, 25 on a managed node) |
+| Capabilities | `client_auth`, `client_cert` (listed by standalone and managed nodes alike: 24 names, 26 on a managed node, which also lists `secret_bundle` and `kubernetes_source`) |
 | Configuration | `listeners[].client_auth` (`mode`, `ca_file`, `ca_ref`, `max_chain_depth`), policy kind `client_cert` (`mappings`, `revoked`, `allow_any_authenticated`, `identity`) |
 | `auth_reason` and `reason` values | `untrusted`, and for client certificates `unmapped`, `ambiguous`, `expired`, `revoked`, `malformed` (`missing` already existed) |
 | Metric | `gatewayd_listener_client_ca_not_after_seconds{listener}` |

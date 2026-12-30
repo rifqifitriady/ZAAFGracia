@@ -26,6 +26,7 @@ from gateway_control.store.secrets import Pin, SealedPin
 
 from gateway_distributor import server as server_module
 from gateway_distributor.identity import REQUIRED_TLS_VERSION, peer_identity
+from gateway_distributor.interfaces import AlwaysServing
 
 Start = Callable[..., RunningDistributor]
 Connect = Callable[..., FakeNode]
@@ -340,7 +341,7 @@ def test_the_hold_is_written_after_the_failure_is_handled_so_no_opened_value_sta
         for secret_id in ("edge-cert", "edge-key")
     )
     snapshot = SetSnapshot(uuid4(), 1, 1, b"\x00" * 32, b"{}", (), None, pins)
-    d = SimpleNamespace(secrets=SimpleNamespace(open_value=open_value), status=SimpleNamespace(held=write_hold))
+    d = SimpleNamespace(gate=AlwaysServing(), secrets=SimpleNamespace(open_value=open_value), status=SimpleNamespace(held=write_hold))
     session = SimpleNamespace(node_id="edge-1", set_id=snapshot.set_id, held=None)
     assert asyncio.run(server_module._send(d, session, snapshot, None)) is None  # type: ignore[arg-type]
     assert handled == [None]

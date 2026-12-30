@@ -15,8 +15,8 @@ from collections.abc import Awaitable, Callable
 READ_TIMEOUT_SECONDS = 5.0
 MAX_HEAD_BYTES = 8192
 MAX_CONNECTIONS = 64  # a probe is one short request; more than this at once is not a kubelet
-# The closed list of readiness reasons K1b can report. `crd_missing` carries the resource, as in
-# `crd_missing:gateways`. K1c adds `class_claimed`, `ledger_unavailable` and `validator_unavailable`.
+# The closed list of readiness reasons. `crd_missing` carries the resource, as in
+# `crd_missing:gateways`. The list also holds `class_claimed`, `ledger_unavailable` and `validator_unavailable`.
 REASONS = (
     "api_unreachable",
     "crd_missing",
@@ -26,6 +26,9 @@ REASONS = (
     "lease_missing",
     "informer_overflow",
     "informers_not_synced",
+    "class_claimed",
+    "ledger_unavailable",
+    "validator_unavailable",
     "config_invalid",
     "internal_error",
 )

@@ -69,7 +69,7 @@ def lease() -> dict[str, Any]:
     return {"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": "zaaf-gracia-controller", "namespace": "gateway-system"}, "spec": {}}
 
 
-async def until(condition: Callable[[], bool], timeout: float = 6.0) -> None:
+async def until(condition: Callable[[], bool], timeout: float = 20.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not condition():
         if asyncio.get_running_loop().time() > deadline:

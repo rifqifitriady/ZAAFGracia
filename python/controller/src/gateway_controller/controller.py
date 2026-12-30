@@ -1,9 +1,11 @@
 """Wiring: informers, the work queue, leader election, health and metrics (K1 design sections 5, 8, 9, 15).
 
-K1b ends here. Every replica runs the informers, so a new leader starts from warm stores. Only the
-leader runs workers and the resync. The handler a worker calls is a `Reconciler`; K1b ships one that
-only observes (it records that a key was taken), and K1c replaces it with the real reconcile loop and
-adds the distributor, ledger and status writer to the leader scope.
+Every replica runs the informers, so a new leader starts from warm stores. Only the leader runs workers
+and the resync. The handler a worker calls is a `Reconciler`; without a `service` the controller only
+observes (it records that a key was taken). With one (`gateway_controller.service.Service`, built by
+`main` when the configuration has a `distributor`) the reconcile loop, the distributor, the ledger and the
+status writer join the leader scope through four hooks: `open` and `close` around the whole run, `started`
+and `stopped` around each term of leadership.
 
 Two rules live here. The own-class Gateway cap is shared between the watched namespaces by
 `fair_shares`: every namespace is guaranteed an equal share, and what a namespace does not use can be
@@ -29,6 +31,7 @@ from gateway_controller.logs import log
 from gateway_controller.metrics import ControllerMetrics
 from gateway_controller.queue import Key as QueueKey
 from gateway_controller.queue import WorkQueue, resync_loop, run_worker
+from gateway_controller.reconcile import Retry
 from gateway_controller.settings import Settings
 from gateway_controller.trim import class_trim, gateway_trim, pod_trim
 from gateway_controller.watch import DEFAULT_TIMINGS, Informer, Timings
@@ -38,13 +41,13 @@ RELEASE_TIMEOUT_SECONDS = 10.0
 SYNC_POLL_SECONDS = 0.05
 RELIST_CONCURRENCY = 1  # informers that may read a list at the same time: the memory of a relist is held once, not once per namespace
 READY_RELIST_GRACE_SECONDS = 15.0  # an informer that was synced and is relisting stays ready this long (design 11.3: a quick relist does not flip it)
-DEFAULT_MAX_PODS = 2000  # per data-plane namespace (design 9.3); K1c reads it from the sets it will have
+DEFAULT_MAX_PODS = 2000  # per data-plane namespace (design 9.3); the sets set the real number
 
 
 @dataclass(frozen=True)
 class PodWatch:
-    """One data-plane namespace to watch and the equality selector of its pods. K1b has no config key for
-    this: the process starts none, and K1c derives them from the sets. Tests and K1c pass them in."""
+    """One data-plane namespace to watch and the equality selector of its pods. The config file has no key
+    for these; the service derives them from the sets, and tests pass them in."""
 
     namespace: str
     label_selector: str
@@ -71,9 +74,27 @@ class Reconciler(Protocol):
     async def __call__(self, key: QueueKey) -> None: ...
 
 
+class LeaderService(Protocol):
+    """What the controller asks of the service (see `service.py`)."""
+
+    async def open(self) -> None:
+        """Before anything runs: the distributor starts listening (every replica; a standby refuses nodes)."""
+
+    async def started(self) -> None:
+        """This replica became the leader: runs before any key is queued."""
+
+    async def stopped(self) -> None:
+        """This replica stopped leading (the Lease was lost or released): runs before the workers are cancelled."""
+
+    async def close(self) -> None:
+        """The process is stopping: the streams are closed and flushed before the Lease is released."""
+
+    async def readiness_reasons(self) -> list[str]: ...
+
+
 @dataclass
 class ObserveOnly:
-    """The K1b handler: records the keys it was given. K1c replaces it with the reconcile of 9.5."""
+    """The observer handler: records the keys it was given. The service replaces it with the reconcile of 9.5."""
 
     seen: list[QueueKey] = field(default_factory=list)
 
@@ -116,10 +137,12 @@ class Controller:
         pod_watches: Sequence[PodWatch] = (),
         max_pods: int = DEFAULT_MAX_PODS,
         relist_concurrency: int = RELIST_CONCURRENCY,
+        service: LeaderService | None = None,
     ) -> None:
         self.settings = settings
         self.api = api
         self.reconciler: Reconciler = reconciler or ObserveOnly()
+        self.service = service
         self.metrics = ControllerMetrics(__version__)
         limits = settings.limits
         # Every key the informers can report, twice (a key of a deleted object waits to be processed): the
@@ -219,7 +242,7 @@ class Controller:
     def all_keys(self) -> list[QueueKey]:
         keys: list[QueueKey] = [("GatewayClass", "", name) for _, name in self.classes.store.keys()]
         keys += [("Gateway", ns, name) for informer in self.gateways for ns, name in informer.store.keys()]
-        keys += [("Gateway", ns, name) for informer in self.gateways for ns, name in informer.store.overflow]  # K1c reports `LimitExceeded` on these
+        keys += [("Gateway", ns, name) for informer in self.gateways for ns, name in informer.store.overflow]  # the reconcile reports `limit exceeded` on these
         keys += [("Pod", ns, name) for informer in self.pods for ns, name in informer.store.keys()]
         return keys
 
@@ -239,6 +262,8 @@ class Controller:
             reasons.add("lease_missing")
         elif self.elector.failure == "api_unreachable":
             reasons.add("api_unreachable")
+        if self.service is not None:
+            reasons.update(await self.service.readiness_reasons())
         return sorted(reasons)
 
     def render_metrics(self) -> str:
@@ -254,6 +279,8 @@ class Controller:
     # -- leader scope ----------------------------------------------------------------------------
 
     async def _started_leading(self) -> None:
+        if self.service is not None:
+            await self.service.started()  # the ledger is read before the first key is queued
         self._leading = True
         for key in self.all_keys():
             self.queue.add(key)
@@ -267,8 +294,12 @@ class Controller:
         self._leading = False  # first: nothing is queued from here on
         tasks, self._leader_tasks = self._leader_tasks, []
         try:
-            for task in tasks:
-                task.cancel()
+            try:
+                if self.service is not None:
+                    await self.service.stopped()  # streams are closed and queued snapshots dropped before anything else
+            finally:
+                for task in tasks:
+                    task.cancel()
             for task in tasks:
                 try:
                     await task
@@ -289,7 +320,8 @@ class Controller:
         log("reconcile", kind=key[0], namespace=key[1], name=key[2], result="ok", duration_ms=int(elapsed * 1000))
 
     def _reconcile_failed(self, key: QueueKey, error: BaseException) -> None:
-        self.metrics.reconcile_errors.inc(reason="exception")
+        if not (isinstance(error, Retry) and error.counted):  # a retry the reconciler counted under its own reason is not an exception too
+            self.metrics.reconcile_errors.inc(reason="exception")
         log("reconcile", level="error", kind=key[0], namespace=key[1], name=key[2], result="error", reason=type(error).__name__)
 
     # -- process ---------------------------------------------------------------------------------
@@ -323,11 +355,24 @@ class Controller:
         assert self._health is not None
         return int(self._health.sockets[0].getsockname()[1])
 
+    async def _abandon(self) -> None:
+        """Closes the health server and the API client."""
+        if self._health is not None:
+            self._health.close()
+            await self._health.wait_closed()
+        await self.api.aclose()
+
     async def run(self, stop: asyncio.Event) -> None:
         """Runs until `stop` is set, then shuts down: leader work stops, the Lease is released, the
         informers and the health server end."""
         if self._health is None:
             await self.start_health()
+        if self.service is not None:
+            try:
+                await self.service.open()
+            except BaseException:
+                await self._abandon()  # nothing runs yet: close what was opened and let the error end the process
+                raise
         log("controller_started", version=__version__, installation=self.settings.installation)
         tasks = [self._supervised(asyncio.create_task(self.classes.run()), "informer-gatewayclasses")]
         tasks += [self._supervised(asyncio.create_task(self._run_gateways(i)), f"informer-gateways-{i.resource.namespace}") for i in self.gateways]
@@ -343,6 +388,8 @@ class Controller:
             elector_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await elector_task
+            if self.service is not None:
+                await self.service.close()  # streams end with `shutting_down` while the Lease is still held
             try:
                 await asyncio.wait_for(self.elector.release(), RELEASE_TIMEOUT_SECONDS)
             except TimeoutError:
@@ -353,10 +400,7 @@ class Controller:
             for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-            if self._health is not None:
-                self._health.close()
-                await self._health.wait_closed()
-            await self.api.aclose()
+            await self._abandon()
             log("controller_stopped")
         if self.died is not None:
             raise TaskDied(self.died)

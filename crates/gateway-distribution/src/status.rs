@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::cache::{CacheLoad, LoadResult};
 use crate::envelope::{ApplyFailure, RevisionKey};
+use crate::source::SourceKind;
 use crate::staleness::Staleness;
 
 /// Where the serving revision came from at startup.
@@ -69,6 +70,8 @@ struct Inner {
     /// has not confirmed it yet.
     from_cache: bool,
     source: Option<Source>,
+    /// Which source this node takes its configuration from.
+    source_kind: SourceKind,
     /// `(generation, stored_at_ms)` of `snapshot.v1` as last written or loaded.
     stored: Option<(u64, i64)>,
     last_write_at_ms: Option<i64>,
@@ -103,6 +106,11 @@ impl ManagedStatus {
             cache_writes_ok: AtomicU64::new(0),
             cache_writes_error: AtomicU64::new(0),
         }
+    }
+
+    /// The source kind the bootstrap names, once at startup.
+    pub fn set_source_kind(&self, kind: SourceKind) {
+        self.lock().source_kind = kind;
     }
 
     /// The bootstrap settings and the staleness tracker, once at startup.
@@ -343,6 +351,7 @@ impl ManagedStatus {
         let staleness = self.staleness.get().map(|s| s.to_json());
         json!({
             "node_id": self.node_id,
+            "source": inner.source_kind.as_str(),
             "deployment_set_id": inner.deployment_set_id,
             "state": state,
             "staleness": staleness,
@@ -384,6 +393,14 @@ mod tests {
             payload_sha256: [0xab; 32],
             secrets_sha256: None,
         }
+    }
+
+    #[test]
+    fn the_status_names_the_source_the_node_takes_its_configuration_from() {
+        let status = ManagedStatus::new("edge-1", "https://cp:8471");
+        assert_eq!(status.to_json()["source"], "control-plane");
+        status.set_source_kind(SourceKind::Kubernetes);
+        assert_eq!(status.to_json()["source"], "kubernetes");
     }
 
     #[test]

@@ -29,6 +29,7 @@ class Request:
     query: dict[str, str]
     accept: str
     authorization: str
+    body: bytes = b""
 
 
 @dataclass
@@ -87,6 +88,8 @@ class FakeKube:
         self.redirect_to: str | None = None  # every request answers 307 with this Location
         self.endless_line = False  # a watch that sends bytes forever and never a newline
         self.sent_endless = 0
+        self.held: set[str] = set()  # a GET whose path starts with one of these waits until `release()`
+        self._release: asyncio.Event | None = None
         self.scheme = "http"
         self._server: asyncio.Server | None = None
         self.port = 0
@@ -99,6 +102,7 @@ class FakeKube:
 
     async def start(self, tls: ssl.SSLContext | None = None) -> None:
         self.scheme = "https" if tls is not None else "http"
+        self._release = asyncio.Event()
         self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=tls, backlog=256)
         self.port = self._server.sockets[0].getsockname()[1]
 
@@ -148,6 +152,15 @@ class FakeKube:
     def fail(self, method: str, prefix: str, status: int, reason: str = "InternalError", count: int = 1) -> None:
         self.injections.append(Injection(method, prefix, status, reason, count))
 
+    def hold(self, prefix: str) -> None:
+        """Makes every GET under `prefix` wait (after it is counted in `requests`) until `release()`."""
+        self.held.add(prefix)
+
+    def release(self) -> None:
+        self.held.clear()
+        if self._release is not None:
+            self._release.set()
+
     def uninstall(self, plural: str) -> None:
         self.uninstalled.add(plural)
 
@@ -186,7 +199,7 @@ class FakeKube:
             body = await reader.readexactly(int(headers.get("content-length", "0")))
             split = urlsplit(target)
             query = {k: v[0] for k, v in parse_qs(split.query).items()}
-            self.requests.append(Request(method, split.path, query, headers.get("accept", ""), headers.get("authorization", "")))
+            self.requests.append(Request(method, split.path, query, headers.get("accept", ""), headers.get("authorization", ""), body))
             self.token_seen.add(headers.get("authorization", ""))
             await self._route(writer, method, split.path, query, headers, body)
         except (asyncio.IncompleteReadError, ConnectionError):
@@ -226,6 +239,8 @@ class FakeKube:
         if self.redirect_to is not None:
             writer.write(f"HTTP/1.1 307 Temporary Redirect\r\nlocation: {self.redirect_to}{path}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode())
             return
+        if method == "GET" and self._release is not None and any(path.startswith(prefix) for prefix in self.held):
+            await self._release.wait()
         for injection in self.injections:
             if injection.method == method and path.startswith(injection.prefix) and injection.count > 0:
                 injection.count -= 1

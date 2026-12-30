@@ -2,5 +2,26 @@
   "cluster_id": "example",
   "namespace": "gateway-system",
   "watch_namespaces": ["gateway-system"],
-  "health": {"address": "0.0.0.0:8472"}
+  "health": {"address": "0.0.0.0:8472"},
+  "sets": [
+    {
+      "gateway": {"namespace": "gateway-system", "name": "public"},
+      "data_plane": {
+        "namespace": "gateway-system",
+        "statefulset": "public-dp",
+        "pod_labels": {"app.kubernetes.io/name": "public-dp"}
+      },
+      "listeners": [
+        {"gateway_listener": "http", "address": "0.0.0.0:8080"},
+        {"gateway_listener": "https", "address": "0.0.0.0:8443"}
+      ],
+      "tls_secrets": ["public-tls"]
+    }
+  ],
+  "distributor": {
+    "listen": {"address": "0.0.0.0:8471"},
+    "certificate_file": "/etc/zaaf-gracia/distributor/tls.crt",
+    "private_key_file": "/etc/zaaf-gracia/distributor/tls.key",
+    "client_ca_file": "/etc/zaaf-gracia/distributor/ca.crt"
+  }
 }
