@@ -16,8 +16,9 @@ from gateway_control.store.migrate import Migration, MigrationError, load_migrat
 TABLES = {"deployment_sets", "drafts", "validations", "revisions", "audit_log", "outbox", "role_assignments", "schema_migrations",
           "set_epochs", "node_identities", "node_status", "set_policies", "rollouts",
           "secrets", "secret_versions", "revision_secrets",
-          "key_sets", "verifier_keys", "consumers", "credentials", "credential_changes", "node_credential_status", "credential_outbox"}
-SHIPPED = [m.version for m in load_migrations()]  # [1, 2, 3, 4, 5]
+          "key_sets", "verifier_keys", "consumers", "credentials", "credential_changes", "node_credential_status", "credential_outbox",
+          "cert_credentials", "cert_revocations"}
+SHIPPED = [m.version for m in load_migrations()]  # [1, 2, 3, 4, 5, 7]
 NEXT = SHIPPED[-1] + 1  # a version after every shipped migration, for test-only migrations
 
 
@@ -25,9 +26,9 @@ def connect(dsn: str) -> psycopg.Connection:
     return psycopg.connect(dsn, autocommit=True)
 
 
-def test_the_package_ships_the_five_migrations_in_order() -> None:
+def test_the_package_ships_its_migrations_in_order() -> None:
     migrations = load_migrations()
-    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution"), (3, "rollout"), (4, "secrets"), (5, "credentials")]
+    assert [(m.version, m.name) for m in migrations] == [(1, "initial"), (2, "distribution"), (3, "rollout"), (4, "secrets"), (5, "credentials"), (7, "client_cert_credentials")]
     assert all(len(m.sha256) == 64 for m in migrations)
 
 

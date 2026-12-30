@@ -294,7 +294,7 @@ REFUSED = [
     # the changelog
     pytest.param(change(op="rename"), CHECK, id="change-op"),
     pytest.param(change(ref=""), CHECK, id="change-ref-empty"),
-    pytest.param(change(ref="r" * 65), CHECK, id="change-ref-65"),
+    pytest.param(change(ref="r" * 129), CHECK, id="change-ref-129"),
     pytest.param(change(generation=1), CHECK, id="change-generation-1"),
     pytest.param(change(generation=0), CHECK, id="change-generation-0"),
     pytest.param(change(seq=-1), CHECK, id="change-seq-negative"),
