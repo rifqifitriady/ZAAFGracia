@@ -35,6 +35,7 @@ export const NUMERIC_FIELDS = {
   ip_access: [] as const satisfies (keyof IpAccessPolicy)[],
   cors: ['max_age_seconds'] as const satisfies (keyof CorsPolicy)[],
   authorization: [] as const,
+  api_key: [] as const,
   response_cache: [] as const,
 };
 

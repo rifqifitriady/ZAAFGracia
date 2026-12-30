@@ -34,6 +34,11 @@ authorization.properties.require.title = 'AuthorizationRequire';
 authorization.properties.deny.title = 'AuthorizationDeny';
 defs.claimMatch.title = 'ClaimMatch';
 policyBranch('jwt').properties.identity.title = 'JwtIdentity';
+// An API key policy and the key sets a document declares.
+const apiKey = policyBranch('api_key');
+apiKey.title = 'ApiKeyPolicy';
+apiKey.properties.identity.title = 'ApiKeyIdentity';
+defs.credentialSet.title = 'CredentialSet';
 // "allow, deny or both" is an anyOf, like health's below: enforced by Ajv and Rust,
 // left out of the generated type so IpAccessPolicy stays a plain interface.
 delete defs.policy.oneOf[2].anyOf;
@@ -75,6 +80,7 @@ for (const branch of filterBranches) delete branch.anyOf;
 // maxItems would make json-schema-to-typescript write every length from 0 to 16 as a tuple.
 // Ajv (schemaCheck.ts) and Rust enforce the bounds; the types use plain arrays.
 delete defs.route.properties.filters.maxItems;
+delete schema.properties.spec.properties.credential_sets.maxItems;
 for (const branch of filterBranches.slice(1)) {
   for (const list of ['set', 'add', 'remove']) delete branch.properties[list].maxItems;
 }

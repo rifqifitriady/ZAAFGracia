@@ -11,16 +11,22 @@ export const POLICY_KINDS: readonly PolicyKind[] = [
   'cors',
   'authorization',
   'response_cache',
+  'api_key',
 ];
 
 /**
- * The kinds the console creates and edits. An `authorization` policy is listed and kept as it is in
- * a draft, and written in the configuration file or through the API: its rules are not edited here.
+ * The kinds the console creates and edits. An `authorization` or `api_key` policy is listed and kept
+ * as it is in a draft, and written in the configuration file or through the API: it is not edited here.
  */
-export type EditablePolicyKind = Exclude<PolicyKind, 'authorization'>;
+export type EditablePolicyKind = Exclude<PolicyKind, 'authorization' | 'api_key'>;
+
+/** The kinds the console shows and keeps but does not edit. */
+export function isReadOnlyPolicyKind(value: PolicyKind): boolean {
+  return value === 'authorization' || value === 'api_key';
+}
 
 export function isEditablePolicyKind(value: unknown): value is EditablePolicyKind {
-  return isPolicyKind(value) && value !== 'authorization';
+  return isPolicyKind(value) && !isReadOnlyPolicyKind(value);
 }
 
 export function isPolicyKind(value: unknown): value is PolicyKind {
@@ -40,6 +46,8 @@ export function policyKindLabel(kind: PolicyKind): string {
       return strings.policies.kindCors;
     case 'authorization':
       return strings.policies.kindAuthorization;
+    case 'api_key':
+      return strings.policies.kindApiKey;
     case 'response_cache':
       return strings.policies.kindResponseCache;
   }

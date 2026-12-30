@@ -233,6 +233,21 @@ describe('Policies filter', () => {
     expect(screen.getByRole('link', { name: 'New IP access' })).toHaveAttribute('href', '/policies/new/ip_access');
     expect(screen.getByRole('link', { name: 'New CORS policy' })).toHaveAttribute('href', '/policies/new/cors');
   });
+  it('lists an API key policy read-only: its key set and header, no edit link, a note, a filter', async () => {
+    const config = loadExampleConfig();
+    config.spec.credential_sets = [{ id: 'partners', kind: 'api_key' }];
+    config.spec.policies.push({ id: 'partners-key', kind: 'api_key', credential_set: 'partners', header: 'x-partner-key' });
+    const { user } = renderWithDraft(<PoliciesPage />, config);
+    const card = screen.getByRole('heading', { name: 'partners-key' }).closest('li')!;
+    expect(within(card).getByText('partners')).toBeInTheDocument();
+    expect(within(card).getByText('x-partner-key')).toBeInTheDocument();
+    expect(within(card).getByText(/Keys and consumers are managed through the Admin API/)).toBeInTheDocument();
+    expect(within(card).queryByRole('link', { name: /Edit/ })).toBeNull();
+    expect(within(card).getByRole('button', { name: 'Delete partners-key' })).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: 'API key 1' }));
+    expect(screen.queryByRole('heading', { name: 'ip-limit' })).toBeNull();
+  });
+
   it('says so when no policy matches, without an empty list', async () => {
     const { user } = renderWithDraft(<PoliciesPage />, loadExampleConfig());
     await user.click(screen.getByRole('radio', { name: 'JWT 0' }));

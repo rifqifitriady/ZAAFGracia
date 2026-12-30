@@ -303,8 +303,8 @@ describe('deriveFleetState (spec section 10)', () => {
       expect(state.detail).toBe('Refused by 1 node.');
     });
 
-    it('knows all three temporary codes and no others', () => {
-      expect([...TEMPORARY_CODES]).toEqual(['RELOAD_BUSY', 'PREPARE_TIMEOUT', 'NOT_READY']);
+    it('knows the four temporary codes and no others', () => {
+      expect([...TEMPORARY_CODES]).toEqual(['RELOAD_BUSY', 'PREPARE_TIMEOUT', 'NOT_READY', 'CREDENTIALS_PENDING']);
       for (const code of TEMPORARY_CODES) {
         expect(deriveFleetState(base({ nodes: nodes([node('a', nack(code)), node('b', nack(code))]) }))).toMatchObject({ key: 'pending', retrying: true });
       }

@@ -49,6 +49,7 @@ export const POLICY_KINDS = [
   'cors',
   'authorization',
   'response_cache',
+  'api_key',
 ] as const;
 export const FILTER_TYPES = [
   'url_rewrite',

@@ -110,11 +110,31 @@ describe('checkSchema: E1a contract', () => {
 
 describe('checkSchema: E1a messages', () => {
   it('filters on every policy kind of the schema, in the order of the schema branches', () => {
-    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache']) {
+    for (const kind of ['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'api_key']) {
       expect(POLICY_KINDS).toContain(kind);
     }
     const branches = schema.$defs.policy.oneOf.map((branch) => branch.properties.kind.const);
     expect([...POLICY_KINDS]).toEqual(branches);
+  });
+
+  it('accepts an api_key policy and the key set it names, and reports only the branch of its own kind', () => {
+    const config = loadExampleConfig();
+    config.spec.credential_sets = [{ id: 'partners', kind: 'api_key', max_stale_seconds: 600 }];
+    config.spec.policies.push({ id: 'partners-key', kind: 'api_key', credential_set: 'partners', identity: { forward: true } });
+    expect(checkSchema(config)).toEqual([]);
+    config.spec.policies.push({ id: 'broken-key', kind: 'api_key' } as never, { id: 'odd-key', kind: 'api_key', credential_set: 'partners', colour: 'red' } as never);
+    expect(checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`)).toEqual([
+      'schema.required /spec/policies/2/credential_set',
+      'schema.unknown_field /spec/policies/3/colour',
+    ]);
+  });
+
+  it('refuses a key set with a stale limit out of range or an unknown posture', () => {
+    const config = loadExampleConfig();
+    config.spec.credential_sets = [{ id: 'partners', kind: 'api_key', max_stale_seconds: 30, when_stale: 'ignore' as never }];
+    const found = checkSchema(config).map((issue) => `${issue.code} ${issue.pointer}`);
+    expect(found).toContain('schema.minimum /spec/credential_sets/0/max_stale_seconds');
+    expect(found.some((line) => line.endsWith('/spec/credential_sets/0/when_stale'))).toBe(true);
   });
 
   it('reports only the branch of the policy kind that each policy has', () => {

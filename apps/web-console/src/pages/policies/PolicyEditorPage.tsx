@@ -16,7 +16,7 @@ import { useBlockedSubmit } from '../../ui/useBlockedSubmit';
 import { ALL_METHODS } from '../routes/routeForm';
 import { entryLine, listEntries } from '../../ui/listText';
 import { blankPolicy, fromForm, invalidNumberFields, NUMERIC_FIELDS, toForm, type PolicyForm } from './policyForm';
-import { isEditablePolicyKind, policyKindLabel } from './policyKind';
+import { isEditablePolicyKind, isReadOnlyPolicyKind, policyKindLabel } from './policyKind';
 
 const t = strings.policies;
 
@@ -67,8 +67,9 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
     { name: 'allow_credentials', label: t.credentialsLabel, type: 'checkbox', help: t.credentialsHelp },
     { name: 'max_age_seconds', label: t.maxAge, type: 'number', help: t.maxAgeHelp },
   ],
-  // Listed and kept, never edited here: `original` is never an authorization policy.
+  // Listed and kept, never edited here: `original` is never an authorization or an API key policy.
   authorization: [],
+  api_key: [],
   response_cache: [],
 };
 
@@ -105,7 +106,7 @@ function PolicyEditor() {
           isEditablePolicyKind(kind) && kind !== 'response_cache'
           ? blankPolicy(kind)
           : undefined
-        : draft.spec.policies.find((p) => p.id === policyId && p.kind !== 'authorization'),
+        : draft.spec.policies.find((p) => p.id === policyId && !isReadOnlyPolicyKind(p.kind)),
     // The original is captured once per policy; later draft changes must not reset the form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [policyId, kind],

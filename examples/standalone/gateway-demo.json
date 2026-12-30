@@ -2084,6 +2084,7 @@
         },
         "policy_ids": [
           "internal-only-ip",
+          "internal-key",
           "per-ip-internal"
         ],
         "plugin_ids": [],
@@ -2120,6 +2121,7 @@
           ]
         },
         "policy_ids": [
+          "partner-key",
           "per-ip-api"
         ],
         "plugin_ids": [],
@@ -2253,6 +2255,13 @@
         "plugin_ids": []
       }
     ],
+    "credential_sets": [
+      {
+        "id": "partner-keys",
+        "kind": "api_key",
+        "max_stale_seconds": 600
+      }
+    ],
     "policies": [
       {
         "id": "per-ip-public",
@@ -2361,6 +2370,23 @@
           "roles_any": [
             "suspended"
           ]
+        }
+      },
+      {
+        "id": "partner-key",
+        "kind": "api_key",
+        "credential_set": "partner-keys",
+        "header": "x-partner-key",
+        "allow_any_authenticated": true
+      },
+      {
+        "id": "internal-key",
+        "kind": "api_key",
+        "credential_set": "partner-keys",
+        "allow_any_authenticated": true,
+        "forward_credential": true,
+        "identity": {
+          "forward": true
         }
       },
       {

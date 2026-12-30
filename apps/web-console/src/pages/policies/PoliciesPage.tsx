@@ -3,6 +3,7 @@ import {
   Gauge,
   Globe,
   KeyRound,
+  KeySquare,
   Pencil,
   Plus,
   ShieldBan,
@@ -23,7 +24,7 @@ import buttonStyles from '../../ui/Button.module.css';
 import { PageHeader } from '../../ui/PageHeader';
 import r from '../../ui/ResourceList.module.css';
 import { Segmented } from '../../ui/Segmented';
-import { policyKindLabel, type PolicyKind } from './policyKind';
+import { isReadOnlyPolicyKind, policyKindLabel, type PolicyKind } from './policyKind';
 import { RESPONSE_CACHE_DEFAULTS } from './responseCacheDefaults';
 
 const t = strings.policies;
@@ -37,6 +38,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   cors: Globe,
   authorization: ShieldCheck,
   response_cache: Database,
+  api_key: KeySquare,
 };
 
 /** At most three origins, then "+N more". */
@@ -123,6 +125,23 @@ function Facts({ policy }: { policy: Policy }) {
           <div>
             <dt>{t.denyConditions}</dt>
             <dd className="mono">{ruleSummary(policy.deny)}</dd>
+          </div>
+        </>
+      );
+    case 'api_key':
+      return (
+        <>
+          <div>
+            <dt>{t.keySet}</dt>
+            <dd className="mono">{policy.credential_set}</dd>
+          </div>
+          <div>
+            <dt>{t.keyHeader}</dt>
+            <dd className="mono">{policy.header ?? 'x-api-key'}</dd>
+          </div>
+          <div>
+            <dt>{t.forwardsKey}</dt>
+            <dd>{policy.forward_credential === true ? t.yes : t.no}</dd>
           </div>
         </>
       );
@@ -224,6 +243,7 @@ export function PoliciesPage() {
                 { value: 'ip_access', label: t.filterIpAccess, count: count('ip_access') },
                 { value: 'cors', label: t.filterCors, count: count('cors') },
                 { value: 'authorization', label: t.filterAuthorization, count: count('authorization') },
+                { value: 'api_key', label: t.filterApiKey, count: count('api_key') },
                 { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
               ]}
             />
@@ -258,7 +278,7 @@ export function PoliciesPage() {
                         </div>
                       </dl>
                       <div className={r.actions}>
-                        {policy.kind !== 'authorization' && (
+                        {!isReadOnlyPolicyKind(policy.kind) && (
                           <Link
                             to={policyEditPath(policy.id)}
                             className={`${buttonStyles.button} ${buttonStyles.secondary}`}
@@ -276,6 +296,7 @@ export function PoliciesPage() {
                     </div>
                     {policy.kind === 'local_rate_limit' && <p className={r.note}>{t.perNodeNote}</p>}
                     {policy.kind === 'authorization' && <p className={r.note}>{t.authorizationNote}</p>}
+                    {policy.kind === 'api_key' && <p className={r.note}>{t.apiKeyNote}</p>}
                     {blocked?.id === policy.id && (
                       <p className={r.blocked} role="alert">
                         {t.deleteBlocked(blocked.routes)}
