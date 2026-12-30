@@ -21,8 +21,8 @@
 #
 # It builds the crate once per mutation, so it takes minutes; it is run by hand after a change to
 # the crate and is not part of CI. It builds into a folder of its own, `target/schema-limits`, so
-# that the mutated crate never lands in the build folder of the other work and never waits for
-# its lock; set CARGO_TARGET_DIR to use another folder.
+# that mutated builds stay apart from the normal build folder and never wait for its lock; set
+# CARGO_TARGET_DIR to use another folder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/schema-limits}"
