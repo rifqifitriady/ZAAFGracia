@@ -132,21 +132,35 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
 fn unresolved_references(listeners: &[gateway_config::Listener]) -> Vec<Problem> {
     let mut warnings = Vec::new();
     for (i, listener) in listeners.iter().enumerate() {
-        let Some(tls) = &listener.tls else { continue };
-        for (name, value) in [
-            ("certificate_ref", &tls.certificate_ref),
-            ("private_key_ref", &tls.private_key_ref),
-        ] {
-            if value.is_some() {
-                warnings.push(Problem::new(
-                    "SECRET_REF_UNRESOLVED",
-                    format!("/spec/listeners/{i}/tls/{name}"),
-                    "the secret is resolved by the control plane when the revision is published; check does not verify it",
-                ));
+        if let Some(tls) = &listener.tls {
+            for (name, value) in [
+                ("certificate_ref", &tls.certificate_ref),
+                ("private_key_ref", &tls.private_key_ref),
+            ] {
+                if value.is_some() {
+                    warnings.push(unresolved(format!("/spec/listeners/{i}/tls/{name}")));
+                }
             }
+        }
+        if listener
+            .client_auth
+            .as_ref()
+            .is_some_and(|auth| auth.ca_ref.is_some())
+        {
+            warnings.push(unresolved(format!(
+                "/spec/listeners/{i}/client_auth/ca_ref"
+            )));
         }
     }
     warnings
+}
+
+fn unresolved(pointer: String) -> Problem {
+    Problem::new(
+        "SECRET_REF_UNRESOLVED",
+        pointer,
+        "the secret is resolved by the control plane when the revision is published; check does not verify it",
+    )
 }
 
 /// Exit 3 for a server that cannot be reached, 1 for one that answers wrongly.

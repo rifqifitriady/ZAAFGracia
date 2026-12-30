@@ -4,6 +4,7 @@
 
 mod authorization;
 mod cidr;
+mod client_auth;
 mod compile;
 mod cors;
 mod duplicate;
@@ -22,6 +23,11 @@ mod structure;
 
 pub use authorization::{consumer_ok, is_consumer_id, is_slug};
 pub use cidr::{Cidr, CidrSet};
+pub use client_auth::{
+    CaSource, CaSourceOwned, CertMapping, CertRevocation, ClientAuth, ClientAuthMode,
+    ClientCertIdentity, ClientCertPolicy, CompiledClientAuth, DEFAULT_MAX_CHAIN_DEPTH,
+    MAX_CERT_ENTRIES,
+};
 pub use compile::{
     CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,
     CompiledClientIp, CompiledConfig, CompiledEndpoint, CompiledHealth, CompiledIpAccess,

@@ -5,6 +5,7 @@ import { strings } from '../../i18n/strings';
 import { liveTraffic } from '../../traffic/copy';
 import { layoutTopology } from '../../traffic/layout';
 import { buildTopology, highlightFor, type TrafficFeed } from '../../traffic/topology';
+import { TrafficLoad } from '../../traffic/TrafficLoadCard';
 import { toTrafficMetrics } from '../../traffic/trafficMetrics';
 import { useTraffic } from '../../traffic/useTraffic';
 import { Badge } from '../../ui/Badge';
@@ -27,7 +28,7 @@ function liveReason(traffic: ReturnType<typeof useTraffic>): string | null {
  * on the edges come from `feed`, or in local mode from the running gateway's telemetry (V7 + U3c, the
  * last 5 minutes). Without numbers the page says so instead of drawing invented traffic.
  */
-export default function TrafficMapPage({ feed: given, fromLabel, notice }: { feed?: TrafficFeed; fromLabel?: string; notice?: string }) {
+export default function TrafficMapPage({ feed: given, fromLabel, notice, managed = false }: { feed?: TrafficFeed; fromLabel?: string; notice?: string; managed?: boolean }) {
   const { draft } = useDraft();
   const traffic = useTraffic('5m');
   const live = useMemo(() => toTrafficMetrics(traffic), [traffic]);
@@ -38,6 +39,12 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
   const reason = feed ? null : liveReason(traffic);
 
   const [selected, setSelected] = useState<string | null>(null);
+  // The chart's route: the selected row's, or a route only the history knows (not in the draft).
+  const [chartRoute, setChartRoute] = useState<string | undefined>(undefined);
+  const selectRoute = useCallback((id: string | null) => {
+    setSelected(id);
+    setChartRoute(id ?? undefined);
+  }, []);
   const [hovered, setHovered] = useState<string | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   // Setting is for one row, clearing only if that row is still the one on record.
@@ -55,11 +62,20 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
   useEffect(() => {
     if (selectedRoute === null) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSelected(null);
+      // An Esc that an open select, menu or dialog already handled is not ours.
+      if (event.key === 'Escape' && !event.defaultPrevented) selectRoute(null);
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [selectedRoute]);
+  }, [selectedRoute, selectRoute]);
+  const draftRoutes = useMemo(() => topology.routes.map((route) => route.id), [topology.routes]);
+  const onChartRoute = useCallback(
+    (id: string | undefined) => {
+      setChartRoute(id);
+      setSelected(id !== undefined && draftRoutes.includes(id) ? id : null);
+    },
+    [draftRoutes],
+  );
 
   return (
     <>
@@ -92,6 +108,8 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
         </div>
       )}
 
+      {!managed && <TrafficLoad draftRoutes={draftRoutes} route={chartRoute} onRouteChange={onChartRoute} />}
+
       <div className={styles.below}>
         <TopologyTable
           topology={topology}
@@ -103,7 +121,7 @@ export default function TrafficMapPage({ feed: given, fromLabel, notice }: { fee
           onSelect={(id) => {
             // The pointer may still be over the row: without this the hover would keep a cleared route lit.
             setHovered((current) => (current === id ? null : current));
-            setSelected((current) => (current === id ? null : id));
+            selectRoute(selectedRoute === id ? null : id);
           }}
         />
         <details className={styles.planned}>

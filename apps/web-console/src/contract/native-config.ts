@@ -11,6 +11,7 @@ export type Listener = {
   http2: boolean;
   tls?: ListenerTls;
   client_ip?: ClientIp;
+  client_auth?: ClientAuth;
 };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -503,7 +504,8 @@ export type Policy =
           ];
       revision?: number;
       partition?: 'none' | 'principal' | 'tenant';
-    };
+    }
+  | ClientCertPolicy;
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "claimName".
@@ -582,6 +584,12 @@ export interface ClientIp {
   trusted_proxies: Cidr[];
   header?: 'x_forwarded_for' | 'forwarded';
   max_hops?: number;
+}
+export interface ClientAuth {
+  mode?: 'optional' | 'required';
+  ca_file?: string;
+  ca_ref?: string;
+  max_chain_depth?: number;
 }
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -1036,6 +1044,30 @@ export interface AuthorizationDeny {
         ClaimMatch,
         ClaimMatch
       ];
+}
+export interface ClientCertPolicy {
+  id: string;
+  kind: 'client_cert';
+  mappings: CertMapping[];
+  revoked?: CertRevocation[];
+  allow_any_authenticated?: boolean;
+  identity?: ClientCertIdentity;
+}
+export interface CertMapping {
+  san_uri?: string;
+  san_dns?: string;
+  spki_sha256?: string;
+  consumer: string;
+  tenant?: string;
+  scopes?: string[];
+  roles?: string[];
+}
+export interface CertRevocation {
+  cert_sha256?: string;
+  spki_sha256?: string;
+}
+export interface ClientCertIdentity {
+  forward?: boolean;
 }
 export interface LuaPlugin {
   id: string;

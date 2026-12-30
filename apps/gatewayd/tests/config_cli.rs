@@ -1469,7 +1469,8 @@ fn check_warns_that_references_cannot_be_resolved_offline() {
         "metadata": { "name": "refs" },
         "spec": {
             "listeners": [{ "id": "https", "address": "127.0.0.1:8443", "protocol": "HTTPS", "http2": false,
-                            "tls": { "certificate_ref": "edge-cert", "private_key_ref": "edge-key" } }],
+                            "tls": { "certificate_ref": "edge-cert", "private_key_ref": "edge-key" },
+                            "client_auth": { "ca_ref": "client-ca" } }],
             "admin": { "socket_path": "/run/gateway/admin.sock" },
             "telemetry": { "metrics_address": "127.0.0.1:9090", "log_level": "info" },
             "limits": { "max_in_flight": 1024, "max_header_bytes": 32768, "max_body_bytes": 16777216 },
@@ -1503,7 +1504,8 @@ fn check_warns_that_references_cannot_be_resolved_offline() {
         pointers,
         [
             "/spec/listeners/0/tls/certificate_ref",
-            "/spec/listeners/0/tls/private_key_ref"
+            "/spec/listeners/0/tls/private_key_ref",
+            "/spec/listeners/0/client_auth/ca_ref"
         ]
     );
     assert!(

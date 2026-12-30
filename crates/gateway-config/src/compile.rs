@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::authorization;
 use crate::cidr::{Cidr, CidrSet};
+use crate::client_auth::{self, CompiledClientAuth};
 use crate::cors::{CompiledCors, compile_cors};
 use crate::error::{ConfigError, Problem, codes};
 use crate::filters::{CompiledFilters, compile_filters};
@@ -115,6 +116,9 @@ pub struct CompiledListener {
     /// `client_ip` with its defaults resolved (E1a); `None`: the TCP peer
     /// is the client.
     pub client_ip: Option<CompiledClientIp>,
+    /// `client_auth` with its defaults resolved; `None`: the listener
+    /// asks for no client certificate.
+    pub client_auth: Option<CompiledClientAuth>,
 }
 
 /// Resolved `listeners[].client_ip` (E1a).
@@ -325,6 +329,7 @@ pub fn compile_config(
     let mut listeners = Vec::new();
     let mut bound: HashSet<SocketAddr> = HashSet::new();
     for (i, l) in spec.listeners.iter().enumerate() {
+        problems.extend(client_auth::check_protocol(i, l));
         let pointer = format!("/spec/listeners/{i}/address");
         match l.address.parse::<SocketAddr>() {
             Ok(address) if address.port() == 0 => problems.push(Problem::new(
@@ -356,6 +361,10 @@ pub fn compile_config(
                             &mut problems,
                         )
                     }),
+                    client_auth: l
+                        .client_auth
+                        .as_ref()
+                        .and_then(CompiledClientAuth::from_config),
                 });
             }
             Err(_) => problems.push(Problem::new(
@@ -434,7 +443,10 @@ pub fn compile_config(
                 cors_policies.insert(&c.id, Arc::new(compile_cors(c, &p, &mut problems)));
             }
             Policy::Authorization(a) => authorization::check_values(i, a, &mut problems),
-            Policy::LocalRateLimit(_) | Policy::Jwt(_) | Policy::ResponseCache(_) => {}
+            Policy::LocalRateLimit(_)
+            | Policy::Jwt(_)
+            | Policy::ResponseCache(_)
+            | Policy::ClientCert(_) => {}
         }
     }
     let cache_store = spec.response_cache_store.as_ref().map(compile_store);
@@ -852,6 +864,47 @@ fn check_policy_binding(
             "a route can bind at most one JWT policy",
         ));
     }
+    let cert_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::ClientCert(_)))
+        .count();
+    if cert_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one client_cert policy",
+        ));
+    }
+    if cert_count > 0 {
+        let has_client_auth = spec
+            .listeners
+            .iter()
+            .find(|l| l.id == route.listener_id)
+            .is_some_and(|l| l.client_auth.is_some());
+        let has_authorization = bound
+            .iter()
+            .any(|(_, p)| matches!(p, Policy::Authorization(_)));
+        for (j, policy) in &bound {
+            let Policy::ClientCert(cert) = policy else {
+                continue;
+            };
+            if !has_client_auth {
+                problems.push(Problem::new(
+                    codes::MISSING_DEPENDENCY,
+                    format!("{pointer}/{j}"),
+                    "a client_cert policy needs client_auth on the route's listener",
+                ));
+            }
+            // A new authenticator is never silently "any holder of a certificate".
+            if !has_authorization && cert.allow_any_authenticated != Some(true) {
+                problems.push(Problem::new(
+                    codes::MISSING_DEPENDENCY,
+                    pointer.clone(),
+                    "a route that binds a client_cert policy also binds an authorization policy, or the policy sets allow_any_authenticated: true",
+                ));
+            }
+        }
+    }
     let cors_count = bound
         .iter()
         .filter(|(_, p)| matches!(p, Policy::Cors(_)))
@@ -864,17 +917,15 @@ fn check_policy_binding(
         ));
     }
     for (j, policy) in &bound {
-        if let Policy::LocalRateLimit(limit) = policy
-            && jwt_count == 0
-        {
+        if let Policy::LocalRateLimit(limit) = policy {
             let message = match limit.key {
-                RateLimitKey::Consumer => {
-                    Some("a consumer rate limit needs a JWT policy on the same route")
-                }
-                RateLimitKey::JwtSubject => {
+                RateLimitKey::Consumer if jwt_count == 0 && cert_count == 0 => Some(
+                    "a consumer rate limit needs a JWT or client_cert policy on the same route",
+                ),
+                RateLimitKey::JwtSubject if jwt_count == 0 => {
                     Some("a jwt_subject rate limit needs a JWT policy on the same route")
                 }
-                RateLimitKey::ClientIp => None,
+                _ => None,
             };
             if let Some(message) = message {
                 problems.push(Problem::new(

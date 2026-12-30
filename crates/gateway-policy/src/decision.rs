@@ -1,5 +1,7 @@
 //! The outcome of a route's native policies.
 
+use crate::client_cert::ClientCertReason;
+
 /// Why a request was refused before it reached an upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
@@ -19,12 +21,19 @@ pub enum Rejection {
     Forbidden,
     /// The route's rate-limit bucket for this key is empty.
     RateLimited { retry_after_secs: u64 },
+    /// The connection's client certificate did not authenticate the request.
+    /// The client sees one 401 whatever the reason; the log and the metric
+    /// carry it.
+    ClientCert(ClientCertReason),
 }
 
 impl Rejection {
     pub fn status(self) -> u16 {
         match self {
-            Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => 401,
+            Rejection::MissingToken
+            | Rejection::InvalidToken
+            | Rejection::InvalidIdentity
+            | Rejection::ClientCert(_) => 401,
             Rejection::Forbidden => 403,
             Rejection::KeysUnavailable => 503,
             Rejection::RateLimited { .. } => 429,
@@ -34,9 +43,10 @@ impl Rejection {
     /// Stable error code for the response body and the access log.
     pub fn code(self) -> &'static str {
         match self {
-            Rejection::MissingToken | Rejection::InvalidToken | Rejection::InvalidIdentity => {
-                "unauthorized"
-            }
+            Rejection::MissingToken
+            | Rejection::InvalidToken
+            | Rejection::InvalidIdentity
+            | Rejection::ClientCert(_) => "unauthorized",
             Rejection::Forbidden => "forbidden",
             Rejection::KeysUnavailable => "jwks_unavailable",
             Rejection::RateLimited { .. } => "rate_limited",
@@ -51,7 +61,11 @@ impl Rejection {
             Rejection::InvalidToken | Rejection::InvalidIdentity => {
                 vec![("www-authenticate", "Bearer error=\"invalid_token\"".into())]
             }
-            Rejection::KeysUnavailable | Rejection::Forbidden => vec![],
+            // A certificate is not offered in a challenge: there is no scheme
+            // for the client to retry with.
+            Rejection::KeysUnavailable | Rejection::Forbidden | Rejection::ClientCert(_) => {
+                vec![]
+            }
             Rejection::RateLimited { retry_after_secs } => {
                 vec![("retry-after", retry_after_secs.to_string())]
             }

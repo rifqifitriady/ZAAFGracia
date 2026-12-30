@@ -36,6 +36,7 @@ export const NUMERIC_FIELDS = {
   cors: ['max_age_seconds'] as const satisfies (keyof CorsPolicy)[],
   authorization: [] as const,
   response_cache: [] as const,
+  client_cert: [] as const,
 };
 
 /** Integer fields that may be left empty: empty text means the key is absent. */

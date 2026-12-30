@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use gateway_config::{JwksUrl, JwtPolicy, Policy, RateLimitKey, parse_jwks_url};
 
 use crate::authorization::Authorization;
+use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules};
 use crate::decision::Rejection;
-use crate::identity::{Identity, IdentityRules};
+use crate::identity::{AuthMethod, Identity, IdentityRules};
 use crate::jwks::JwksCache;
 use crate::jwt::{JwtError, JwtRules, bearer_token, validate_verified};
 use crate::rate_limit::{Admission, RateLimiter};
@@ -52,6 +53,8 @@ enum PolicyState {
         key: RateLimitKey,
         limiter: RateLimiter,
     },
+    /// A `client_cert` policy: the mapping of a verified certificate.
+    ClientCert(ClientCertRules),
     /// An `authorization` policy (E2b1): stateless, evaluated after the
     /// route's JWT policy and before its rate limits.
     Authorization(Authorization),
@@ -70,6 +73,9 @@ pub struct RequestFacts<'a> {
     /// proxy reported through the listener's `client_ip` header. `None`
     /// only for non-IP sockets.
     pub client_ip: Option<IpAddr>,
+    /// What the connection's TLS handshake found in the client certificate;
+    /// `None` when no certificate was presented.
+    pub client_cert: Option<&'a ClientCertEvidence>,
 }
 
 /// The time a request is evaluated at: monotonic for freshness and buckets,
@@ -172,6 +178,7 @@ fn build_state(policy: &Policy) -> Option<PolicyState> {
             limiter: RateLimiter::new(limit.rate_per_second, limit.burst),
         },
         Policy::Authorization(a) => PolicyState::Authorization(Authorization::from_config(a)),
+        Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
@@ -235,6 +242,7 @@ impl PolicySet {
                     Policy::IpAccess(_)
                     | Policy::Cors(_)
                     | Policy::Authorization(_)
+                    | Policy::ClientCert(_)
                     | Policy::ResponseCache(_) => None,
                 };
                 if let Some(kind) = kind {
@@ -266,6 +274,7 @@ impl PolicySet {
                 PolicyState::Jwt { source, .. } => Some(source.clone()),
                 PolicyState::RateLimit { .. }
                 | PolicyState::Authorization(_)
+                | PolicyState::ClientCert(_)
                 | PolicyState::Native => None,
             })
             .collect()
@@ -290,6 +299,7 @@ impl PolicySet {
         let Evaluation {
             identity,
             rejection,
+            ..
         } = self.decide(policy_ids, request, now);
         match rejection {
             Some(rejection) => Err(rejection),
@@ -304,28 +314,64 @@ impl PolicySet {
     /// token.
     pub fn decide(&self, policy_ids: &[String], request: RequestFacts<'_>, now: Now) -> Evaluation {
         let mut identity = None;
+        let mut drop_authorization = false;
+        // Every credential the client presents has to verify, and one has to
+        // be presented (spec 7.2): a credential that is absent is not a
+        // failure while another route authenticator verifies; one that is
+        // present and wrong always is. The identity is the first verified
+        // authenticator's, in `policy_ids` order.
+        let mut missing: Option<Rejection> = None;
         for id in policy_ids {
             let Some(prepared) = self.by_id.get(id) else {
                 return Evaluation::refused(None, Rejection::InvalidToken);
             };
-            if let PolicyState::Jwt {
-                rules,
-                identity: identity_rules,
-                source,
-            } = prepared.state.as_ref()
-            {
-                match check_jwt(id, rules, identity_rules, source, request, now) {
-                    Ok(found) => identity = Some(found),
-                    Err(rejection) => return Evaluation::refused(None, rejection),
+            let checked = match prepared.state.as_ref() {
+                PolicyState::Jwt {
+                    rules,
+                    identity: identity_rules,
+                    source,
+                } => check_jwt(id, rules, identity_rules, source, request, now),
+                PolicyState::ClientCert(rules) => rules
+                    .authenticate(id, request.client_cert, unix_seconds(now.wall))
+                    .map_err(Rejection::ClientCert),
+                _ => continue,
+            };
+            match checked {
+                Ok(found) => {
+                    // Each verified authenticator keeps its own forwarding
+                    // rule, whichever identity wins: a JWT policy that does
+                    // not forward the token never has it forwarded.
+                    drop_authorization |=
+                        found.method == AuthMethod::Jwt && !found.forward_credential;
+                    identity.get_or_insert(found);
                 }
+                Err(
+                    rejection @ (Rejection::MissingToken
+                    | Rejection::ClientCert(ClientCertReason::Missing)),
+                ) => {
+                    // With nothing presented the 401 carries the challenge of
+                    // every bound method that has one (spec 7.2). A client
+                    // certificate has none, so a refusal that carries a
+                    // challenge is kept, whatever the order of `policy_ids`.
+                    if missing.is_none_or(|kept| kept.headers().is_empty()) {
+                        missing = Some(rejection);
+                    }
+                }
+                Err(rejection) => return Evaluation::refused(None, rejection),
             }
+        }
+        if identity.is_none()
+            && let Some(rejection) = missing
+        {
+            return Evaluation::refused(None, rejection);
         }
         for id in policy_ids {
             if let Some(PolicyState::Authorization(authorization)) =
                 self.by_id.get(id).map(|p| p.state.as_ref())
             {
-                // compile_config guarantees a JWT policy on the route; a
-                // route without an identity is refused all the same.
+                // compile_config guarantees an authenticator (a JWT or a
+                // client_cert policy) on the route; a route without an
+                // identity is refused all the same.
                 let allowed = identity
                     .as_ref()
                     .is_some_and(|identity| authorization.allows(identity));
@@ -342,7 +388,8 @@ impl PolicySet {
                     RateLimitKey::ClientIp => request
                         .client_ip
                         .map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
-                    // compile_config guarantees a JWT policy on the route.
+                    // compile_config guarantees an authenticator (a JWT or a
+                    // client_cert policy) on the route.
                     // The subject is scoped by the policy that validated it,
                     // so equal `sub` values of different issuers never share
                     // a bucket. Policy ids cannot contain NUL.
@@ -371,16 +418,24 @@ impl PolicySet {
         Evaluation {
             identity,
             rejection: None,
+            drop_authorization,
         }
     }
 }
 
 /// What `PolicySet::decide` found: the identity when authentication
 /// succeeded, and the refusal when a later step refused the request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evaluation {
     pub identity: Option<Identity>,
     pub rejection: Option<Rejection>,
+    /// A JWT policy that verified this request says `forward_credential:
+    /// false`: the `Authorization` header must not reach the upstream. This
+    /// is a fact about the JWT policy, not about the identity: when a token
+    /// and a certificate both verify, the identity is the first of them and
+    /// this flag still follows the token. A certificate identity alone never
+    /// sets it.
+    pub drop_authorization: bool,
 }
 
 impl Evaluation {
@@ -388,7 +443,62 @@ impl Evaluation {
         Self {
             identity,
             rejection: Some(rejection),
+            drop_authorization: false,
         }
+    }
+}
+
+/// Whole seconds since the Unix epoch; a clock before it reads as 0.
+fn unix_seconds(wall: SystemTime) -> i64 {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// True for an `Authorization` value that is empty or names a scheme other
+/// than `Bearer`. Leading spaces and tabs are skipped, because an upstream
+/// reads the value without them (HTTP/2 keeps them on the wire). The scheme
+/// then ends at the first space or tab, so a Bearer credential with a tab
+/// after the scheme still counts as presented (and is then refused as
+/// malformed).
+fn not_bearer(value: &str) -> bool {
+    let value = value.trim_start_matches([' ', '\t']);
+    let scheme = value
+        .split_once([' ', '\t'])
+        .map_or(value, |(scheme, _)| scheme);
+    scheme.is_empty() || !scheme.eq_ignore_ascii_case("bearer")
+}
+
+/// What stands in for an `Authorization` value that is not visible ASCII but
+/// names the `Bearer` scheme: presented, and never a well-formed credential.
+pub const UNREADABLE_BEARER: &str = "Bearer \u{fffd}";
+
+/// The text of one raw `Authorization` header value, as `RequestFacts` wants
+/// it. A value that is not visible ASCII cannot be read as text. When it
+/// names the `Bearer` scheme it was presented and is malformed, so it is
+/// returned as `UNREADABLE_BEARER`: a broken credential must never read as
+/// "not presented" and let another authenticator admit the request. A value
+/// of another scheme stays an empty string, which counts as an
+/// `Authorization` header that is not Bearer.
+pub fn authorization_text(raw: &[u8]) -> &str {
+    let visible = |b: &u8| (0x20..0x7f).contains(b) || *b == b'\t';
+    if raw.iter().all(visible)
+        && let Ok(text) = std::str::from_utf8(raw)
+    {
+        return text;
+    }
+    let start = raw
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(raw.len());
+    let rest = &raw[start..];
+    let scheme_end = rest
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t'))
+        .unwrap_or(rest.len());
+    if rest[..scheme_end].eq_ignore_ascii_case(b"bearer") {
+        UNREADABLE_BEARER
+    } else {
+        ""
     }
 }
 
@@ -400,7 +510,17 @@ fn check_jwt(
     request: RequestFacts<'_>,
     now: Now,
 ) -> Result<Identity, Rejection> {
-    let token = bearer_token(request.authorization).ok_or(Rejection::MissingToken)?;
+    let token = match request.authorization {
+        [] => return Err(Rejection::MissingToken),
+        // One header of another scheme (or an empty one) is not a Bearer
+        // credential: nothing was presented to this authenticator, and
+        // another one on the same route may still authenticate the request.
+        [one] if not_bearer(one) => return Err(Rejection::MissingToken),
+        // A Bearer credential that is malformed, too long or sent on two
+        // lines was presented and is refused, whatever else the request
+        // carries.
+        values => bearer_token(values).ok_or(Rejection::InvalidToken)?,
+    };
     let keys = source
         .cache
         .keys(now.monotonic)

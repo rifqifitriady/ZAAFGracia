@@ -204,6 +204,17 @@ describe('console API client', () => {
     expect(init.headers['X-ZAAF-Console']).toBeUndefined();
   });
 
+  it('reads the traffic history for all routes or one route with a plain GET', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => respond(200, { available: true, days: 35, now_ms: 1, hours: [], routes: [] }));
+    const api = createHttpConsoleApi(fetchMock);
+    await api.getTrafficHistory();
+    await api.getTrafficHistory('orders & more');
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/runtime/traffic/history');
+    expect(fetchMock.mock.calls[0]![1]!.method).toBe('GET');
+    expect(fetchMock.mock.calls[1]![0]).toBe('/api/runtime/traffic/history?route=orders%20%26%20more');
+    expect(fetchMock.mock.calls[1]![1]!.headers).toEqual({});
+  });
+
   it('does not treat a 403 re-auth answer as a lost session', () => {
     expect(endsSession(new ApiError(403, 'reauth_required', 'x', {}))).toBe(false);
     expect(endsSession(new ApiError(403, 'reauth_failed', 'x', {}))).toBe(false);

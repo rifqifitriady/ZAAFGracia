@@ -342,10 +342,10 @@ Semua checkbox di sini belum selesai. Acuan wajib: [spesifikasi UI/UX](ui/WEB_CO
 
 **Depends:** U3 (Traffic Map, live traffic V7); U5c memerlukan gate capability C2/C3; U5d memerlukan V7. **Produces:** peta yang tetap terbaca dengan banyak koneksi, tabel topologi, grafik beban mingguan dan grup client.
 
-Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026; U5a sudah diimplementasikan, U5b sampai U5d belum).
+Rancangan: `docs/design/specs/2026-12-29-traffic-map-design.md` (diterima 29 Desember 2026; U5a dan U5b sudah diimplementasikan, U5c sampai U5d belum).
 
 - [x] U5a: jarak kolom 120 px (melebar sampai 240 px), grup listener HTTPS / HTTP / gRPC, tabel topologi berkelompok per listener dengan pencarian dan seleksi yang tersambung ke peta. **Bukti:** tabel topologi, grup listener dan jarak kolom diuji di `apps/web-console/src/pages/traffic/TopologyTable.test.tsx`, `UpstreamCards.test.tsx`, `TrafficMapPage.test.tsx`, `apps/web-console/src/traffic/layout.test.ts` dan `topology.test.ts`; vitest, tsc dan eslint hijau pada run lokal (29 Desember 2026). Playwright belum dijalankan.
-- [ ] U5b: riwayat beban per jam di console lokal (35 hari, hanya id route dan jumlah) dan grafik hari × jam (rata-rata 35 hari, request atau error rate, filter route).
+- [x] U5b: riwayat beban per jam di console lokal (35 hari, hanya id route dan jumlah) dan grafik hari × jam (rata-rata 35 hari, request atau error rate, filter route). **Bukti:** riwayat dan endpoint diuji di `python/local-console/tests/test_history.py`, `test_history_recorder.py` dan `test_api_history.py`; kartu dan datanya di `apps/web-console/src/traffic/heatmap.test.ts`, `historyFixture.test.ts`, `useTrafficHistory.test.tsx`, `TrafficLoadCard.test.tsx` dan `apps/web-console/src/pages/traffic/TrafficMapPage.test.tsx`, `TrafficMapPage.managed.test.tsx`; pytest console lokal, vitest, typecheck dan eslint hijau pada run lokal penuh (29 Desember 2026). Playwright dijalankan di CI pada PR.
 - [ ] U5c: field `clients` pada route (web, mobile, application, partner), capability `route_clients`, multi-select di editor route dan grup client pada peta.
 - [ ] U5d: kelas client teramati dari User-Agent (perkiraan, bukan kontrol keamanan), metrik `client_requests_total{route,client_class}` dan angka live per grup client.
 
@@ -370,7 +370,7 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 - [x] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`. Bukti E2a: bundle secret, referensi sertifikat listener, TLS 1.3 ke distributor, rotasi key dan hardening proses; run CI pertama (PR 26, commit 9f24c51, 28 Desember 2026) lulus di semua workflow, lihat `docs/evidence/credentials-e2a/README.md`.
 - [ ] JWT access-token verification tetap V4; opaque token introspection memakai TLS/trusted endpoint, credentials terpisah, bounded cache+deadline/singleflight dan fail-closed. Uji inactive/expired/outage/cache eviction serta ID/refresh token rejection.
 - [ ] Coarse scopes/claims/roles berasal identity tervalidasi; buang identity header client dan uji cross-tenant deny. Admin role bukan role pengguna API. **E2b1 (JWT saja):** identity dari JWT yang sudah diverifikasi, policy `authorization` (403 `forbidden`), strip `x-zaaf-auth*` dari request klien dan forward dari identity; sumber lain (introspection, API key, client cert) mengikuti di E2b2 dan E2c.
-- [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit.
+- [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit. **E2d-1 (pemetaan statis) selesai:** listener `client_auth`, policy `client_cert`, kedaluwarsa dan revocation per request, generasi trust bundle, tanpa resumption, hot reload CA; bukti di `docs/ACCEPTANCE_MATRIX.md` (FR-35). Sisa untuk mencentang kotak ini: key set `client_cert` dari control plane dan latensi revocation (E2d-2, setelah E2b2).
 - [ ] Tunjukkan batas outage/revocation per mode. Tidak menambah OAuth authorization server atau password database pengguna API.
 
 ### E3 — upstream health, ejection dan circuit breaker

@@ -70,6 +70,7 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
   // Listed and kept, never edited here: `original` is never an authorization policy.
   authorization: [],
   response_cache: [],
+  client_cert: [],
 };
 
 function withPolicy(config: GatewayConfig, previousId: string | null, policy: Policy): GatewayConfig {
@@ -105,7 +106,7 @@ function PolicyEditor() {
           isEditablePolicyKind(kind) && kind !== 'response_cache'
           ? blankPolicy(kind)
           : undefined
-        : draft.spec.policies.find((p) => p.id === policyId && p.kind !== 'authorization'),
+        : draft.spec.policies.find((p) => p.id === policyId && p.kind !== 'authorization' && p.kind !== 'client_cert'),
     // The original is captured once per policy; later draft changes must not reset the form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [policyId, kind],

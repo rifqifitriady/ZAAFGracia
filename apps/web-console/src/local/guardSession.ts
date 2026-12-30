@@ -41,5 +41,6 @@ export function guardSession(api: ConsoleApi, onLost: (kind: Lost) => void): Con
     getActivity: guard((query?: ActivityQuery) => api.getActivity(query)),
     adoptLive: guard((seq: number, id: string) => api.adoptLive(seq, id)),
     getTraffic: guard((window: TrafficWindow) => api.getTraffic(window)),
+    getTrafficHistory: guard((route?: string) => api.getTrafficHistory(route)),
   };
 }

@@ -88,15 +88,19 @@ pub(crate) fn set_identity_headers(request: &mut RequestHeader, identity: &Ident
 /// plugins' header changes (`shape`) were applied: strip the reserved family
 /// again so nothing they added survives, remove the caller's credential when
 /// the policy says so, then set the identity headers from the validated
-/// identity. Returns how many identity header values were dropped for size.
+/// identity. `remove_authorization` is the verdict of the policy step: a
+/// verified JWT policy says `forward_credential: false`, whichever identity
+/// the request ended up with (`Evaluation::drop_authorization`). Returns how
+/// many identity header values were dropped for size.
 pub(crate) fn finish_upstream_request(
     request: &mut RequestHeader,
     identity: Option<&Identity>,
+    remove_authorization: bool,
     shape: impl FnOnce(&mut RequestHeader) -> Result<()>,
 ) -> Result<u8> {
     shape(request)?;
     strip_reserved(request);
-    if identity.is_some_and(|identity| !identity.forward_credential) {
+    if remove_authorization || identity.is_some_and(|identity| !identity.forward_credential) {
         remove_credential(request);
     }
     match identity.filter(|identity| identity.forward) {
@@ -305,7 +309,7 @@ mod tests {
             ("authorization", "Bearer placeholder"),
             ("x_zaaf_auth_consumer", "jwt:client-sent"),
         ]);
-        let dropped = finish_upstream_request(&mut r, Some(&id), |request| {
+        let dropped = finish_upstream_request(&mut r, Some(&id), false, |request| {
             // What a filter or a plugin could have added, in spellings a client could use.
             request.append_header("X_ZAAF_AUTH_ROLES", "admin")?;
             request.append_header("x-zaaf-auth-tenant", "other")?;
@@ -339,7 +343,7 @@ mod tests {
         let mut id = identity(json!({}), "alice");
         id.forward = false;
         let mut r = request(&[("host", "a")]);
-        finish_upstream_request(&mut r, Some(&id), |request| {
+        finish_upstream_request(&mut r, Some(&id), false, |request| {
             request
                 .append_header("x_zaaf_auth_consumer", "jwt:root")
                 .map(|_| ())
@@ -348,7 +352,7 @@ mod tests {
         assert_eq!(names(&r), ["host"]);
         // No identity at all (a route without a JWT policy): same.
         let mut r = request(&[("host", "a")]);
-        finish_upstream_request(&mut r, None, |request| {
+        finish_upstream_request(&mut r, None, false, |request| {
             request
                 .append_header("X-Zaaf-Auth-Method", "jwt")
                 .map(|_| ())
@@ -363,7 +367,7 @@ mod tests {
         id.forward = false;
         id.forward_credential = false;
         let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
-        finish_upstream_request(&mut r, Some(&id), |request| {
+        finish_upstream_request(&mut r, Some(&id), false, |request| {
             request
                 .append_header("Authorization", "Bearer added")
                 .map(|_| ())
@@ -373,7 +377,19 @@ mod tests {
         // The default keeps it.
         id.forward_credential = true;
         let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
-        finish_upstream_request(&mut r, Some(&id), |_| Ok(())).unwrap();
+        finish_upstream_request(&mut r, Some(&id), false, |_| Ok(())).unwrap();
         assert_eq!(names(&r), ["authorization", "host"]);
+    }
+
+    #[test]
+    fn a_verified_token_policy_that_does_not_forward_removes_the_credential_of_any_identity() {
+        // The identity is a certificate's (forwarding its credential), the
+        // policy step saw a verified token whose policy does not forward.
+        let mut id = identity(json!({}), "alice");
+        id.forward = false;
+        id.forward_credential = true;
+        let mut r = request(&[("host", "a"), ("authorization", "Bearer placeholder")]);
+        finish_upstream_request(&mut r, Some(&id), true, |_| Ok(())).unwrap();
+        assert_eq!(names(&r), ["host"]);
     }
 }

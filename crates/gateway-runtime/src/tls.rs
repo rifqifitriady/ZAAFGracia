@@ -15,7 +15,10 @@ use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::ALPN;
 use pingora::protocols::tls::CaType;
 
-use crate::cert_cell::{CellAccept, CertCell, LeafMaterial, ListenerCerts, listener_certs};
+use crate::cert_cell::{
+    CellAccept, CertCell, LeafMaterial, ListenerCerts, Registrations, listener_certs,
+};
+use crate::client_auth::{ClientAuthAccept, TrustCell, harden};
 
 /// A TLS file is missing or cannot be read. `serve` exits 3.
 pub const TLS_UNAVAILABLE: &str = "TLS_UNAVAILABLE";
@@ -44,16 +47,16 @@ pub fn listener_tls_with(
 ) -> Result<Vec<Option<TlsSettings>>, Problem> {
     // The cells are registered only once every listener was built: a failure
     // on a later listener leaves nothing behind.
-    let mut cells = Vec::new();
+    let mut registrations = Registrations::default();
     let settings = listeners
         .iter()
         .enumerate()
         .map(|(i, listener)| match &listener.tls {
-            Some(tls) => listener_settings(i, listener, tls, bundle, &mut cells).map(Some),
+            Some(tls) => listener_settings(i, listener, tls, bundle, &mut registrations).map(Some),
             None => Ok(None),
         })
         .collect::<Result<Vec<_>, Problem>>()?;
-    certs.install(cells);
+    certs.install(registrations);
     Ok(settings)
 }
 
@@ -112,7 +115,7 @@ fn listener_settings(
     listener: &CompiledListener,
     tls: &ListenerTls,
     bundle: &SecretBundle,
-    cells: &mut Vec<(String, Arc<CertCell>)>,
+    registrations: &mut Registrations,
 ) -> Result<TlsSettings, Problem> {
     let alpn = if listener.http2 { ALPN::H2H1 } else { ALPN::H1 };
     match tls.source() {
@@ -135,19 +138,32 @@ fn listener_settings(
             // The key bytes were only needed to parse the key.
             wipe(&mut key_pem);
             let leaf = leaf?;
-            let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
-                .map_err(|_| leaf_problem(&cert_pointer))?;
-            builder
+            // A listener with `client_auth` takes its trust bundle per
+            // handshake, so its settings carry the callback; the certificate
+            // is still the acceptor's own.
+            let trust = client_auth_cell(index, listener, bundle, registrations)?;
+            let mut settings = match &trust {
+                Some(cell) => TlsSettings::with_callbacks(Box::new(ClientAuthAccept::new(
+                    Arc::clone(cell),
+                    None,
+                )))
+                .map_err(|_| leaf_problem(&cert_pointer))?,
+                None => TlsSettings::from(
+                    SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
+                        .map_err(|_| leaf_problem(&cert_pointer))?,
+                ),
+            };
+            settings
                 .set_certificate(&leaf.chain[0])
                 .map_err(|_| invalid_chain(&cert_pointer))?;
             for intermediate in &leaf.chain[1..] {
-                builder
+                settings
                     .add_extra_chain_cert(intermediate.clone())
                     .map_err(|_| invalid_chain(&cert_pointer))?;
             }
-            builder
+            settings
                 .set_private_key(leaf.key())
-                .and_then(|()| builder.check_private_key())
+                .and_then(|()| settings.check_private_key())
                 .map_err(|_| {
                     Problem::new(
                         TLS_INVALID,
@@ -155,7 +171,7 @@ fn listener_settings(
                         "private key does not match the certificate",
                     )
                 })?;
-            let mut settings = TlsSettings::from(builder);
+            apply_client_auth(&mut settings, listener, index)?;
             settings.set_alpn(alpn);
             Ok(settings)
         }
@@ -173,14 +189,54 @@ fn listener_settings(
                 &key_pointer,
             )?;
             let cell = Arc::new(CertCell::new(leaf));
-            cells.push((listener.id.clone(), Arc::clone(&cell)));
-            let mut settings = TlsSettings::with_callbacks(Box::new(CellAccept::new(cell)))
-                .map_err(|_| leaf_problem(&cert_pointer))?;
+            registrations
+                .cells
+                .push((listener.id.clone(), Arc::clone(&cell)));
+            let accept: Box<dyn pingora::listeners::TlsAccept + Send + Sync> =
+                match client_auth_cell(index, listener, bundle, registrations)? {
+                    Some(trust) => Box::new(ClientAuthAccept::new(trust, Some(cell))),
+                    None => Box::new(CellAccept::new(cell)),
+                };
+            let mut settings =
+                TlsSettings::with_callbacks(accept).map_err(|_| leaf_problem(&cert_pointer))?;
+            apply_client_auth(&mut settings, listener, index)?;
             settings.set_alpn(alpn);
             Ok(settings)
         }
         None => Err(leaf_problem(&format!("/spec/listeners/{index}/tls"))),
     }
+}
+
+/// The trust cell of a listener with `client_auth`, registered with the
+/// others; `None` for a listener without it.
+fn client_auth_cell(
+    index: usize,
+    listener: &CompiledListener,
+    bundle: &SecretBundle,
+    registrations: &mut Registrations,
+) -> Result<Option<Arc<TrustCell>>, Problem> {
+    let Some(auth) = &listener.client_auth else {
+        return Ok(None);
+    };
+    let trust = crate::cert_cell::read_trust(index, &auth.ca, bundle)?;
+    let cell = Arc::new(TrustCell::new(trust));
+    registrations
+        .trust
+        .push((listener.id.clone(), Arc::clone(&cell)));
+    Ok(Some(cell))
+}
+
+/// The acceptor settings of `client_auth` (mode, depth, no resumption).
+fn apply_client_auth(
+    settings: &mut TlsSettings,
+    listener: &CompiledListener,
+    index: usize,
+) -> Result<(), Problem> {
+    let Some(auth) = &listener.client_auth else {
+        return Ok(());
+    };
+    harden(settings, auth.mode, auth.max_chain_depth)
+        .map_err(|_| leaf_problem(&format!("/spec/listeners/{index}/client_auth")))
 }
 
 fn read(path: &str, pointer: &str, what: &str) -> Result<Vec<u8>, Problem> {
@@ -258,6 +314,7 @@ mod tests {
                 private_key_ref: None,
             }),
             client_ip: None,
+            client_auth: None,
         }
     }
 
