@@ -50,8 +50,10 @@ struct Exception {
 const EXCEPTIONS: &[Exception] = &[];
 
 /// The generator makes a few schemas that pass a size cap (a node cap, for example); `compile`
-/// refuses those with `LimitExceeded` and they are skipped, not compared. Seen: 2 in 3,000.
-const MAX_GENERATED_OVER_A_CAP: usize = 30;
+/// refuses those with `LimitExceeded` and they are skipped, not compared. The generator is
+/// deterministic, so these are exactly the seeds that do it: a change to the generator or to a
+/// cap moves this list on purpose, and a seed that starts or stops being refused fails the test.
+const OVER_A_CAP: &[u64] = &[111, 2525];
 
 /// Schemas with a `pattern` among the generated ones: a generator that never made one would
 /// leave the regular-expression translation of the two sides uncompared.
@@ -231,10 +233,11 @@ fn the_reference_library_agrees_on_generated_schemas_and_instances() {
             Ok(compiled) => compiled,
             // a big random schema can pass a cap; anything else is a bug in the generator
             Err(rejected)
-                if rejected
-                    .problems
-                    .iter()
-                    .all(|p| p.code == SchemaCode::LimitExceeded) =>
+                if !rejected.problems.is_empty()
+                    && rejected
+                        .problems
+                        .iter()
+                        .all(|p| p.code == SchemaCode::LimitExceeded) =>
             {
                 over_a_cap.push(seed);
                 continue;
@@ -290,11 +293,7 @@ fn the_reference_library_agrees_on_generated_schemas_and_instances() {
         with_pattern >= MIN_GENERATED_WITH_PATTERN,
         "only {with_pattern} schemas with a pattern"
     );
-    assert!(
-        over_a_cap.len() <= MAX_GENERATED_OVER_A_CAP,
-        "{} schemas over a cap",
-        over_a_cap.len()
-    );
+    assert_eq!(over_a_cap, OVER_A_CAP, "schemas refused for a cap");
     assert!(
         disagreements.is_empty(),
         "{} disagreements, first 3:\n{}",

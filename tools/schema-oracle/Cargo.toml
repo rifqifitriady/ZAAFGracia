@@ -11,6 +11,11 @@ publish = false
 # not know this crate or the reference library, so neither can end up in a gateway binary.
 [workspace]
 
+# `Cargo.lock` here also records `gateway-schema` and its dependencies. When the gateway workspace
+# changes its version number, or `gateway-schema` gains or changes a dependency, refresh this lock
+# (`cargo update -p gateway-schema --manifest-path tools/schema-oracle/Cargo.toml`) in the same
+# change, or the oracle job fails because it runs with `--locked`.
+
 [dependencies]
 gateway-schema = { path = "../../crates/gateway-schema" }
 serde_json = "1"

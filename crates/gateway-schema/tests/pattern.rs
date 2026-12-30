@@ -181,6 +181,12 @@ fn the_program_size_limit_is_exactly_256_kib() {
     let (code, _, keyword) = only_problem(&json!({ "pattern": "^a{8187}$" }));
     assert_eq!(code, SchemaCode::LimitExceeded);
     assert_eq!(keyword.as_deref(), Some("pattern_size"));
+    // a dot repeated 255 times is over the program size limit, as it was before the rewrite
+    let (code, _, keyword) = only_problem(&json!({ "pattern": "^.{1,255}$" }));
+    assert_eq!(
+        (code, keyword.as_deref()),
+        (SchemaCode::LimitExceeded, Some("pattern_size"))
+    );
 }
 
 #[test]
@@ -214,12 +220,6 @@ fn the_usual_patterns_compile_within_the_limit_and_match_as_ecma_would() {
     let line = json!({ "pattern": "^.{1,100}$" });
     valid(&line, &json!("abc Set-Cookie: x"));
     invalid(&line, &json!("abc\rSet-Cookie: x"), Pattern, "");
-    // a dot repeated 255 times is over the program size limit, as it was before the rewrite
-    let (code, _, keyword) = only_problem(&json!({ "pattern": "^.{1,255}$" }));
-    assert_eq!(
-        (code, keyword.as_deref()),
-        (SchemaCode::LimitExceeded, Some("pattern_size"))
-    );
     let unicode_class = json!({ "pattern": "^[^\\W\\d]\\w{2,40}$" });
     valid(&unicode_class, &json!("abc_1"));
     invalid(&unicode_class, &json!("1abc"), Pattern, "");
@@ -506,6 +506,7 @@ fn constructs_ecma_262_does_not_have_or_reads_differently_are_refused() {
         "\\uD800",
         "\\uDC32",
         "\\uD83Da",
+        "\\uD83D\\uE000",
         "\\c",
         "\\c1",
         "[\\c_]",
@@ -678,9 +679,9 @@ fn unicode_property_classes_are_reported_once_per_pattern() {
 fn the_memory_the_configured_limits_bound_is_estimated() {
     // 128 patterns, 4 threads: 128 * (2 * 256 KiB + 4 * 2 * 256 KiB) = 320 MiB (an estimate of
     // the programs plus the lazy DFA caches, the parts the two limits bound; not a measurement)
-    assert_eq!(limits::regex_memory_bound(128, 4), 320 * 1024 * 1024);
-    assert_eq!(limits::regex_memory_bound(0, 4), 0);
-    assert!(limits::regex_memory_bound(128, 1) > limits::regex_memory_bound(64, 1));
+    assert_eq!(limits::regex_memory_estimate(128, 4), 320 * 1024 * 1024);
+    assert_eq!(limits::regex_memory_estimate(0, 4), 0);
+    assert!(limits::regex_memory_estimate(128, 1) > limits::regex_memory_estimate(64, 1));
 }
 
 #[test]
@@ -691,10 +692,15 @@ fn a_small_dfa_cache_costs_time_not_correctness() {
     let text = format!("{}z", "abcde".repeat(1_600));
     let started = Instant::now();
     let validation = check_with(&schema, &json!(text), &ValidateLimits::default());
-    assert!(matches!(
-        validation.verdict,
-        Verdict::Valid | Verdict::Violation(_)
-    ));
+    assert_eq!(validation.verdict, Verdict::Valid);
+    // the same text with a last character the pattern does not allow is a violation
+    let wrong = format!("{}w", "abcde".repeat(1_600));
+    let validation = check_with(&schema, &json!(wrong), &ValidateLimits::default());
+    assert!(
+        matches!(validation.verdict, Verdict::Violation(_)),
+        "{:?}",
+        validation.verdict
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "{:?}",

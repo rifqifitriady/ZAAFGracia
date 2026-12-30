@@ -95,18 +95,19 @@ fn deep_instances_cost_only_what_the_schema_looks_at() {
     let value = nested_arrays(50_000);
     let started = Instant::now();
     let validation = check_with(&schema, &value, &ValidateLimits::default());
+    // dropping 50,000 nested arrays on this thread would overflow its stack, so it is leaked
+    // before any assertion: a failure then shows its message and not a crash
+    std::mem::forget(value);
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_ne!(validation.verdict, Verdict::Internal);
     // the schema looks three levels down; nothing deeper is visited
     assert_eq!(validation.steps, 4);
-    // dropping 50,000 nested arrays on this thread would overflow its stack
-    std::mem::forget(value);
 }
 
 #[test]
 fn the_worst_case_at_the_default_budget_finishes_quickly() {
-    // a schema at the node cap whose every branch matches, on an array wide enough to use
-    // every step: the run ends on the step budget, and takes a small, bounded time
+    // the widest allowed `allOf` (16 branches) whose every branch matches, on an array wide
+    // enough to use every step: the run ends on the step budget, and takes a small, bounded time
     let schema = json!({ "items": { "allOf": [true, true, true, true, true, true, true, true,
                                               true, true, true, true, true, true, true, true] } });
     let value = Value::Array(vec![json!(1); 10_000]);

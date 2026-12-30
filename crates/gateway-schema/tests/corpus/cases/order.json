@@ -48,7 +48,7 @@
     ]
   },
   {
-    "description": "properties before additionalProperties before items before the combinators",
+    "description": "properties before additionalProperties before the combinators",
     "schema": { "properties": { "b": false }, "additionalProperties": false, "allOf": [false] },
     "tests": [
       { "description": "b", "instance": { "b": 1 }, "expect": { "keyword": "false", "pointer": "/b" } },

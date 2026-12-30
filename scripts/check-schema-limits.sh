@@ -15,10 +15,17 @@
 # Only the code above `#[cfg(test)]` of each file is changed, so a unit test is never mutated
 # into failing by its own expectation. The sources are changed in place and restored from a copy
 # on exit, also on failure and on Ctrl-C; no git command is used. A test run that fails to
-# compile is reported as BROKEN, not as killed. It builds the crate once per mutation, so it takes
-# minutes; it is run by hand after a change to the crate and is not part of CI.
+# compile is reported as BROKEN, not as killed. A limit that the code no longer uses is a failure
+# too: the script lists the limits by name, so a skipped one means a limit stopped being enforced
+# through `limits::`, or the list is out of date.
+#
+# It builds the crate once per mutation, so it takes minutes; it is run by hand after a change to
+# the crate and is not part of CI. It builds into a folder of its own, `target/schema-limits`, so
+# that the mutated crate never lands in the build folder of the other work and never waits for
+# its lock; set CARGO_TARGET_DIR to use another folder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/schema-limits}"
 
 crate=crates/gateway-schema
 backup="$(mktemp -d)"
@@ -38,6 +45,7 @@ trap 'exit 130' INT TERM
 survived=()
 killed=0
 broken=0
+skipped=0
 
 # Fails when the unmutated crate does not pass: every mutation would look killed.
 if ! cargo test -q -p gateway-schema --locked >/dev/null 2>&1; then
@@ -90,12 +98,13 @@ limits=(
 )
 # Not mutated here: REGEX_DFA_SIZE_LIMIT only caps the memory of the lazy search cache, so no
 # test can observe it; tests/constants.rs pins its value. The defaults of ValidateLimits are
-# pinned by validate_budget.rs. A limit that no code uses is skipped.
+# pinned by validate_budget.rs. A limit that no code uses is counted as a failure.
 for name in "${limits[@]}"; do
   reset_sources
   rewrite_limit "$name" '(usize::MAX / 2)'
   if ! changed; then
-    echo "skipped  limit $name (not used by the code)"
+    echo "SKIPPED  limit $name (not used by the code)"
+    skipped=$((skipped + 1))
     continue
   fi
   expect_killed "limit $name never reached"
@@ -144,6 +153,7 @@ mutations=(
   "compile.rs~~if l > u || (l == u && (*lower_exclusive || *upper_exclusive))~~if l > u || (l == u && false)"
   "compile.rs~~total.nodes = total.nodes.saturating_add(inner.nodes);~~total.nodes = total.nodes.max(inner.nodes);"
   "compile.rs~~chain: inner.chain.saturating_add(1),~~chain: inner.chain,"
+  "compile.rs~~if too_deep || too_long {~~if false {"
   "validate.rs~~self.charge(1 + text.len() as u64 / 64)?;~~self.charge(1)?;"
   "validate.rs~~if !pattern.is_match(text) {~~if pattern.is_match(text) {"
   "compile.rs~~Err(regex::Error::CompiledTooBig(_)) => {~~Err(regex::Error::CompiledTooBig(_)) if false => {"
@@ -159,6 +169,7 @@ mutations=(
   "pattern.rs~~.filter(char::is_ascii_alphabetic)~~.filter(char::is_ascii)"
   "pattern.rs~~'0' if !self.peek().is_some_and(|d| d.is_ascii_digit())~~'0' if true"
   "pattern.rs~~(0xD800..0xDC00).contains(&high)~~(0xD800..0xD800).contains(&high)"
+  "pattern.rs~~(0xDC00..0xE000).contains(&low)~~(0xDC00..0xE001).contains(&low)"
   "pattern.rs~~if !GENERAL_CATEGORIES.contains(&name.as_str()) {~~if false {"
   "pattern.rs~~self.unicode_property = true;~~self.unicode_property = false;"
   "pattern.rs~~'-' if inside => Ok(Escape::Char('-')),~~'-' => Ok(Escape::Char('-')),"
@@ -190,7 +201,7 @@ for entry in "${mutations[@]}"; do
   expect_killed "$file: ${from//\\n/ }"
 done
 
-echo "killed $killed, survived ${#survived[@]}, broken $broken"
-if [ "${#survived[@]}" -ne 0 ] || [ "$broken" -ne 0 ]; then
+echo "killed $killed, survived ${#survived[@]}, broken $broken, skipped $skipped"
+if [ "${#survived[@]}" -ne 0 ] || [ "$broken" -ne 0 ] || [ "$skipped" -ne 0 ]; then
   exit 1
 fi

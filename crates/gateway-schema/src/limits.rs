@@ -99,7 +99,7 @@ impl Default for ValidateLimits {
 /// the literal prefilters. Real patterns are far smaller (the usual e-mail pattern needs under
 /// 1 KiB), and two snapshots overlap while a reload is applied, so a caller that wants a figure
 /// for the process doubles the program part.
-pub const fn regex_memory_bound(patterns: usize, threads: usize) -> usize {
+pub const fn regex_memory_estimate(patterns: usize, threads: usize) -> usize {
     let per_thread = REGEX_DFA_SIZE_LIMIT
         .saturating_mul(2)
         .saturating_mul(threads);
