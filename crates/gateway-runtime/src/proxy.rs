@@ -982,6 +982,16 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::ClientCert(reason) => PolicyOutcome::AuthRejected {
             reason: reason.as_str(),
         },
+        Rejection::MalformedToken => PolicyOutcome::AuthRejected {
+            reason: "malformed",
+        },
+        Rejection::InactiveToken => PolicyOutcome::AuthRejected { reason: "inactive" },
+        Rejection::IntrospectionUnavailable => PolicyOutcome::AuthRejected {
+            reason: "unavailable",
+        },
+        // The miss limiter of an introspection policy: a 429 like a route limit, logged as
+        // an authentication refusal of its own so the two never share a counter.
+        Rejection::IntrospectionLimited { .. } => PolicyOutcome::AuthRejected { reason: "limited" },
     }
 }
 
@@ -2450,6 +2460,30 @@ mod tests {
             policy_outcome(&Rejection::InvalidToken),
             PolicyOutcome::AuthRejected { reason: "invalid" }
         );
+    }
+
+    #[test]
+    fn introspection_refusals_have_closed_reasons_of_their_own() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        for (rejection, reason) in [
+            (Rejection::MalformedToken, "malformed"),
+            (Rejection::InactiveToken, "inactive"),
+            (Rejection::IntrospectionUnavailable, "unavailable"),
+            (
+                Rejection::IntrospectionLimited {
+                    retry_after_secs: 3,
+                },
+                "limited",
+            ),
+        ] {
+            assert_eq!(
+                policy_outcome(&rejection),
+                PolicyOutcome::AuthRejected { reason },
+                "{rejection:?}"
+            );
+        }
     }
 
     #[test]

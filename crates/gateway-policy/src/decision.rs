@@ -68,6 +68,28 @@ pub enum Rejection {
     /// The client sees one 401 whatever the reason; the log and the metric
     /// carry it.
     ClientCert(ClientCertReason),
+    /// An `introspection` policy: the bearer token is empty of meaning before
+    /// any call is made (longer than 4096 bytes, or not the `b64token` grammar
+    /// of RFC 6750), or it was presented in a form that is not one clean
+    /// `Bearer` line. The client sees the same 401 as for `InvalidToken`; the
+    /// access log says `malformed`.
+    MalformedToken,
+    /// The introspection endpoint answered `active: false`, or an answer that
+    /// does not name this policy's issuer and audience. Same 401; the log says
+    /// `inactive`.
+    InactiveToken,
+    /// The endpoint cannot be asked or did not answer correctly (transport
+    /// failure, deadline, redirect, status other than 200, a body that is not
+    /// JSON or is too large), or the gateway has no capacity to ask. The
+    /// request is refused (fail closed); a cached answer is the only
+    /// exception and is never a rejection.
+    IntrospectionUnavailable,
+    /// The client's miss bucket of an `introspection` policy is empty: the
+    /// leader of a call would have been made and the budget of this client
+    /// address is spent. 429 `rate_limited` like a route limit, but a
+    /// rejection of its own so that the access log and the metrics tell the
+    /// two apart (`auth_reason` `limited`).
+    IntrospectionLimited { retry_after_secs: u64 },
 }
 
 impl Rejection {
@@ -77,12 +99,15 @@ impl Rejection {
             | Rejection::InvalidToken
             | Rejection::InvalidIdentity
             | Rejection::InvalidKey(_)
-            | Rejection::ClientCert(_) => 401,
+            | Rejection::ClientCert(_)
+            | Rejection::MalformedToken
+            | Rejection::InactiveToken => 401,
             Rejection::Forbidden => 403,
             Rejection::KeysUnavailable
             | Rejection::CredentialsUnavailable
-            | Rejection::CredentialsStale => 503,
-            Rejection::RateLimited { .. } => 429,
+            | Rejection::CredentialsStale
+            | Rejection::IntrospectionUnavailable => 503,
+            Rejection::RateLimited { .. } | Rejection::IntrospectionLimited { .. } => 429,
         }
     }
 
@@ -93,12 +118,17 @@ impl Rejection {
             | Rejection::InvalidToken
             | Rejection::InvalidIdentity
             | Rejection::InvalidKey(_)
-            | Rejection::ClientCert(_) => "unauthorized",
+            | Rejection::ClientCert(_)
+            | Rejection::MalformedToken
+            | Rejection::InactiveToken => "unauthorized",
             Rejection::Forbidden => "forbidden",
             Rejection::KeysUnavailable => "jwks_unavailable",
             Rejection::CredentialsUnavailable => "credentials_unavailable",
             Rejection::CredentialsStale => "credentials_stale",
-            Rejection::RateLimited { .. } => "rate_limited",
+            Rejection::IntrospectionUnavailable => "introspection_unavailable",
+            Rejection::RateLimited { .. } | Rejection::IntrospectionLimited { .. } => {
+                "rate_limited"
+            }
         }
     }
 
@@ -110,9 +140,14 @@ impl Rejection {
             Rejection::InvalidToken => Some("invalid"),
             Rejection::InvalidIdentity => Some("identity"),
             Rejection::InvalidKey(reason) => Some(reason.as_str()),
-            Rejection::CredentialsUnavailable => Some("unavailable"),
+            Rejection::CredentialsUnavailable | Rejection::IntrospectionUnavailable => {
+                Some("unavailable")
+            }
             Rejection::CredentialsStale => Some("stale_set"),
             Rejection::ClientCert(reason) => Some(reason.as_str()),
+            Rejection::MalformedToken => Some("malformed"),
+            Rejection::InactiveToken => Some("inactive"),
+            Rejection::IntrospectionLimited { .. } => Some("limited"),
             Rejection::KeysUnavailable | Rejection::Forbidden | Rejection::RateLimited { .. } => {
                 None
             }
@@ -126,7 +161,10 @@ impl Rejection {
     pub fn headers(self) -> Vec<(&'static str, String)> {
         match self {
             Rejection::MissingToken => vec![("www-authenticate", "Bearer".into())],
-            Rejection::InvalidToken | Rejection::InvalidIdentity => {
+            Rejection::InvalidToken
+            | Rejection::InvalidIdentity
+            | Rejection::MalformedToken
+            | Rejection::InactiveToken => {
                 vec![("www-authenticate", "Bearer error=\"invalid_token\"".into())]
             }
             // A certificate is not offered in a challenge: there is no scheme
@@ -136,8 +174,10 @@ impl Rejection {
             | Rejection::CredentialsUnavailable
             | Rejection::CredentialsStale
             | Rejection::Forbidden
-            | Rejection::ClientCert(_) => vec![],
-            Rejection::RateLimited { retry_after_secs } => {
+            | Rejection::ClientCert(_)
+            | Rejection::IntrospectionUnavailable => vec![],
+            Rejection::RateLimited { retry_after_secs }
+            | Rejection::IntrospectionLimited { retry_after_secs } => {
                 vec![("retry-after", retry_after_secs.to_string())]
             }
         }

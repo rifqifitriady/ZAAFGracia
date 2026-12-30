@@ -79,9 +79,30 @@ impl RateLimiter {
         max_per_shard: usize,
         shards: usize,
     ) -> Self {
+        Self::build(
+            rate_per_second.max(1) as f64,
+            burst.max(1) as f64,
+            max_per_shard,
+            shards,
+        )
+    }
+
+    /// `limit` requests per minute, in a bucket of `limit` tokens that starts
+    /// full and refills at `limit / 60` tokens per second (the introspection
+    /// miss limiter, `miss_limit_per_ip`, spec 6.3).
+    pub fn per_minute(limit: u64) -> Self {
+        Self::build(
+            limit.max(1) as f64 / 60.0,
+            limit.max(1) as f64,
+            MAX_TRACKED_KEYS / SHARDS,
+            SHARDS,
+        )
+    }
+
+    fn build(rate: f64, burst: f64, max_per_shard: usize, shards: usize) -> Self {
         Self {
-            rate: rate_per_second.max(1) as f64,
-            burst: burst.max(1) as f64,
+            rate,
+            burst,
             max_per_shard: max_per_shard.max(1),
             hasher: RandomState::new(),
             shards: (0..shards.max(1))
@@ -120,6 +141,25 @@ impl RateLimiter {
         shard.next_evictable_at = shard.next_evictable_at.map(|at| at.min(full_at));
         shard.buckets.insert(key.to_string(), bucket);
         admission
+    }
+
+    /// Gives one token back to `key`'s bucket (never above `burst`): a charge
+    /// that bought nothing. The introspection miss limiter refunds a call that
+    /// failed or that was never made. A key without a bucket (dropped because
+    /// it had refilled completely) has nothing to take back.
+    pub fn refund(&self, key: &str, now: Instant) {
+        let index = (self.hasher.hash_one(key) as usize) % self.shards.len();
+        let mut shard = self.shards[index].lock().unwrap_or_else(|e| e.into_inner());
+        let full_at = match shard.buckets.get_mut(key) {
+            Some(bucket) => {
+                self.refill(bucket, now);
+                bucket.tokens = (bucket.tokens + 1.0).min(self.burst);
+                self.full_at(bucket)
+            }
+            None => return,
+        };
+        // A refund moves the instant at which the bucket is full again earlier.
+        shard.next_evictable_at = shard.next_evictable_at.map(|at| at.min(full_at));
     }
 
     /// Drops every completely refilled bucket and records when the earliest
@@ -179,6 +219,28 @@ fn whole_seconds(seconds: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refunded_token_can_be_spent_again_and_never_exceeds_the_burst() {
+        let limiter = RateLimiter::per_minute(2);
+        let t0 = Instant::now();
+        assert_eq!(limiter.check("a", t0), Admission::Allowed);
+        assert_eq!(limiter.check("a", t0), Admission::Allowed);
+        assert!(matches!(limiter.check("a", t0), Admission::Limited { .. }));
+        limiter.refund("a", t0);
+        assert_eq!(limiter.check("a", t0), Admission::Allowed);
+        assert!(matches!(limiter.check("a", t0), Admission::Limited { .. }));
+        // Refunds on a bucket that is not empty stop at the burst.
+        limiter.refund("a", t0);
+        limiter.refund("a", t0);
+        limiter.refund("a", t0);
+        assert_eq!(limiter.check("a", t0), Admission::Allowed);
+        assert_eq!(limiter.check("a", t0), Admission::Allowed);
+        assert!(matches!(limiter.check("a", t0), Admission::Limited { .. }));
+        // A key that was never charged has nothing to refund.
+        limiter.refund("never-seen", t0);
+        assert_eq!(limiter.check("never-seen", t0), Admission::Allowed);
+    }
 
     fn scans(limiter: &RateLimiter) -> usize {
         limiter.shards[0].lock().unwrap().scans

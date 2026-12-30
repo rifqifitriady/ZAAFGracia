@@ -10,6 +10,7 @@ mod client_cert;
 pub mod credential_set;
 mod decision;
 mod identity;
+mod introspection;
 mod jwks;
 mod jwt;
 mod policy_set;
@@ -24,6 +25,12 @@ pub use decision::{KeyReason, Rejection};
 pub use identity::{
     AuthMethod, Identity, IdentityInvalid, IdentityRules, MAX_VALUE_BYTES, MAX_VALUES,
     is_consumer_id, is_slug,
+};
+pub use introspection::{
+    Bearer, Cached, InFlight, Introspection, MAX_RESPONSE_BYTES,
+    MAX_TOKEN_BYTES as MAX_INTROSPECTION_TOKEN_BYTES, Permit, ResponseError,
+    SKEW as INTROSPECTION_SKEW, Settings as IntrospectionSettings, TokenHash, TokenRefusal,
+    Verdict, opaque_bearer,
 };
 pub use jwks::{
     EARLY_REFRESH_INTERVAL, JwksCache, JwksError, KeySet, MAX_JWKS_BYTES, MAX_JWKS_ENTRIES,

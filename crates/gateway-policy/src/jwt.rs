@@ -248,7 +248,7 @@ pub fn validate_verified(
 /// Whether the top-level claim `required.name` is a string equal to one of
 /// `required.one_of`, or an array of strings that holds one. Any other shape
 /// (a number, an object, an array with a non-string) is not a match.
-fn claim_has_one_of(claims: &Map<String, Value>, required: &ClaimMatch) -> bool {
+pub(crate) fn claim_has_one_of(claims: &Map<String, Value>, required: &ClaimMatch) -> bool {
     let wanted = |value: &str| required.one_of.iter().any(|v| v == value);
     match claims.get(&required.name) {
         Some(Value::String(value)) => wanted(value),

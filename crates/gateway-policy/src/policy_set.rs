@@ -17,6 +17,7 @@ use crate::authorization::Authorization;
 use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules};
 use crate::decision::{KeyReason, Rejection};
 use crate::identity::{AuthMethod, Identity, IdentityRules};
+use crate::introspection::{Bearer, Introspection, TokenRefusal, opaque_bearer};
 use crate::jwks::JwksCache;
 use crate::jwt::{JwtError, JwtRules, bearer_token, validate_verified};
 use crate::rate_limit::{Admission, RateLimiter};
@@ -64,6 +65,10 @@ enum PolicyState {
     /// An `authorization` policy: stateless, evaluated after the route's
     /// authenticators and before its rate limits.
     Authorization(Authorization),
+    /// An `introspection` policy: the answer cache, the in-flight bound and
+    /// the miss limiter. The call is made by the runtime before the decision,
+    /// which receives its result (`decide_with_bearer`).
+    Introspection(Arc<Introspection>),
     /// An `api_key` policy. The key set is not owned here: `set` is the
     /// process-level handle the control-plane channel writes to.
     ApiKey {
@@ -244,7 +249,7 @@ fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyS
         },
         Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
-        Policy::Introspection(_) => PolicyState::Native,
+        Policy::Introspection(i) => PolicyState::Introspection(Arc::new(Introspection::new(i))),
     })
 }
 
@@ -342,7 +347,7 @@ impl PolicySet {
                     | Policy::ClientCert(_)
                     | Policy::ResponseCache(_)
                     | Policy::ApiKey(_) => None,
-                    Policy::Introspection(_) => None,
+                    Policy::Introspection(_) => Some("introspection"),
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {
@@ -381,9 +386,33 @@ impl PolicySet {
                 | PolicyState::Authorization(_)
                 | PolicyState::ClientCert(_)
                 | PolicyState::ApiKey { .. }
+                | PolicyState::Introspection(_)
                 | PolicyState::Native => None,
             })
             .collect()
+    }
+
+    /// The state of every `introspection` policy, for the runtime to bind a
+    /// client to.
+    pub fn introspections(&self) -> Vec<Arc<Introspection>> {
+        self.by_id
+            .values()
+            .filter_map(|prepared| match prepared.state.as_ref() {
+                PolicyState::Introspection(state) => Some(Arc::clone(state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `introspection` policy a route binds (`compile_config` allows at
+    /// most one bearer-type policy per route).
+    pub fn introspection_for(&self, policy_ids: &[String]) -> Option<Arc<Introspection>> {
+        policy_ids.iter().find_map(|id| {
+            match self.by_id.get(id).map(|prepared| prepared.state.as_ref()) {
+                Some(PolicyState::Introspection(state)) => Some(Arc::clone(state)),
+                _ => None,
+            }
+        })
     }
 
     /// The settings fingerprint the state of policy `id` was built from.
@@ -438,6 +467,40 @@ impl PolicySet {
         keys: &[KeyHeader<'_>],
         now: Now,
     ) -> Evaluation {
+        self.decide_with_keys_and_bearer(policy_ids, request, keys, None, now)
+    }
+
+    /// `decide`, for a route whose `introspection` policy the runtime has
+    /// already asked: `bearer` is what the policy made of the request's
+    /// credential. See `decide_with_keys_and_bearer`.
+    pub fn decide_with_bearer(
+        &self,
+        policy_ids: &[String],
+        request: RequestFacts<'_>,
+        now: Now,
+        bearer: Option<&Bearer>,
+    ) -> Evaluation {
+        self.decide_with_keys_and_bearer(policy_ids, request, &[], bearer, now)
+    }
+
+    /// `decide_with`, for a route that may also bind an `introspection`
+    /// policy: `bearer` is what that policy made of the request's credential.
+    /// It is one more authenticator under the rule above: a credential that
+    /// was presented and refused (`Bearer::Failed`) refuses the request at once,
+    /// also when another authenticator would have vouched for it; one that was
+    /// not presented (`Bearer::Absent`) leaves the request to the route's other
+    /// authenticators and is `MissingToken` when there are none. With no
+    /// `bearer` at all (the runtime did not ask) a presented Bearer credential
+    /// is refused (`IntrospectionUnavailable`), so a step that forgot to ask
+    /// cannot let a request through; a request that presents none is `Absent`.
+    pub fn decide_with_keys_and_bearer(
+        &self,
+        policy_ids: &[String],
+        request: RequestFacts<'_>,
+        keys: &[KeyHeader<'_>],
+        bearer: Option<&Bearer>,
+        now: Now,
+    ) -> Evaluation {
         let mut identity: Option<Identity> = None;
         let mut attempt: Option<Attempt> = None;
         let mut authenticators = 0;
@@ -472,6 +535,18 @@ impl PolicySet {
                     AuthMethod::ApiKey,
                     self.check_api_key(id, prepared, keys, now),
                 ),
+                PolicyState::Introspection(_) => (
+                    AuthMethod::Introspection,
+                    match bearer {
+                        Some(Bearer::Verified(found)) => Presented::Verified(found.clone()),
+                        Some(Bearer::Absent) => Presented::Absent,
+                        Some(Bearer::Failed(rejection)) => Presented::Failed(*rejection),
+                        None => match opaque_bearer(request.authorization) {
+                            Err(TokenRefusal::Missing) => Presented::Absent,
+                            _ => Presented::Failed(Rejection::IntrospectionUnavailable),
+                        },
+                    },
+                ),
                 PolicyState::ClientCert(rules) => (
                     AuthMethod::ClientCert,
                     match rules.authenticate(id, request.client_cert, unix_seconds(now.wall)) {
@@ -499,7 +574,8 @@ impl PolicySet {
                 }
                 Presented::Verified(found) => {
                     drop_authorization |=
-                        found.method == AuthMethod::Jwt && !found.forward_credential;
+                        matches!(found.method, AuthMethod::Jwt | AuthMethod::Introspection)
+                            && !found.forward_credential;
                     if identity.is_none() {
                         identity = Some(*found);
                         attempt = Some(this);
@@ -708,7 +784,7 @@ impl PolicySet {
         let has_bearer = policy_ids.iter().any(|id| {
             matches!(
                 self.by_id.get(id).map(|p| p.state.as_ref()),
-                Some(PolicyState::Jwt { .. })
+                Some(PolicyState::Jwt { .. } | PolicyState::Introspection(_))
             )
         });
         let challenge = |value: String| ("www-authenticate", value);
@@ -800,12 +876,12 @@ pub struct Evaluation {
     pub rejection: Option<Rejection>,
     /// The authenticator the request met, when the route binds one.
     pub attempt: Option<Attempt>,
-    /// A JWT policy that verified this request says `forward_credential:
-    /// false`: the `Authorization` header must not reach the upstream. This
-    /// is a fact about the JWT policy, not about the identity: when a key
-    /// and a token are both presented and verified, the identity is the
-    /// first of them and this flag still follows the token. An `api_key` or
-    /// a certificate identity alone never sets it.
+    /// A JWT or introspection policy that verified this request says
+    /// `forward_credential: false`: the `Authorization` header must not reach
+    /// the upstream. This is a fact about that policy, not about the identity:
+    /// when a key and a token are both presented and verified, the identity is
+    /// the first of them and this flag still follows the token. An `api_key`
+    /// or a certificate identity alone never sets it.
     pub drop_authorization: bool,
 }
 
@@ -833,7 +909,7 @@ fn unix_seconds(wall: SystemTime) -> i64 {
 /// then refused as malformed). Leading spaces and tabs are skipped, because
 /// an upstream reads the value without them (HTTP/2 keeps them on the wire):
 /// a Bearer credential behind them is presented, and refused as malformed.
-fn not_bearer(value: &str) -> bool {
+pub(crate) fn not_bearer(value: &str) -> bool {
     let value = value.trim_start_matches([' ', '\t']);
     let scheme = value
         .split_once([' ', '\t'])
