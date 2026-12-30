@@ -230,6 +230,7 @@ fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyS
         },
         Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
+        Policy::Introspection(_) => PolicyState::Native,
     })
 }
 
@@ -326,6 +327,7 @@ impl PolicySet {
                     | Policy::ClientCert(_)
                     | Policy::ResponseCache(_)
                     | Policy::ApiKey(_) => None,
+                    Policy::Introspection(_) => None,
                 };
                 if let Some(kind) = kind {
                     resets.push(StateReset {

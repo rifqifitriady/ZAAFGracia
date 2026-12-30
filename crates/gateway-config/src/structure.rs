@@ -241,6 +241,9 @@ pub(crate) fn check(config: &NativeConfig, allow_empty_tables: bool) -> Vec<Prob
                 if let Some(identity) = &j.identity {
                     check_jwt_identity(&mut c, &format!("{p}/identity"), identity);
                 }
+                if let Some(required) = &j.required_claims {
+                    check_required_claims(&mut c, &format!("{p}/required_claims"), required);
+                }
             }
             Policy::IpAccess(a) => {
                 if a.allow.is_empty() && a.deny.is_empty() {
@@ -256,6 +259,7 @@ pub(crate) fn check(config: &NativeConfig, allow_empty_tables: bool) -> Vec<Prob
             Policy::ClientCert(cert) => {
                 c.problems.extend(crate::client_auth::check_policy(i, cert))
             }
+            Policy::Introspection(i) => check_introspection(&mut c, &p, i),
         }
     }
 
@@ -524,6 +528,79 @@ fn check_jwt_identity(c: &mut Checker, p: &str, identity: &JwtIdentity) {
         c.claim_name(&format!("{p}/tenant_claim"), name);
     }
     c.claim_names(&format!("{p}/claims"), &identity.claims, 0, 8, true);
+}
+
+/// `jwt.required_claims`: one to eight entries, each a claim name and one to
+/// sixteen values.
+fn check_required_claims(c: &mut Checker, p: &str, required: &[ClaimMatch]) {
+    c.min_items(p, required.len(), 1);
+    c.max_items(p, required.len(), 8);
+    for (k, claim) in required.iter().enumerate() {
+        c.claim_name(&format!("{p}/{k}/name"), &claim.name);
+        c.values(&format!("{p}/{k}/one_of"), &claim.one_of, 1, 16);
+    }
+}
+
+/// `kind: introspection` (spec 6.3): every number is inside the range of the
+/// spec table. Whether `endpoint` parses as an HTTPS URL with a DNS host is a
+/// compile check (`compile.rs`), like `jwks_url`.
+fn check_introspection(c: &mut Checker, p: &str, i: &IntrospectionPolicy) {
+    if !i.endpoint.starts_with("https://") {
+        c.problem(&format!("{p}/endpoint"), "must start with `https://`");
+    }
+    c.length(&format!("{p}/endpoint"), &i.endpoint, 0, 2048);
+    if let Some(ca) = &i.ca_file {
+        c.length(&format!("{p}/ca_file"), ca, 1, 512);
+    }
+    c.length(&format!("{p}/issuer"), &i.issuer, 1, 512);
+    c.length(&format!("{p}/audience"), &i.audience, 1, 512);
+    match &i.client_auth {
+        IntrospectionClientAuth::ClientSecretBasic {
+            client_id,
+            client_secret_ref,
+        } => {
+            c.claim_name(&format!("{p}/client_auth/client_id"), client_id);
+            c.identifier(
+                &format!("{p}/client_auth/client_secret_ref"),
+                client_secret_ref,
+            );
+        }
+        IntrospectionClientAuth::Bearer { token_ref } => {
+            c.identifier(&format!("{p}/client_auth/token_ref"), token_ref);
+        }
+    }
+    c.opt_range(&format!("{p}/timeout_ms"), i.timeout_ms, 100, 5000);
+    c.opt_range(
+        &format!("{p}/cache_ttl_seconds"),
+        i.cache_ttl_seconds,
+        0,
+        300,
+    );
+    c.opt_range(
+        &format!("{p}/negative_cache_seconds"),
+        i.negative_cache_seconds,
+        0,
+        60,
+    );
+    c.opt_range(
+        &format!("{p}/max_cache_entries"),
+        i.max_cache_entries,
+        100,
+        100_000,
+    );
+    c.opt_range(&format!("{p}/max_in_flight"), i.max_in_flight, 1, 256);
+    c.opt_range(
+        &format!("{p}/miss_limit_per_ip"),
+        i.miss_limit_per_ip,
+        1,
+        1000,
+    );
+    if let Some(identity) = &i.identity {
+        check_jwt_identity(c, &format!("{p}/identity"), identity);
+    }
+    if let Some(required) = &i.required_claims {
+        check_required_claims(c, &format!("{p}/required_claims"), required);
+    }
 }
 
 /// `kind: authorization` (E2b1). A policy that sets nothing would allow

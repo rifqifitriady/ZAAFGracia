@@ -448,7 +448,8 @@ pub fn compile_config(
             | Policy::Jwt(_)
             | Policy::ResponseCache(_)
             | Policy::ApiKey(_)
-            | Policy::ClientCert(_) => {}
+            | Policy::ClientCert(_)
+            | Policy::Introspection(_) => {}
         }
     }
     let cache_store = spec.response_cache_store.as_ref().map(compile_store);

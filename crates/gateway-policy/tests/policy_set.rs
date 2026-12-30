@@ -25,6 +25,8 @@ fn jwt_policy() -> Policy {
         identity: None,
         allow_any_authenticated: None,
         forward_credential: None,
+        token_profile: None,
+        required_claims: None,
     })
 }
 
@@ -221,6 +223,8 @@ fn subject_limits_are_per_issuer() {
             identity: None,
             allow_any_authenticated: None,
             forward_credential: None,
+            token_profile: None,
+            required_claims: None,
         })
     };
     let (key_a, key_b) = (common::rsa_key(2048), common::rsa_key(2048));

@@ -53,6 +53,8 @@ fn jwt_policy() -> Policy {
         identity: None,
         allow_any_authenticated: Some(true),
         forward_credential: None,
+        token_profile: None,
+        required_claims: None,
     })
 }
 

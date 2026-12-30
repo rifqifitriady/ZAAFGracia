@@ -31,6 +31,8 @@ fn jwt_with(identity: Option<Value>, forward_credential: Option<bool>) -> Policy
         identity: identity.map(|v| serde_json::from_value::<JwtIdentity>(v).expect("identity")),
         allow_any_authenticated: None,
         forward_credential,
+        token_profile: None,
+        required_claims: None,
     })
 }
 
