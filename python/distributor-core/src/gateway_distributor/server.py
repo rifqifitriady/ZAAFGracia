@@ -363,7 +363,7 @@ async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, co
     for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
     session.desired = snapshot  # every offer is the node's desired snapshot
     if not session.is_new(snapshot):
-        await _declare(d, session)  # the desired revision went back (a halted rollout): what it declares is served again
+        # The desired revision went back (a halted rollout): the stream's loop tells the lanes later in this turn.
         await _release(d, session, snapshot)
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
@@ -632,7 +632,9 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                         apply_deadline = sent
                 elif (lane_close := await d.lanes.on_message(session, message, loop.time())) is not None:
                     raise Close(grpc.StatusCode.UNAVAILABLE, lane_close)
-            await _declare(d, session)  # a retract can change the desired snapshot outside the loop
+            # Every turn, after the offers: a desired revision that went back (an offer that is not newer), or one a retract
+            # changed outside the loop, is what the lanes serve from now on, beside the newest.
+            await _declare(d, session)
             deferred = session.deferred
             if deferred is not None and session.in_flight is None and d.lanes.releasable(session, deferred):
                 session.deferred = None
