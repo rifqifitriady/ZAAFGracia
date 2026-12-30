@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gateway_config::Problem;
 use gateway_policy::api_key;
+use gateway_policy::credential_set::Denied;
 use gateway_policy::registry::Fence;
 use serde_json::{Map, Value, json};
 
@@ -36,15 +37,20 @@ pub const CONTACT_CAP: u64 = 4096;
 
 /// The credential fence: epochs, generations and revoked ids with their
 /// expiry. No verifier, key or consumer is ever written. The byte cap is the
-/// only bound, and it is sized for the most a node can hold. One tombstone is
-/// written as `["<16 characters>",<12 digits>],`: 34 bytes, 12 digits being
-/// the most `MAX_EXPIRY_UNIX` allows. A registry holds at most `MAX_KEY_SETS`
-/// (32) key sets, and a key set's fence at most 20,000 tombstones (10,000 in
-/// the live set and up to 10,000 remembered). 32 x 20,000 x 34 bytes is
-/// 21,760,000 bytes, plus under 200 bytes of header and fence per key set:
-/// about 21.8 MB, under the 24 MiB (25,165,824 bytes) below.
+/// only bound, and it is sized for the most a node can hold.
+///
+/// A revocation is one item of a key set's `tombstones` array: the id of an
+/// API key or of a client-certificate entry as 16 characters, or the hash of
+/// a certificate or of its key as `cert:<64 hex>` or `spki:<64 hex>`. The
+/// longest, `["cert:<64 hex>",<12 digits>],`, is 87 bytes (12 digits being the
+/// most `MAX_EXPIRY_UNIX` allows); an id is 34. A registry holds at most
+/// `MAX_KEY_SETS` (32) key sets, and a key set's fence at most 20,000
+/// revocations of both forms together (10,000 in the live set and up to
+/// 10,000 remembered). At the longest record, 32 x 20,000 x 87 bytes is
+/// 55,680,000 bytes, plus under 200 bytes of header and fence per key set:
+/// about 55.7 MB, under the 56 MiB (58,720,256 bytes) below.
 pub const CREDENTIALS_FILE: &str = "credentials.v1";
-pub const CREDENTIALS_CAP: u64 = 25_165_824;
+pub const CREDENTIALS_CAP: u64 = 58_720_256;
 pub const CACHE_DIRECTORY_INVALID: &str = "CACHE_DIRECTORY_INVALID";
 const POINTER: &str = "/cache/directory";
 const HEADER_PREFIX: &str = "zaaf-managed-cache 1 sha256=";
@@ -167,13 +173,22 @@ fn parse_fence(entry: &Value) -> Option<Fence> {
         epoch: entry.get("epoch")?.as_u64()?,
         generation: entry.get("generation")?.as_u64()?,
         tombstones: BTreeMap::new(),
+        denied: BTreeMap::new(),
     };
     for pair in entry.get("tombstones")?.as_array()? {
         let [lookup, until] = pair.as_array()?.as_slice() else {
             return None;
         };
-        let lookup = api_key::lookup_from_text(lookup.as_str()?)?;
-        fence.tombstones.insert(lookup, until.as_i64()?);
+        let (lookup, until) = (lookup.as_str()?, until.as_i64()?);
+        // A hash of a certificate or key has a prefix and a colon; an id is
+        // 16 characters of base32 and has none.
+        if lookup.contains(':') {
+            fence.denied.insert(Denied::from_text(lookup)?, until);
+        } else {
+            fence
+                .tombstones
+                .insert(api_key::lookup_from_text(lookup)?, until);
+        }
     }
     Some(fence)
 }
@@ -381,6 +396,12 @@ impl Cache {
                     .tombstones
                     .iter()
                     .map(|(lookup, until)| json!([api_key::lookup_text(lookup), until]))
+                    .chain(
+                        fence
+                            .denied
+                            .iter()
+                            .map(|(hash, until)| json!([hash.text(), until])),
+                    )
                     .collect();
                 (
                     id.clone(),

@@ -1159,6 +1159,7 @@ mod tests {
             "kubernetes_source",
             "credential_sets",
             "api_key",
+            "client_cert_sets",
         ] {
             assert!(names.contains(&name), "{name}");
         }

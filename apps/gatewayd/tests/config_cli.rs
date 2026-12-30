@@ -1674,6 +1674,59 @@ fn explain_lists_a_client_certificate_policy_beside_an_api_key_policy() {
 }
 
 #[test]
+fn explain_names_the_key_set_of_a_client_certificate_policy_that_has_one() {
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(key_document()).unwrap()).unwrap();
+    let listener = &mut doc["spec"]["listeners"][0];
+    listener["protocol"] = json!("HTTPS");
+    listener["tls"] = json!({
+        "certificate_file": "/etc/gateway/tls/server.pem",
+        "private_key_file": "/etc/gateway/tls/server.key"
+    });
+    listener["client_auth"] = json!({"ca_file": "/etc/gateway/tls/clients.pem"});
+    doc["spec"]["credential_sets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "partner-certs", "kind": "client_cert"}));
+    doc["spec"]["policies"].as_array_mut().unwrap().push(json!({
+        "id": "partner-mtls", "kind": "client_cert", "credential_set": "partner-certs"
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip-limit", "partner-mtls", "partner-authz"]);
+    let path = temp_file("explain-cert-set.json", &serde_json::to_vec(&doc).unwrap());
+    let args = [
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ];
+    let out = gatewayd(&[&args[..], &["--output", "json"]].concat());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        stdout_json(&out)["authentication"]["authenticators"],
+        json!([{
+            "policy_id": "partner-mtls", "method": "client_cert",
+            "credential_set": "partner-certs"
+        }])
+    );
+    let text = String::from_utf8_lossy(&gatewayd(&args).stdout).to_string();
+    assert!(
+        text.contains(
+            "authentication: client certificate `partner-mtls` (key set `partner-certs`)"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn explain_names_the_authenticators_and_the_key_set_but_no_value() {
     let path = key_document();
     let out = gatewayd(&[

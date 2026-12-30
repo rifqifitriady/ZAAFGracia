@@ -4,9 +4,10 @@
 //! not run, so `serve` refuses configurations that bind unavailable
 //! capabilities, and warns about configured values it does not apply yet.
 //! JWT and rate-limit policies, JWT identity and authorization policies, Lua
-//! plugins and Python plugins are enforced by this build. Credential sets
-//! and API key policies are enforced by a managed node only: a standalone
-//! process refuses them. The response cache
+//! plugins and Python plugins are enforced by this build. Credential sets,
+//! API key policies and client_cert policies with a `credential_set` are
+//! enforced by a managed node only: a standalone process refuses them. The
+//! response cache
 //! is enforced for public responses only: a `partition` other than `none`
 //! needs the identity work of E2 and is refused until then.
 
@@ -82,12 +83,20 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
             ));
         }
         for (i, policy) in spec.policies.iter().enumerate() {
-            if matches!(policy, Policy::ApiKey(_)) {
-                problems.push(Problem::new(
+            match policy {
+                Policy::ApiKey(_) => problems.push(Problem::new(
                     CAPABILITY_UNAVAILABLE,
                     format!("/spec/policies/{i}"),
                     "an api_key policy needs a managed node: the control plane sends the keys",
-                ));
+                )),
+                Policy::ClientCert(cert) if cert.credential_set.is_some() => {
+                    problems.push(Problem::new(
+                        CAPABILITY_UNAVAILABLE,
+                        format!("/spec/policies/{i}/credential_set"),
+                        "a client_cert policy with credential_set needs a managed node: the control plane sends the certificates",
+                    ))
+                }
+                _ => {}
             }
         }
         for (i, listener) in config.listeners.iter().enumerate() {
@@ -518,6 +527,58 @@ mod tests {
         // A cached route without a client certificate policy has no such warning.
         let plain = cached_route_with(serde_json::Value::Null, "none");
         assert!(said(&startup_warnings(&plain)).is_empty());
+    }
+
+    #[test]
+    fn a_standalone_document_with_a_credential_set_is_refused() {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let listener = &mut doc["spec"]["listeners"][0];
+        listener["protocol"] = serde_json::json!("HTTPS");
+        listener["tls"] = serde_json::json!({
+            "certificate_file": "/etc/gateway/a.pem", "private_key_file": "/etc/gateway/a.key"
+        });
+        listener["client_auth"] = serde_json::json!({"ca_file": "/etc/gateway/ca.pem"});
+        doc["spec"]["credential_sets"] =
+            serde_json::json!([{"id": "certs", "kind": "client_cert"}]);
+        doc["spec"]["policies"] = serde_json::json!([
+            {"id": "mtls", "kind": "client_cert", "credential_set": "certs",
+             "allow_any_authenticated": true}
+        ]);
+        doc["spec"]["routes"][0]["policy_ids"] = serde_json::json!(["mtls"]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let found: Vec<(&str, String)> = unavailable_capabilities_in(&config, Mode::Standalone)
+            .into_iter()
+            .map(|p| (p.code, p.pointer))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (CAPABILITY_UNAVAILABLE, "/spec/credential_sets".to_string()),
+                (
+                    CAPABILITY_UNAVAILABLE,
+                    "/spec/policies/0/credential_set".to_string()
+                ),
+            ]
+        );
+        assert!(unavailable_capabilities_in(&config, Mode::Managed).is_empty());
+        // The same policy with its mappings in the document needs nothing.
+        doc["spec"]["credential_sets"] = serde_json::json!([]);
+        doc["spec"]["policies"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("credential_set");
+        doc["spec"]["policies"][0]["mappings"] =
+            serde_json::json!([{"san_uri": "spiffe://acme/orders", "consumer": "orders"}]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        assert!(unavailable_capabilities_in(&config, Mode::Standalone).is_empty());
     }
 
     #[test]

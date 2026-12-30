@@ -12,7 +12,7 @@ use gateway_config::{CredentialSetDecl, JwksUrl, JwtPolicy, Policy, RateLimitKey
 
 use crate::api_key;
 use crate::authorization::Authorization;
-use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules};
+use crate::client_cert::{ClientCertEvidence, ClientCertReason, ClientCertRules, SetFailure};
 use crate::decision::{KeyReason, Rejection};
 use crate::identity::{AuthMethod, Identity, IdentityRules};
 use crate::jwks::JwksCache;
@@ -75,6 +75,18 @@ enum PolicyState {
     /// runtime's own steps, so `evaluate` skips them. Present so a bound
     /// policy id is known (an unknown id fails closed).
     Native,
+}
+
+impl PolicyState {
+    /// An authenticator whose answer depends on a key set a node may not hold
+    /// yet: an `api_key` policy, or a `client_cert` policy that names one.
+    fn reads_key_set(&self) -> bool {
+        match self {
+            PolicyState::ApiKey { .. } => true,
+            PolicyState::ClientCert(rules) => rules.set().is_some(),
+            _ => false,
+        }
+    }
 }
 
 /// The values of one request header an `api_key` policy reads. Every value
@@ -228,7 +240,9 @@ fn build_state(policy: &Policy, registry: &CredentialRegistry) -> Option<PolicyS
                 .unwrap_or(false),
             no_claims: Arc::from(Vec::new()),
         },
-        Policy::ClientCert(c) => PolicyState::ClientCert(ClientCertRules::from_config(c)),
+        Policy::ClientCert(c) => {
+            PolicyState::ClientCert(ClientCertRules::from_config_in(c, registry))
+        }
         Policy::IpAccess(_) | Policy::Cors(_) | Policy::ResponseCache(_) => PolicyState::Native,
     })
 }
@@ -457,16 +471,14 @@ impl PolicySet {
                 ),
                 PolicyState::ClientCert(rules) => (
                     AuthMethod::ClientCert,
-                    match rules.authenticate(id, request.client_cert, unix_seconds(now.wall)) {
-                        Ok(found) => Presented::Verified(Box::new(found)),
-                        Err(ClientCertReason::Missing) => Presented::Absent,
-                        Err(reason) => Presented::Failed(Rejection::ClientCert(reason)),
-                    },
+                    self.check_client_cert(id, rules, request, now),
                 ),
                 _ => continue,
             };
             authenticators += 1;
-            other_authenticator |= method != AuthMethod::ApiKey;
+            // Only a policy that reads a key set can be unavailable: any
+            // other authenticator of the route has an answer of its own.
+            other_authenticator |= !prepared.state.reads_key_set();
             challenge_bound |= method != AuthMethod::ClientCert;
             let this = Attempt {
                 policy_id: id.clone(),
@@ -560,6 +572,52 @@ impl PolicySet {
             rejection: None,
             attempt,
             drop_authorization,
+        }
+    }
+
+    /// A `client_cert` policy: the static rows, or the key set it names.
+    fn check_client_cert(
+        &self,
+        policy_id: &str,
+        rules: &ClientCertRules,
+        request: RequestFacts<'_>,
+        now: Now,
+    ) -> Presented {
+        let unix = unix_seconds(now.wall);
+        let Some(set) = rules.set() else {
+            return match rules.authenticate(policy_id, request.client_cert, unix) {
+                Ok(found) => Presented::Verified(Box::new(found)),
+                Err(ClientCertReason::Missing) => Presented::Absent,
+                Err(reason) => Presented::Failed(Rejection::ClientCert(reason)),
+            };
+        };
+        let posture = self.postures.get(set.id()).copied().unwrap_or_default();
+        let availability = set.availability(&posture, now.monotonic);
+        let presented = matches!(
+            request.client_cert,
+            Some(evidence) if *evidence != ClientCertEvidence::Refused(ClientCertReason::Missing)
+        );
+        let unusable = |rejection: Rejection| {
+            // With no certificate the set is still reported, so a route that
+            // binds only this set answers 503 and not a challenge nobody
+            // could answer (the same rule as for API keys).
+            if presented {
+                Presented::Failed(rejection)
+            } else {
+                Presented::AbsentUnavailable(rejection)
+            }
+        };
+        match rules.authenticate_with_set(policy_id, request.client_cert, unix, availability) {
+            Ok(found) => {
+                if availability == Availability::StaleAccepted {
+                    set.count_stale_accept();
+                }
+                Presented::Verified(Box::new(found))
+            }
+            Err(SetFailure::Refused(ClientCertReason::Missing)) => Presented::Absent,
+            Err(SetFailure::Refused(reason)) => Presented::Failed(Rejection::ClientCert(reason)),
+            Err(SetFailure::Unavailable) => unusable(Rejection::CredentialsUnavailable),
+            Err(SetFailure::Stale) => unusable(Rejection::CredentialsStale),
         }
     }
 

@@ -1,0 +1,95 @@
+{
+  "description": "Digest of a client-certificate key set (credentials design 5.2, client certificates 8.3). The text that is hashed (SHA-256, UTF-8) starts with the line `zaaf-client-cert-set-v1`, then one line per record, in this order: `c <id> <tenant> <scopes> <roles>` for each consumer by id (scopes and roles sorted, each written as `<byte length>:<text>` joined by commas, `-` when empty); `e <id> <match_kind> <match_value in hex> <consumer> <expires_at>` for each entry, by the 10 id bytes, where <id> is the 16-character upper-case unpadded base32 of the id; `t <id> <until>` for each revoked entry id, by id; `r <cert|spki> <hash in hex> <until>` for each denied hash, certificates first, then by hash. Every line ends with a line feed. Read by crates/gateway-policy/src/credential_set.rs and by the control plane's digest tests.",
+  "version": 1,
+  "sets": [
+    {
+      "name": "an empty set",
+      "consumers": [],
+      "entries": [],
+      "tombstones": [],
+      "denied": [],
+      "sha256_hex": "ab19baaecfdbfffa4693bdbbe3dd20f6874de8e25ffa81853f9643b894c41874"
+    },
+    {
+      "name": "three kinds of entry, two consumers, a tombstone and both kinds of denied hash",
+      "consumers": [
+        {
+          "id": "orders",
+          "tenant": "acme",
+          "scopes": [
+            "orders:write",
+            "orders:read"
+          ],
+          "roles": []
+        },
+        {
+          "id": "billing",
+          "tenant": "default",
+          "scopes": [],
+          "roles": [
+            "ops",
+            "admin"
+          ]
+        }
+      ],
+      "entries": [
+        {
+          "id_hex": "11111111111111111111",
+          "match_kind": "san_uri",
+          "match_value_hex": "7370696666653a2f2f61636d652f6f7264657273",
+          "consumer": "orders",
+          "expires_at": 2000
+        },
+        {
+          "id_hex": "02020202020202020202",
+          "match_kind": "san_dns",
+          "match_value_hex": "62696c6c696e672e61636d652e74657374",
+          "consumer": "billing",
+          "expires_at": 2500
+        },
+        {
+          "id_hex": "ffffffffffffffffffff",
+          "match_kind": "spki_sha256",
+          "match_value_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+          "consumer": "orders",
+          "expires_at": 3000
+        },
+        {
+          "id_hex": "03030303030303030303",
+          "match_kind": "san_uri",
+          "match_value_hex": "7370696666653a2f2f61636d652f6f7264657273",
+          "consumer": "billing",
+          "expires_at": 2600
+        }
+      ],
+      "tombstones": [
+        {
+          "id_hex": "09090909090909090909",
+          "until": 3000
+        },
+        {
+          "id_hex": "08080808080808080808",
+          "until": 4000
+        }
+      ],
+      "denied": [
+        {
+          "kind": "spki",
+          "hash_hex": "abababababababababababababababababababababababababababababababab",
+          "until": 5000
+        },
+        {
+          "kind": "cert",
+          "hash_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "until": 4500
+        },
+        {
+          "kind": "cert",
+          "hash_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+          "until": 4600
+        }
+      ],
+      "sha256_hex": "352369b4937fb2dc8e45c130768e87497878bae519d71f5c526cb83582601618"
+    }
+  ]
+}

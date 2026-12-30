@@ -10,7 +10,7 @@ use gateway_distribution::cache::{CREDENTIALS_FILE, Cache};
 use gateway_distribution::clock::{Clock, TestClock};
 use gateway_policy::api_key;
 use gateway_policy::credential_set::{
-    ConsumerRecord, CredentialRecord, FullSet, Nack, SetData, VerifierKey,
+    ConsumerRecord, CredentialRecord, Denied, FullSet, Nack, SetData, VerifierKey,
 };
 use gateway_policy::registry::{CredentialRegistry, Fence, KeyFailure};
 
@@ -43,6 +43,7 @@ fn fence() -> Fence {
         epoch: 2,
         generation: 41,
         tombstones: BTreeMap::new(),
+        denied: BTreeMap::new(),
     };
     f.tombstones.insert([9; 10], 1_900_000_000);
     f.tombstones.insert([3; 10], 1_900_000_500);
@@ -145,6 +146,7 @@ fn the_most_a_node_can_hold_is_stored_and_read_back() {
             epoch: 7,
             generation: 1_000_000 + u64::from(set),
             tombstones: BTreeMap::new(),
+            denied: BTreeMap::new(),
         };
         for n in 0..10_000u32 {
             let mut id = [set; 10];
@@ -156,6 +158,75 @@ fn the_most_a_node_can_hold_is_stored_and_read_back() {
     cache.store_credentials(&all).unwrap();
     let size = std::fs::metadata(dir.join(CREDENTIALS_FILE)).unwrap().len();
     eprintln!("worst-case credentials.v1: {size} bytes");
+    assert!(size < gateway_distribution::cache::CREDENTIALS_CAP);
+    assert_eq!(cache.load_credentials(), all);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A key set that revokes certificates nobody registered keeps their hashes
+/// in the file, and reads them back as hashes, not as ids.
+#[test]
+fn a_denied_certificate_and_key_hash_round_trip() {
+    let dir = dir("denied");
+    let (cache, _) = cache(&dir);
+    let mut with_hashes = fence();
+    with_hashes
+        .denied
+        .insert(Denied::cert([0xab; 32]), 1_900_000_100);
+    with_hashes
+        .denied
+        .insert(Denied::spki([0x01; 32]), 1_900_000_200);
+    let mut all = BTreeMap::new();
+    all.insert("certs".to_string(), with_hashes);
+    all.insert("partners".to_string(), fence());
+    cache.store_credentials(&all).unwrap();
+    assert_eq!(cache.load_credentials(), all);
+    let text = std::fs::read_to_string(dir.join(CREDENTIALS_FILE)).unwrap();
+    assert!(
+        text.contains(&format!("cert:{}", "ab".repeat(32))),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("spki:{}", "01".repeat(32))),
+        "{text}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Revocations of certificates nobody registered count toward the same
+/// 10,000 a key set may keep, and their text form is the longest record the
+/// file holds: 32 sets of 10,000 tombstones and 10,000 hashes each are
+/// stored, read back whole and under the cap.
+#[test]
+fn the_most_a_node_can_hold_with_certificate_hashes_is_stored_and_read_back() {
+    let dir = dir("worst-hashes");
+    let (cache, _) = cache(&dir);
+    let mut all = BTreeMap::new();
+    for set in 0..32u8 {
+        let mut f = Fence {
+            epoch: 7,
+            generation: 1_000_000 + u64::from(set),
+            tombstones: BTreeMap::new(),
+            denied: BTreeMap::new(),
+        };
+        for n in 0..10_000u32 {
+            let mut id = [set; 10];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            f.tombstones.insert(id, 1_900_000_000 + i64::from(n));
+            let mut hash = [set; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            let denied = if n % 2 == 0 {
+                Denied::cert(hash)
+            } else {
+                Denied::spki(hash)
+            };
+            f.denied.insert(denied, 1_900_000_000 + i64::from(n));
+        }
+        all.insert(format!("set-{set:02}"), f);
+    }
+    cache.store_credentials(&all).unwrap();
+    let size = std::fs::metadata(dir.join(CREDENTIALS_FILE)).unwrap().len();
+    eprintln!("worst-case credentials.v1 with hashes: {size} bytes");
     assert!(size < gateway_distribution::cache::CREDENTIALS_CAP);
     assert_eq!(cache.load_credentials(), all);
     std::fs::remove_dir_all(dir).unwrap();
