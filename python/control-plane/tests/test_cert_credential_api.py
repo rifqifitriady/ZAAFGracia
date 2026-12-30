@@ -250,7 +250,7 @@ def test_a_revocation_lasts_until_a_time_ahead_within_1830_days(world: World) ->
     for until in ((datetime.now(UTC) + timedelta(seconds=10)).isoformat(), (datetime.now(UTC) - timedelta(days=1)).isoformat(), soon(1900)):
         response = world.revocation(until=until)
         assert response.status_code == 422 and response.json()["errors"][0]["pointer"] == "/until"
-        assert response.json()["errors"][0]["code"] == "expires_at_range"
+        assert response.json()["errors"][0]["code"] == "until_range"
     assert world.api.post(
         f"{world.base}/partner-certs/cert-revocations", json={"kind": "cert_sha256", "value": CERT_HASH}, headers=world.roles["publisher"]
     ).status_code == 422
@@ -370,6 +370,26 @@ def test_api_key_endpoints_answer_409_on_a_client_cert_set(world: World, databas
         assert (response.status_code, response.json()["code"]) == (409, "key_set_kind_mismatch"), response.request.url
     assert world.generation(database) == before
     assert rows(database, "SELECT count(*) FROM verifier_keys WHERE key_set = 'partner-certs'") == [(0,)]
+
+
+def test_the_api_key_endpoints_answer_409_on_a_client_cert_set_without_a_secrets_section(
+    make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]]
+) -> None:
+    api = make_client()  # no `secrets` section: a certificate set needs none
+    set_id = create_set(api, roles["admin"])
+    key = f"{BASE}/{set_id}/key-sets/partner-certs"
+    assert api.post(f"{BASE}/{set_id}/key-sets", json={"id": "partner-certs", "kind": "client_cert"}, headers=roles["admin"]).status_code == 201
+    assert api.post(f"{key}/consumers", json={"id": "orders"}, headers=roles["publisher"]).status_code == 201
+    assert api.post(f"{key}/cert-credentials", json={
+        "consumer": "orders", "match_kind": "san_dns", "match_value": "a.test", "expires_at": soon()}, headers=roles["publisher"]).status_code == 201
+    for response in (
+        api.post(f"{key}/credentials", json={"consumer": "orders", "expires_at": soon()}, headers=roles["publisher"]),
+        api.post(f"{key}/credentials/AAAAAAAAAAAAAAAA/rotate", json={}, headers=roles["publisher"]),
+        api.post(f"{key}/verifier-keys/rotate", headers=roles["admin"]),
+    ):
+        assert (response.status_code, response.json()["code"]) == (409, "key_set_kind_mismatch"), response.request.url
+    # A key set of API keys is still a 503 there.
+    assert api.post(f"{BASE}/{set_id}/key-sets", json={"id": "partner-keys"}, headers=roles["admin"]).status_code == 503
 
 
 def test_a_consumer_with_active_certificates_cannot_be_deleted(world: World) -> None:

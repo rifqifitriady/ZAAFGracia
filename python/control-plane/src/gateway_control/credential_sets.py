@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from uuid import UUID
 
 from gateway_control import api_keys
-from gateway_control.secret_keys import FileKeyWrap
+from gateway_control.secret_keys import FileKeyWrap, KeyWrapError
 from gateway_control.store import credentials as store
 from gateway_control.store.pool import Connection
 
@@ -122,7 +122,7 @@ def _digest(state: KeySetState) -> bytes:
     )
 
 
-async def load_state(conn: Connection, key_wrap: FileKeyWrap, set_id: UUID, key_set: str, now: int) -> KeySetState | None:
+async def load_state(conn: Connection, key_wrap: FileKeyWrap | None, set_id: UUID, key_set: str, now: int) -> KeySetState | None:
     """None when the key set does not exist or is deleted. `now` is the issue time: what expired at or before it is pruned."""
     async with conn.transaction():
         await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -137,6 +137,8 @@ async def load_state(conn: Connection, key_wrap: FileKeyWrap, set_id: UUID, key_
             await _load_certs(conn, state, set_id, key_set, now)
             state.digest = _digest(state)
             return state
+        if key_wrap is None:
+            raise KeyWrapError  # verifier keys cannot be opened here: the lane blocks the generation (KEY_UNAVAILABLE)
         keys = {k.vk_version: k for k in await store.verifier_keys(conn, set_id, key_set) if k.retired_at is None}
         for version, sealed in keys.items():
             plain = key_wrap.open(sealed.sealed, aad=api_keys.verifier_key_aad(set_id, key_set, version))
@@ -187,7 +189,11 @@ def _consumer_message(c: StateConsumer) -> pb.CredentialConsumer:
     return pb.CredentialConsumer(id=c.id, tenant=c.tenant, scopes=list(c.scopes), roles=list(c.roles))
 
 
-def _verifier_keys(state: KeySetState, key_wrap: FileKeyWrap, set_id: UUID, versions: list[int]) -> list[pb.VerifierKey]:
+def _verifier_keys(state: KeySetState, key_wrap: FileKeyWrap | None, set_id: UUID, versions: list[int]) -> list[pb.VerifierKey]:
+    if not versions:
+        return []  # a client certificate set has none, and needs no key wrap
+    if key_wrap is None:
+        raise KeyWrapError
     return [
         pb.VerifierKey(vk_version=v, key=key_wrap.open(state.sealed_keys[v].sealed, aad=api_keys.verifier_key_aad(set_id, state.key_set, v)))
         for v in sorted(versions)
@@ -204,7 +210,7 @@ def _denied_message(kind: str, value: bytes, until: int) -> pb.CredentialRevoked
     return pb.CredentialRevoked(until_unix=until, revoked_kind=_DENIED_KINDS[kind], revoked_value=value)
 
 
-def full_message(state: KeySetState, key_wrap: FileKeyWrap, set_id: UUID) -> pb.CredentialSet:
+def full_message(state: KeySetState, key_wrap: FileKeyWrap | None, set_id: UUID) -> pb.CredentialSet:
     ids = sorted(state.consumers, key=str.encode)
     index = {consumer: i for i, consumer in enumerate(ids)}
     if state.kind == store.KIND_CLIENT_CERT:
@@ -234,7 +240,7 @@ def full_message(state: KeySetState, key_wrap: FileKeyWrap, set_id: UUID) -> pb.
 
 
 def delta_message(
-    state: KeySetState, base_generation: int, changes: list[tuple[int, str, str]], key_wrap: FileKeyWrap, set_id: UUID
+    state: KeySetState, base_generation: int, changes: list[tuple[int, str, str]], key_wrap: FileKeyWrap | None, set_id: UUID
 ) -> pb.CredentialDelta | None:
     """The change from `base_generation` to `state.generation`; None when it is too big to be worth sending."""
     cert_set = state.kind == store.KIND_CLIENT_CERT

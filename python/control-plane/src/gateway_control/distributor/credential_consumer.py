@@ -116,12 +116,19 @@ class CredentialConsumer:
         distributor cannot open their verifier keys (spec 5.2 step 6)."""
         if not snapshot.needs:
             return None
-        if self.key_wrap is None:
+        if self.key_wrap is None and self._needs_key_wrap(session, snapshot.needs):
             return "secret_provider_missing"
         return None if lanes_of(session).ready(set(snapshot.needs)) else "credentials_pending"
 
     def releasable(self, session: Session, snapshot: SetSnapshot) -> bool:
-        return self.key_wrap is not None and lanes_of(session).ready(set(snapshot.needs))
+        if self.key_wrap is None and self._needs_key_wrap(session, snapshot.needs):
+            return False
+        return lanes_of(session).ready(set(snapshot.needs))
+
+    def _needs_key_wrap(self, session: Session, key_sets: Sequence[str]) -> bool:
+        """Only a key set of kind `api_key` is sent verifier keys that must be opened; a `client_cert` set holds no
+        secret. A key set whose kind is not known is taken to need it."""
+        return any(self.kinds.get((session.set_id, ks)) != store.KIND_CLIENT_CERT for ks in key_sets)
 
     async def pump(
         self, session: Session, write: Callable[[pb.ControlMessage], Awaitable[None]], now: float, *, after_snapshot: bool
@@ -258,7 +265,6 @@ class CredentialConsumer:
             now = self.clock()  # before the read: what the load sees is at least this old
             if cached is not None and (cached[0].epoch, cached[0].generation) == (head.epoch, head.generation) and now - cached[1] < STATE_MAX_AGE_SECONDS:
                 return cached[0]
-            assert self.key_wrap is not None
             async with self.db.connection() as conn:
                 state = await load_state(conn, self.key_wrap, set_id, key_set, int(self.wall()))
             if state is not None:
@@ -286,9 +292,11 @@ class CredentialConsumer:
         """The next message a lane of this stream is owed, or None. `full` selects the full sets, which go after the
         snapshot on the stream; deltas and beacons go before it. One message per call: the loop calls again."""
         lanes = lanes_of(session)
-        if self.key_wrap is None or not lanes.enabled:
+        if not lanes.enabled:
             return None
         for lane in lanes.lanes.values():
+            if self.key_wrap is None and self.kinds.get((session.set_id, lane.key_set)) != store.KIND_CLIENT_CERT:
+                continue  # a key set of verifier keys is not sent without the means to open them
             head = self.head(session.set_id, lane.key_set)
             action = lane.plan(now, head)
             ticket = (self._owner(session), lane.key_set)
@@ -328,7 +336,7 @@ class CredentialConsumer:
         return None
 
     async def _delta(self, session: Session, lane: Lane, state: KeySetState) -> pb.CredentialDelta | None:
-        assert lane.held is not None and self.key_wrap is not None
+        assert lane.held is not None
         if lane.held[0] != state.epoch:
             return None
         async with self.db.connection() as conn, conn.transaction():

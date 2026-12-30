@@ -519,7 +519,7 @@ def _until_ok(until: datetime, now: datetime) -> datetime:
     be later than the key set's `max_lifetime_days`: only the absolute maximum bounds it."""
     if until < now + MIN_LIFETIME or until > now + timedelta(days=MAX_REVOCATION_DAYS):
         raise Problem(422, "request_invalid", "The request body is not valid.",
-                      errors=[{"code": "expires_at_range", "pointer": "/until",
+                      errors=[{"code": "until_range", "pointer": "/until",
                                "message": f"until must be between 1 minute and {MAX_REVOCATION_DAYS} days ahead"}])
     return until.astimezone(UTC)
 
@@ -555,13 +555,13 @@ async def create_credential(request: Request, key_set: str, access: SetAccess = 
     services = get_services(request)
     entry = _entry(request, access, "credential.create", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         body = await read_json(request, CredentialBody)
         entry.details["consumer_id"] = body.consumer
         set_id = access.deployment_set.id
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
             row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)  # after the kind: a certificate set is a 409 whatever the secrets
             expires_at = _lifetime_ok(body.expires_at, row_set, now)
             consumer = await _consumer(conn, set_id, key_set, body.consumer, lock=True)
             if await store.active_count(conn, set_id, key_set, consumer.id) >= store.MAX_ACTIVE_PER_CONSUMER:
@@ -581,7 +581,6 @@ async def rotate_credential(
     services = get_services(request)
     entry = _entry(request, access, "credential.rotate", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         body = await read_json(request, RotateBody)
         old_id = _lookup(credential_id)
         entry.details.update(credential_id=credential_id, overlap_seconds=body.overlap_seconds)
@@ -589,6 +588,7 @@ async def rotate_credential(
         now = datetime.now(UTC)
         async with services.db.connection() as conn, conn.transaction():
             row_set = _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)
             old = await store.get_credential(conn, set_id, key_set, old_id)
             if old is None:
                 raise Problem(404, "credential_not_found", "No such credential.")
@@ -793,10 +793,10 @@ async def rotate_verifier_key(
     services = get_services(request)
     entry = _entry(request, access, "verifier_key.rotate", key_set)
     async with audited(services.db, entry):
-        key_wrap = _key_wrap(request)
         set_id = access.deployment_set.id
         async with services.db.connection() as conn, conn.transaction():
             _require_kind(await _live(conn, set_id, key_set, lock=True), store.KIND_API_KEY)
+            key_wrap = _key_wrap(request)
             keys = await store.verifier_keys(conn, set_id, key_set)
             if sum(1 for k in keys if k.retired_at is None) >= store.MAX_KEY_VERSIONS:
                 raise Problem(409, "verifier_key_limit", "The key set already holds the most verifier key versions it may.")
