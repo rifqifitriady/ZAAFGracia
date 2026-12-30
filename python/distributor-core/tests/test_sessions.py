@@ -88,3 +88,41 @@ def test_the_newest_offer_wins_and_queues_one_event() -> None:
     taken = mine.take_offer()
     assert taken is not None and taken.generation == 3
     assert mine.take_offer() is None
+
+
+def test_a_retract_to_the_nodes_old_revision_replaces_the_offer_the_loop_has_not_taken() -> None:
+    mine = session("edge-1")
+    mine.offer(snapshot_of(SET, 2))  # offered but not taken by the stream's loop yet
+    old = snapshot_of(SET, 1)
+    mine.retract(old)  # a restore: the node's desired revision is the old one again
+    assert mine.offered is old
+    assert mine.take_offer() is old
+
+
+def test_a_retract_of_the_whole_plan_drops_the_offer_too() -> None:
+    mine = session("edge-1")
+    mine.offer(snapshot_of(SET, 2))
+    mine.retract(None)
+    assert mine.take_offer() is None
+
+
+def test_a_retract_to_the_revision_that_is_offered_leaves_the_offer_alone() -> None:
+    mine = session("edge-1")
+    offered = snapshot_of(SET, 2)
+    mine.offer(offered)
+    mine.retract(snapshot_of(SET, 2))  # the same revision, another object: the key decides
+    assert mine.offered is offered
+    assert mine.take_offer() is offered
+
+
+def test_an_offer_after_a_retract_is_kept_and_the_loop_is_woken_for_it() -> None:
+    mine = session("edge-1")
+    mine.offer(snapshot_of(SET, 2))
+    mine.retract(snapshot_of(SET, 1))
+    newer = snapshot_of(SET, 3)
+    mine.offer(newer)
+    assert mine.take_offer() is newer
+    kinds = []
+    while not mine.events.empty():
+        kinds.append(mine.events.get_nowait()[0])
+    assert "snapshot" in kinds

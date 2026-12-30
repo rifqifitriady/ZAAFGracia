@@ -169,6 +169,7 @@ APPLY_CODES = (
     "RELOAD_BUSY",
     "PREPARE_TIMEOUT",
     "NOT_READY",
+    "CREDENTIALS_PENDING",  # a temporary NACK; the Kubernetes source holds no key sets, so no node sends it here today
     "EPOCH_STALE",
     "GENERATION_STALE",
     "GENERATION_CONFLICT",

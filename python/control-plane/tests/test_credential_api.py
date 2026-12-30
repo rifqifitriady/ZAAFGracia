@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -277,6 +279,77 @@ def test_the_audit_trail_names_ids_never_keys(world: World, database: str) -> No
     assert all(key["id"] in details for _, details in trail)
 
 
+def spellings(raw: bytes) -> list[str]:
+    """Every text a binary secret could be written down as: hex, base32, base64 and base64url, with and without padding."""
+    standard, url = base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()
+    return list(dict.fromkeys([raw.hex(), api_keys.b32encode(raw), standard, standard.rstrip("="), url, url.rstrip("=")]))  # base64 and base64url often agree
+
+
+def test_no_secret_material_reaches_a_response_the_audit_trail_or_the_logs(
+    world: World, database: str, kek_file: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The verifier key, the key's secret half and its stored mac are canaries: they may be shown nowhere but the one create
+    response that carries the key, including on the paths of an expired key, a retired verifier key and a forced retirement."""
+    from uuid import UUID
+
+    from conftest import execute
+
+    from gateway_control.secret_keys import FileKeyWrap, Sealed
+
+    publisher, admin, viewer = world.roles["publisher"], world.roles["admin"], world.roles["viewer"]
+    capsys.readouterr()
+    created = world.key()
+    assert created.status_code == 201
+    shown = created.json()["key"]
+    lookup_id, secret = api_keys.parse(shown)  # type: ignore[misc]
+    row = rows(database, "SELECT ciphertext, nonce, wrapped_key, wrap_nonce, kek_id FROM verifier_keys WHERE vk_version = 1")[0]
+    verifier = FileKeyWrap({"kek-test": kek_file.read_bytes()}, "kek-test").open(
+        Sealed(bytes(row[0]), bytes(row[1]), bytes(row[2]), bytes(row[3]), row[4]), aad=api_keys.verifier_key_aad(UUID(world.set_id), "partners", 1)
+    )
+    stored_mac = bytes(rows(database, "SELECT mac FROM credentials")[0][0])
+    canaries = [shown, *spellings(secret), *spellings(verifier), *spellings(stored_mac)]
+    assert all(canaries)
+
+    # An expired key: its expiry is shortened into the past, as the append-only rule allows.
+    execute(database, "UPDATE credentials SET expires_at = now() - interval '1 minute' WHERE lookup_id = %s", (lookup_id,))
+    responses = [
+        world.api.get(f"{world.base}/partners/credentials", headers=viewer),
+        world.api.post(f"{world.base}/partners/credentials/{created.json()['id']}/rotate", json={}, headers=publisher),
+        world.api.post(f"{world.base}/partners/credentials/{created.json()['id']}/revoke", headers=publisher),
+    ]
+    assert [r.status_code for r in responses] == [200, 409, 200]
+    assert responses[0].json()["credentials"][0]["state"] == "expired"
+
+    # A second verifier key, a key under it, and a forced retirement of the first one.
+    assert world.api.post(f"{world.base}/partners/verifier-keys/rotate", headers=admin).status_code == 201
+    second = world.key()
+    assert second.status_code == 201
+    second_lookup, second_secret = api_keys.parse(second.json()["key"])  # type: ignore[misc]
+    canaries += [second.json()["key"], *spellings(second_secret), *spellings(bytes(rows(database, "SELECT mac FROM credentials WHERE lookup_id = %s", (second_lookup,))[0][0]))]
+    responses += [
+        world.api.post(f"{world.base}/partners/verifier-keys/1/retire?force=true", headers=admin),
+        world.api.post(f"{world.base}/partners/verifier-keys/1/retire", headers=admin),
+        world.api.get(world.base, headers=viewer),
+        world.api.get(f"{world.base}/partners", headers=viewer),
+        world.api.get(f"{world.base}/partners/consumers", headers=viewer),
+        world.api.get(f"{world.base}/partners/consumers/acme", headers=viewer),
+        world.api.get(f"{world.base}/partners/credentials", headers=viewer),
+        world.api.get(f"{BASE}/{world.set_id}/credential-status", headers=viewer),
+        world.api.post(f"{world.base}/partners/credentials/{shown}/revoke", headers=publisher),  # a key pasted into the path
+    ]
+    for response in responses:
+        assert response.status_code < 500, response.text
+
+    trail = json.dumps(rows(database, "SELECT * FROM audit_log"), default=str)
+    log = capsys.readouterr()
+    for canary in canaries:
+        for place, text in [("response", [r.text for r in responses]), ("audit", [trail]), ("log", [log.err, log.out])]:
+            assert all(canary not in item for item in text), (place, canary[:6])
+    # Only the two create responses carry a key, and each its own.
+    assert second.json()["key"] in second.text and shown in created.text
+    assert all(spelling not in created.text for spelling in spellings(verifier) + spellings(stored_mac))
+
+
 def test_a_deleted_key_set_keeps_its_id(world: World) -> None:
     assert world.api.delete(f"{world.base}/partners", headers=world.roles["admin"]).status_code == 204
     assert world.api.get(f"{world.base}/partners", headers=world.roles["viewer"]).status_code == 404
@@ -390,12 +463,11 @@ def test_verifier_key_versions_are_parsed_strictly(world: World) -> None:
         assert world.api.post(f"{world.base}/partners/verifier-keys/{version}/retire", headers=admin).status_code == 404
 
 
-def test_every_change_takes_one_generation_and_one_outbox_row(world: World, database: str) -> None:
+def test_every_change_takes_one_generation_and_one_changelog_entry(world: World, database: str) -> None:
     key = world.key().json()
     world.api.post(f"{world.base}/partners/credentials/{key['id']}/revoke", headers=world.roles["publisher"])
     world.api.post(f"{world.base}/partners/verifier-keys/rotate", headers=world.roles["admin"])
     generation = rows(database, "SELECT generation FROM key_sets")[0][0]
-    assert rows(database, "SELECT generation FROM credential_outbox ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
     assert rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
 
 

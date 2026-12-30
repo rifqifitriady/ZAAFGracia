@@ -2,8 +2,8 @@
 verifiers and sealed keys; the secret half of an API key never reaches this module, and a certificate match has no
 secret half. Call inside a transaction.
 
-Every change goes through `commit_change`: it bumps the key set's generation, writes the changelog rows and the
-outbox row and sends the notification, so a change, its generation and its delta source are one atomic fact."""
+Every change goes through `commit_change`: it bumps the key set's generation, writes the changelog rows and sends
+the notification, so a change, its generation and its delta source are one atomic fact."""
 
 from __future__ import annotations
 
@@ -174,7 +174,8 @@ async def epoch_of(conn: Connection, set_id: UUID) -> int:
 
 async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations: list[tuple[str, str]]) -> int:
     """The generation after the change. The caller holds the key set row (`get_key_set(lock=True)`), so two
-    changes never take the same generation."""
+    changes never take the same generation. The changelog is pruned to its window in the same transaction, so a key
+    set that no node ever reads cannot outgrow it."""
     cursor = await conn.execute(
         "UPDATE key_sets SET generation = generation + 1 WHERE set_id = %s AND id = %s RETURNING generation", (set_id, key_set)
     )
@@ -186,7 +187,7 @@ async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations
             "INSERT INTO credential_changes (set_id, key_set, generation, seq, op, ref) VALUES (%s, %s, %s, %s, %s, %s)",
             (set_id, key_set, generation, seq, op, ref),
         )
-    await conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, %s, %s)", (set_id, key_set, generation))
+    await prune_changes(conn, set_id, key_set, generation)
     await conn.execute("SELECT pg_notify(%s, %s)", (CHANNEL, str(set_id)))
     return generation
 

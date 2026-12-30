@@ -106,7 +106,8 @@ class Session:
     hello: pb.Hello
     address: str
     # Control events for the stream's loop: ("snapshot", None) when `offered` was set, ("close", Close).
-    # Offers coalesce into `offered`, so the queue never holds more than one snapshot event.
+    # Offers coalesce into `offered`, so the queue holds one snapshot event per pending offer; a retract that drops the
+    # offer leaves its event behind, which the loop answers with nothing to take.
     events: asyncio.Queue[tuple[str, Any]] = field(default_factory=asyncio.Queue)
     offered: SetSnapshot | None = None
     in_flight: SetSnapshot | None = None
@@ -152,7 +153,14 @@ class Session:
     def retract(self, current: SetSnapshot | None) -> None:
         """A pass replaced or dropped the set's cached plan; `current` is this node's desired snapshot
         now. A pending retry of any other revision is cancelled: after a restore, the lost
-        revision is never sent again. A newer `current` reaches the stream as an offer."""
+        revision is never sent again. The same holds for a snapshot the stream has not written yet: an offer the
+        loop has not taken, one that waits behind an unanswered snapshot, a deferred one (a revision a restore removed
+        must not reach the node). An offer that is dropped is replaced by `current`, which the offers it had
+        absorbed may have hidden. A newer `current` reaches the stream as an offer."""
+        if self.offered is not None and (current is None or self.offered.key != current.key):
+            self.offered = current
+        if self.waiting is not None and (current is None or self.waiting.key != current.key):
+            self.waiting = None
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
         if self.deferred is not None and (current is None or self.deferred.key != current.key):
@@ -165,6 +173,10 @@ class Session:
         delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS
         self.retry, self.retry_at = snapshot, now + delay
         self.retry_delay = min(delay * 2, RETRY_MAX_SECONDS)
+
+    def is_desired(self, snapshot: SetSnapshot) -> bool:
+        """`snapshot` is the node's desired snapshot now: every offer sets it, a retract changes or clears it."""
+        return self.desired is not None and self.desired.key == snapshot.key
 
     def is_new(self, snapshot: SetSnapshot) -> bool:
         return self.newest is None or (snapshot.epoch, snapshot.generation) > self.newest

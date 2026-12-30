@@ -450,6 +450,8 @@ async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot, *, 
     yet (the control plane: key sets); the snapshot then waits in `session.deferred` until `releasable`. `lanes` is
     False when the snapshot is not going to be sent (`_release`), so a lane never defers a revision that was not offered."""
     reason = await d.lanes.hold_reason(session, snapshot) if lanes else None
+    if not session.is_desired(snapshot):
+        return True  # a retract or a newer offer landed while the lane decided: no hold is recorded for a revision that is not sent
     if reason is not None:
         session.deferred = snapshot
         await _hold(d, session, snapshot, reason)
@@ -484,6 +486,8 @@ async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot, *, 
         )
         return True
     revoked = await d.secrets.revoked(snapshot)
+    if not session.is_desired(snapshot):
+        return True  # as above, for the await on the secret store
     if not revoked:
         return False
     await _hold(d, session, snapshot, "secret_revoked")
@@ -505,6 +509,12 @@ async def _send(d: DistributorCore, session: Session, snapshot: SetSnapshot, con
     """Writes `snapshot` and returns its apply deadline; None when it was held back or cannot be built."""
     _check_gate(d)
     if await _held(d, session, snapshot):
+        return None
+    if not session.is_desired(snapshot):
+        # The awaits above (a lane's hold, the status sink) and the waits behind an unanswered snapshot or a retry timer
+        # let a retract or a newer offer move the node's desired snapshot: this one is not sent, whichever path
+        # brought it here. The check comes before the message is built, so no secret is opened for a revision that is
+        # not sent; building it does not yield to the loop, so nothing between this check and the write does.
         return None
     failed: tuple[str, int] | None = None
     try:
