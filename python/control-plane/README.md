@@ -614,12 +614,12 @@ A key set belongs to one deployment set (`/api/v1/deployment-sets/{id}/key-sets`
 | `POST /key-sets/{k}/credentials` | publisher | body `{"consumer","expires_at"}`; the key is in the 201 answer only |
 | `POST .../credentials/{id}/rotate` | publisher | a new key for the same consumer; the old one stays valid for `overlap_seconds` (default 86,400, at most 2,592,000) |
 | `POST .../credentials/{id}/revoke` | publisher | final and idempotent |
-| `POST /key-sets/{k}/verifier-keys/rotate`, `.../verifier-keys/{n}/retire` | admin | a retired version must have no unexpired key |
+| `POST /key-sets/{k}/verifier-keys/rotate`, `.../verifier-keys/{n}/retire` | admin | retiring a version that an unexpired key still verifies under answers 409 `verifier_key_in_use`; `?force=true` (for a leaked verifier key) revokes those keys and retires the version in one change; the last unretired version answers 409 `verifier_key_last` (rotate first) |
 | `GET /credential-status` | viewer | per key set and node: the generation the node acknowledged and its lag |
 
 Publishing a document that names a key set that does not exist is refused with 422 `credential_set_unknown` (error code `UNKNOWN_REFERENCE`, pointer `/spec/credential_sets/{i}`); so is a rollback to such a revision. `gateway-control rewrap-secrets` also wraps the verifier keys under the active key-encryption key, and its counts include them. The audit trail names ids and generations (`key_set.create`, `consumer.create`, `credential.create`, `credential.rotate`, `credential.revoke`, `verifier_key.rotate`, ...), never a key.
 
-A node keeps a key set only while its desired or the newest published revision declares it. When the newest revision stops declaring a key set, the distributor stops sending it (no more changes and no more confirmations), and the node's copy is dropped; the drop is bounded by the `max_stale_seconds` of the key set, so it fails closed. Publish the revision that stops using a key set only after the routes no longer need it.
+A node keeps a key set only while its desired or the newest published revision declares it. Once neither of them declares a key set, the distributor stops sending it (no more changes and no more confirmations), and the node's copy is dropped; the drop is bounded by the `max_stale_seconds` of the key set, so it fails closed. Publish the revision that stops using a key set only after the routes no longer need it.
 
 **Upgrading (migration 0005).** Apply it (`gateway-control migrate`) and restart every API instance and the distributor, as for 0004; there is no down-migration, so take a backup first. Creating a key needs the `secrets` section (verifier keys are encrypted under its key). Upgrade the control plane before the nodes: a node without the `credential_sets` capability is shown `incompatible` for a document that uses key sets.
 
