@@ -198,12 +198,13 @@ impl ClientCertRules {
     /// A policy with `credential_set` holds the handle of that set in
     /// `registry`; one without builds its rows from the document.
     pub fn from_config_in(policy: &ClientCertPolicy, registry: &CredentialRegistry) -> Self {
+        let mappings = policy.mappings.as_deref().unwrap_or_default();
         let mut rules = Self {
             set: policy
                 .credential_set
                 .as_deref()
                 .map(|id| registry.attach(id)),
-            rows: Vec::with_capacity(policy.mappings.len()),
+            rows: Vec::with_capacity(mappings.len()),
             by_spki: HashMap::new(),
             by_uri: HashMap::new(),
             by_dns: HashMap::new(),
@@ -215,7 +216,7 @@ impl ClientCertRules {
                 .and_then(|i| i.forward)
                 .unwrap_or(false),
         };
-        for mapping in &policy.mappings {
+        for mapping in mappings {
             let strength_and_key = match (&mapping.spki_sha256, &mapping.san_uri, &mapping.san_dns)
             {
                 (Some(key), None, None) => (Strength::Spki, key),
@@ -246,7 +247,7 @@ impl ClientCertRules {
                 .or_default()
                 .push(index);
         }
-        for revoked in &policy.revoked {
+        for revoked in policy.revoked.as_deref().unwrap_or_default() {
             if let Some(hash) = &revoked.cert_sha256 {
                 rules.revoked_certs.insert(hash.clone());
             }
@@ -262,6 +263,11 @@ impl ClientCertRules {
     /// `now_unix` is the wall clock in seconds. Order of the checks: trust,
     /// expiry, revocation, mapping. A certificate that is expired and
     /// revoked is reported as expired.
+    ///
+    /// This serves the static form only (rows in the document). A policy that
+    /// names a key set must go through `authenticate_with_set`, which knows
+    /// whether the set is usable; here such a policy answers `Unmapped`,
+    /// never an identity.
     pub fn authenticate(
         &self,
         policy_id: &str,
@@ -270,6 +276,10 @@ impl ClientCertRules {
     ) -> Result<Identity, ClientCertReason> {
         // A policy that names a key set is evaluated with the freshness of
         // the set (`authenticate_with_set`); without it, no row exists.
+        debug_assert!(
+            self.set.is_none(),
+            "authenticate serves the static form; a key set goes through authenticate_with_set"
+        );
         if self.set.is_some() {
             return Err(ClientCertReason::Unmapped);
         }

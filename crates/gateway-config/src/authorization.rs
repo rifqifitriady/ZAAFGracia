@@ -154,13 +154,13 @@ fn missing_for_cert(cert: &ClientCertPolicy, n: &Needs<'_>) -> Vec<String> {
         };
     }
     let mut out = Vec::new();
-    if n.scopes && cert.mappings.iter().all(|m| m.scopes.is_empty()) {
+    if n.scopes && cert.mappings.iter().flatten().all(|m| m.scopes.is_empty()) {
         out.push("scopes (no mapping row has any)".to_string());
     }
-    if n.roles && cert.mappings.iter().all(|m| m.roles.is_empty()) {
+    if n.roles && cert.mappings.iter().flatten().all(|m| m.roles.is_empty()) {
         out.push("roles (no mapping row has any)".to_string());
     }
-    if n.tenants && cert.mappings.iter().all(|m| m.tenant.is_none()) {
+    if n.tenants && cert.mappings.iter().flatten().all(|m| m.tenant.is_none()) {
         out.push("a tenant (no mapping row has one)".to_string());
     }
     for name in &n.claims {

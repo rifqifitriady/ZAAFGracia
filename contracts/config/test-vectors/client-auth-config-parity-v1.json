@@ -3640,6 +3640,40 @@
       "rust": "accept",
       "compile": "MISSING_DEPENDENCY",
       "compile_pointer": "/spec/routes/0/policy_ids/1"
+    },
+    {
+      "id": "policy_credential_set_and_empty_mappings",
+      "what": "a key set beside a mappings list that is present, even empty: presence counts",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "mappings": []
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
+    },
+    {
+      "id": "policy_credential_set_and_empty_revoked",
+      "what": "a key set beside a revoked list that is present, even empty: presence counts",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "revoked": []
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
     }
   ]
 }
