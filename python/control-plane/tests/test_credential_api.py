@@ -463,12 +463,11 @@ def test_verifier_key_versions_are_parsed_strictly(world: World) -> None:
         assert world.api.post(f"{world.base}/partners/verifier-keys/{version}/retire", headers=admin).status_code == 404
 
 
-def test_every_change_takes_one_generation_and_one_outbox_row(world: World, database: str) -> None:
+def test_every_change_takes_one_generation_and_one_changelog_entry(world: World, database: str) -> None:
     key = world.key().json()
     world.api.post(f"{world.base}/partners/credentials/{key['id']}/revoke", headers=world.roles["publisher"])
     world.api.post(f"{world.base}/partners/verifier-keys/rotate", headers=world.roles["admin"])
     generation = rows(database, "SELECT generation FROM key_sets")[0][0]
-    assert rows(database, "SELECT generation FROM credential_outbox ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
     assert rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY generation") == [(g,) for g in range(2, generation + 1)]
 
 

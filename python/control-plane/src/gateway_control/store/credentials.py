@@ -1,8 +1,8 @@
 """Key sets, verifier keys, consumers and credentials (E2 spec 10.2). Values are verifiers and sealed keys; the
 secret half of an API key never reaches this module. Call inside a transaction.
 
-Every change goes through `commit_change`: it bumps the key set's generation, writes the changelog rows and the
-outbox row and sends the notification, so a change, its generation and its delta source are one atomic fact."""
+Every change goes through `commit_change`: it bumps the key set's generation, writes the changelog rows and sends
+the notification, so a change, its generation and its delta source are one atomic fact."""
 
 from __future__ import annotations
 
@@ -146,7 +146,6 @@ async def commit_change(conn: Connection, set_id: UUID, key_set: str, operations
             "INSERT INTO credential_changes (set_id, key_set, generation, seq, op, ref) VALUES (%s, %s, %s, %s, %s, %s)",
             (set_id, key_set, generation, seq, op, ref),
         )
-    await conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, %s, %s)", (set_id, key_set, generation))
     await prune_changes(conn, set_id, key_set, generation)
     await conn.execute("SELECT pg_notify(%s, %s)", (CHANNEL, str(set_id)))
     return generation

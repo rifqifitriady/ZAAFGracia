@@ -623,6 +623,8 @@ A node keeps a key set only while its desired or the newest published revision d
 
 **Upgrading (migration 0005).** Apply it (`gateway-control migrate`) and restart every API instance and the distributor, as for 0004; there is no down-migration, so take a backup first. Creating a key needs the `secrets` section (verifier keys are encrypted under its key). Upgrade the control plane before the nodes: a node without the `credential_sets` capability is shown `incompatible` for a document that uses key sets.
 
+**Migration 0006.** It drops the `credential_outbox` table that 0005 created: nothing read it, since a key set change reaches nodes through `key_sets.generation`, the changelog and `NOTIFY gateway_control_credentials`. Apply it the same way; no other table changes.
+
 ## Set policy
 
 `GET /api/v1/deployment-sets/{id}/policy` (viewer) returns `{set_id, canary_soak_seconds,
