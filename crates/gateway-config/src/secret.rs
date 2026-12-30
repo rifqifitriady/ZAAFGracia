@@ -159,27 +159,41 @@ impl SecretBundle {
 
 /// Checks a compiled configuration against its bundle: every reference names a
 /// bundled secret, and every bundled secret is named by a reference
-/// (spec 9.3, `SECRET_MISSING` and `SECRET_UNREFERENCED`).
+/// (spec 9.3, `SECRET_MISSING` and `SECRET_UNREFERENCED`). The references are
+/// the certificate and key of a listener and the CA of its `client_auth`.
 pub fn check_refs(config: &crate::CompiledConfig, bundle: &SecretBundle) -> Vec<crate::Problem> {
     let mut problems = Vec::new();
     let mut referenced = std::collections::BTreeSet::new();
     for (i, listener) in config.listeners.iter().enumerate() {
-        let Some(crate::TlsSource::Refs {
+        if let Some(crate::TlsSource::Refs {
             certificate,
             private_key,
         }) = listener.tls.as_ref().and_then(|tls| tls.source())
-        else {
-            continue;
-        };
-        for (name, id) in [
-            ("certificate_ref", certificate),
-            ("private_key_ref", private_key),
-        ] {
+        {
+            for (name, id) in [
+                ("certificate_ref", certificate),
+                ("private_key_ref", private_key),
+            ] {
+                referenced.insert(id.to_string());
+                if bundle.get(id).is_none() {
+                    problems.push(crate::Problem::new(
+                        SECRET_MISSING,
+                        format!("/spec/listeners/{i}/tls/{name}"),
+                        "the secret this reference names is not in the bundle",
+                    ));
+                }
+            }
+        }
+        // The trust bundle of a listener's `client_auth` is a reference of its
+        // own, whatever the source of the listener's certificate is.
+        if let Some(crate::CaSourceOwned::Ref(id)) =
+            listener.client_auth.as_ref().map(|auth| &auth.ca)
+        {
             referenced.insert(id.to_string());
             if bundle.get(id).is_none() {
                 problems.push(crate::Problem::new(
                     SECRET_MISSING,
-                    format!("/spec/listeners/{i}/tls/{name}"),
+                    format!("/spec/listeners/{i}/client_auth/ca_ref"),
                     "the secret this reference names is not in the bundle",
                 ));
             }

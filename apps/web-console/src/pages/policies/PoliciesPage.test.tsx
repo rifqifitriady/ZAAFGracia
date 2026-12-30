@@ -297,3 +297,35 @@ describe('response cache policies', () => {
     expect(cacheFacts({ id: 'tiny-cache', kind: 'response_cache', max_body_bytes: 1 })['Largest body']).toBe('1 byte');
   });
 });
+
+describe('client certificate policies', () => {
+  const SPKI = 'a'.repeat(64);
+  const policy: Policy = {
+    id: 'partners-mtls',
+    kind: 'client_cert',
+    mappings: [
+      { san_uri: 'spiffe://acme/orders', consumer: 'orders' },
+      { spki_sha256: SPKI, consumer: 'billing' },
+    ],
+    revoked: [{ cert_sha256: 'b'.repeat(64) }],
+  };
+
+  it('lists the policy with its counts, offers no edit, and keeps it as it is', () => {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push(policy);
+    renderWithDraft(<PoliciesPage />, draft);
+    const card = screen.getByRole('heading', { name: 'partners-mtls' }).closest('li')!;
+    expect(within(card).getByText('Client certificate')).toBeInTheDocument();
+    expect(within(card).getByText('2 entries')).toBeInTheDocument();
+    expect(within(card).getByText('1 entry')).toBeInTheDocument();
+    expect(within(card).queryByRole('link', { name: /Edit/ })).toBeNull();
+    expect(within(card).getByText(strings.policies.clientCertNote)).toBeInTheDocument();
+  });
+
+  it('has no create form: the new-policy route goes back to the list', async () => {
+    const { router } = renderApp('/policies/new/client_cert');
+    await screen.findByRole('heading', { level: 1, name: 'Policies' });
+    expect(router.state.location.pathname).toBe('/policies');
+    expect(screen.queryByLabelText('Policy ID')).toBeNull();
+  });
+});

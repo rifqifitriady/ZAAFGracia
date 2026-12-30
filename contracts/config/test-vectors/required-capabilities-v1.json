@@ -504,6 +504,117 @@
         "jwt_identity",
         "authorization"
       ]
+    },
+    {
+      "name": "listener_client_auth_file",
+      "why": "a listener that verifies client certificates against a CA file needs the client_auth step; a CA file is not a secret reference",
+      "policies": [],
+      "route_policy_ids": [],
+      "required": [
+        "routing",
+        "managed",
+        "https_listeners",
+        "client_auth"
+      ],
+      "listeners": [
+        {
+          "id": "https",
+          "address": "127.0.0.1:8443",
+          "protocol": "HTTPS",
+          "http2": false,
+          "tls": {
+            "certificate_file": "/etc/gateway/tls/server.pem",
+            "private_key_file": "/etc/gateway/tls/server.key"
+          },
+          "client_auth": {
+            "ca_file": "/etc/gateway/tls/clients.pem"
+          }
+        }
+      ]
+    },
+    {
+      "name": "listener_client_auth_ca_reference",
+      "why": "a CA named by reference needs the bundle as well",
+      "policies": [],
+      "route_policy_ids": [],
+      "required": [
+        "routing",
+        "managed",
+        "https_listeners",
+        "secret_bundle",
+        "client_auth"
+      ],
+      "listeners": [
+        {
+          "id": "https",
+          "address": "127.0.0.1:8443",
+          "protocol": "HTTPS",
+          "http2": false,
+          "tls": {
+            "certificate_file": "/etc/gateway/tls/server.pem",
+            "private_key_file": "/etc/gateway/tls/server.key"
+          },
+          "client_auth": {
+            "mode": "required",
+            "ca_ref": "client-ca"
+          }
+        }
+      ]
+    },
+    {
+      "name": "client_cert_policy_with_authorization",
+      "why": "the client_cert kind is its own name, whatever the listener asks for; an authorization policy beside it adds its own",
+      "policies": [
+        {
+          "id": "partners-mtls",
+          "kind": "client_cert",
+          "mappings": [
+            {
+              "san_uri": "spiffe://acme/orders",
+              "consumer": "orders",
+              "scopes": [
+                "orders:read"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "orders-read",
+          "kind": "authorization",
+          "require": {
+            "scopes_any": [
+              "orders:read"
+            ]
+          }
+        }
+      ],
+      "route_policy_ids": [
+        "partners-mtls",
+        "orders-read"
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "https_listeners",
+        "authorization",
+        "client_auth",
+        "client_cert"
+      ],
+      "listeners": [
+        {
+          "id": "https",
+          "address": "127.0.0.1:8443",
+          "protocol": "HTTPS",
+          "http2": false,
+          "tls": {
+            "certificate_file": "/etc/gateway/tls/server.pem",
+            "private_key_file": "/etc/gateway/tls/server.key"
+          },
+          "client_auth": {
+            "ca_file": "/etc/gateway/tls/clients.pem"
+          }
+        }
+      ]
     }
   ]
 }

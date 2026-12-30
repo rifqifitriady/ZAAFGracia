@@ -1,5 +1,16 @@
 # Changelog dokumentasi
 
+## E2d-1 — sertifikat klien (mTLS downstream), pemetaan statis — 29 Desember 2026
+
+- Listener HTTPS mendapat blok `client_auth` (`mode` `optional` atau `required`, `ca_file` atau `ca_ref`, `max_chain_depth` 1 sampai 8, bawaan 3) dan policy baru `client_cert` memetakan sertifikat klien yang lolos handshake ke consumer lewat SAN URI, SAN DNS atau pin kunci publik, dengan daftar `revoked` per sertifikat atau per kunci. Kedaluwarsa, revocation dan perubahan trust bundle diperiksa pada setiap request, termasuk pada koneksi keep-alive yang sudah terbuka; resumption sesi TLS dimatikan pada listener dengan `client_auth`.
+- Jawaban O1 dan O2 spec (diuji terhadap Pingora 0.9.1): trust bundle dapat diganti tanpa restart (store verifikasi diatur per koneksi di `certificate_callback`); `mode`, `max_chain_depth` dan ada tidaknya blok `client_auth` tetap `RESTART_REQUIRED`. Sertifikat tanpa ekstensi EKU diterima (RFC 5280); `max_chain_depth` menghitung CA perantara.
+- Aturan beberapa authenticator pada satu route (spec 7.2) berlaku untuk `jwt` dan `client_cert`: setiap kredensial yang dikirim harus lolos dan setidaknya satu harus dikirim.
+- Kapabilitas baru `client_auth` dan `client_cert` (control plane memintanya hanya untuk dokumen yang memakainya); `ca_ref` adalah referensi secret berjenis `ca_bundle` dan ditolak oleh node standalone; `ca_file` pada node managed dibatasi ke `files.allowed_roots`.
+- Nilai baru `untrusted` (sambungan yang diverifikasi di bawah trust bundle yang sudah tidak berlaku) pada `auth_reason` dan label `reason` `gatewayd_auth_rejections_total`; gauge baru `gatewayd_listener_client_ca_not_after_seconds{listener}`.
+- Konfigurasi demo `examples/standalone/gateway-demo.json` kini memuat 33 policy (dua `client_cert`) dan dua listener dengan `client_auth`; peringatan `AUTHORIZATION_NOT_BOUND` tetap 11.
+- Diselaraskan: OPERATIONS (bagian baru "Downstream client certificates (E2d)", metrik, kolom log, batasan), README, ACCEPTANCE_MATRIX (FR-35), IMPLEMENTATION_PLAN (kotak E2 belum dicentang: sisa E2d-2), catatan rilis v0.3.0 (draf) dan spec E2 (7.2, 8.2, 8.3, 8.4, 8.5, 12, 18 mengikuti yang dibangun).
+- Belum: key set `client_cert` dari control plane dan ukuran latensi revocation (E2d-2, setelah E2b2).
+
 ## U5b — Traffic Map: riwayat beban per jam dan grafik hari × jam — 29 Desember 2026
 
 - Console lokal merekam riwayat per jam: setiap 60 detik ia membaca `gatewayd_requests_total` dari `telemetry.metrics_address` (aturan loopback dan batas fetch yang sama dengan tampilan live), menghitung kenaikan per route (semua request, 4xx dan 5xx; counter yang turun dihitung nilai barunya) dan menambahkannya ke jam UTC dari scrape yang lebih baru. Jarak antar scrape lebih dari 150 detik adalah celah dan tidak dihitung. Data disimpan di `STATE_DIR/traffic-history.sqlite` (mode 0600, hanya id route dan jumlah, retensi 36 hari, paling banyak 1.000 id route per jam, sisanya masuk `(other)`). Gagal menulis dicatat satu kali per jam dan perekam tetap berjalan.

@@ -21,6 +21,7 @@ NAMES = (
     "response_cache",  # Listed by every gatewayd since E4a.
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
     "jwt_identity", "authorization",
+    "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
@@ -87,5 +88,12 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
     # E2b1: the `authorization` kind is unknown to an older node, which would NACK the document.
     if "authorization" in kinds:
         required.append("authorization")
+    # The listener block `client_auth` and the `client_cert` policy kind are unknown to an older node,
+    # which would NACK the document at parse time. A `client_auth` on a listener the node does not serve
+    # over TLS is still the field an older node rejects, so the field alone requires the name.
+    if any(isinstance(listener.get("client_auth"), dict) for listener in _objects(spec.get("listeners"))):
+        required.append("client_auth")
+    if "client_cert" in kinds:
+        required.append("client_cert")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

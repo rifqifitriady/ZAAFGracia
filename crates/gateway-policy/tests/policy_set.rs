@@ -63,6 +63,7 @@ fn eval(set: &PolicySet, ids: &[&str], auth: &[&str], t: Now) -> Result<Option<S
         RequestFacts {
             authorization: auth,
             client_ip: ip(),
+            client_cert: None,
         },
         t,
     )

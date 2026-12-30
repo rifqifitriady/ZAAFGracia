@@ -4,6 +4,7 @@
 //! time and fetched JWKS bytes, and get a typed decision back.
 
 mod authorization;
+mod client_cert;
 mod decision;
 mod identity;
 mod jwks;
@@ -12,6 +13,9 @@ mod policy_set;
 mod rate_limit;
 
 pub use authorization::Authorization;
+pub use client_cert::{
+    ClientCertEvidence, ClientCertInfo, ClientCertReason, ClientCertRules, MAX_SANS, TrustStamp,
+};
 pub use decision::Rejection;
 pub use identity::{
     AuthMethod, Identity, IdentityInvalid, IdentityRules, MAX_VALUE_BYTES, MAX_VALUES,
@@ -25,6 +29,7 @@ pub use jwt::{
     validate_verified,
 };
 pub use policy_set::{
-    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, policy_fingerprint,
+    Evaluation, JwksSource, Now, PolicySet, RequestFacts, StateReset, UNREADABLE_BEARER,
+    authorization_text, policy_fingerprint,
 };
 pub use rate_limit::{Admission, MAX_TRACKED_KEYS, RateLimiter};
