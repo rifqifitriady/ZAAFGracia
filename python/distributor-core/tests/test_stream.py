@@ -13,6 +13,8 @@ import pytest
 from support import SET_A, Node, apply_result, eventually, hello, make_core
 
 from gateway_distributor import sessions
+from gateway_distributor.interfaces import NoLanes
+from gateway_distributor.sessions import Session
 from gateway_distributor.snapshot import SetSnapshot
 from gateway_distributor.testing import (
     MemoryPin,
@@ -318,3 +320,188 @@ def test_no_value_reaches_the_log(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_the_snapshot_type_is_the_one_the_hosts_share() -> None:
     assert snapshot_of(SET_A, 1).__class__ is SetSnapshot
+
+
+class Gated(NoLanes):
+    """Lanes whose `hold_reason` waits for `proceed` when `block` is set: the stream is inside a send, before its write.
+    It then answers with `reason`, a hold or none."""
+
+    def __init__(self) -> None:
+        self.block = False
+        self.reason: str | None = None
+        self.entered = asyncio.Event()
+        self.proceed = asyncio.Event()
+
+    async def hold_reason(self, session: Session, snapshot: SetSnapshot) -> str | None:
+        if self.block:
+            self.entered.set()
+            await self.proceed.wait()
+        return self.reason
+
+
+async def running_on(core: Any, generation: int) -> Node:
+    """A node that has been sent `generation` and acknowledged it."""
+    node = Node(core, "edge-1")
+    node.send(hello("edge-1"))
+    first = await node.next_snapshot()
+    assert first.revision.generation == generation
+    node.send(apply_result(first))
+    await eventually(lambda: core.sessions.by_node["edge-1"].in_flight is None)
+    return node
+
+
+def restored_to(generation: int) -> MemoryView:
+    return MemoryView(SET_A, default=snapshot_of(SET_A, generation))
+
+
+def test_a_restore_while_a_newer_revision_is_offered_but_not_sent_sends_nothing() -> None:
+    async def scenario() -> None:
+        core, _, _, status = serving(1)
+        node = await running_on(core, 1)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))  # the loop has not taken it
+        core.sessions.retract(SET_A, restored_to(1))  # a restore brings the old revision back in the same turn
+        await node.silence(0.3)
+        await node.close()
+        assert [event for event in status.events if event[0] == "sent"] == [("sent", "edge-1", f"{SET_A}/1/1")]
+
+    run(scenario)
+
+
+def test_a_newer_offer_after_a_restore_still_goes_out() -> None:
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        node = await running_on(core, 1)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        core.sessions.retract(SET_A, restored_to(1))
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 3)))
+        assert (await node.next_snapshot()).revision.generation == 3
+        await node.silence(0.3)  # and the revision the restore removed does not follow it
+        await node.close()
+
+    run(scenario)
+
+
+def test_a_restore_that_lands_while_the_send_prepares_its_write_sends_nothing() -> None:
+    async def scenario() -> None:
+        lanes = Gated()
+        core, source, registry, status = make_core(lanes=lanes)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = restored_to(1)
+        node = await running_on(core, 1)
+        lanes.block = True
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        await asyncio.wait_for(lanes.entered.wait(), 5)  # the loop took the offer and is inside the send
+        core.sessions.retract(SET_A, restored_to(1))
+        lanes.proceed.set()
+        await node.silence(0.3)
+        await node.close()
+        assert [event for event in status.events if event[0] == "sent"] == [("sent", "edge-1", f"{SET_A}/1/1")]
+
+    run(scenario)
+
+
+def test_a_revision_that_waits_behind_an_unanswered_one_is_not_sent_after_a_restore() -> None:
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        node = Node(core, "edge-1")
+        node.send(hello("edge-1"))
+        first = await node.next_snapshot()  # generation 1 is sent and waits for its answer
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        await eventually(lambda: core.sessions.by_node["edge-1"].waiting is not None)
+        core.sessions.retract(SET_A, restored_to(1))
+        node.send(apply_result(first))
+        await node.silence(0.3)
+        await node.close()
+
+    run(scenario)
+
+
+def test_a_temporary_nack_of_a_revision_a_restore_removed_while_it_was_unanswered_is_not_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        node = await running_on(core, 1)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        second = await node.next_snapshot()  # in flight: it cannot be recalled
+        core.sessions.retract(SET_A, restored_to(1))
+        node.send(apply_result(second, ack=False, codes=("RELOAD_BUSY",)))
+        await node.silence(0.5)
+        await node.close()
+
+    run(scenario)
+
+
+def test_a_restore_that_follows_two_coalesced_offers_sends_the_restored_revision() -> None:
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        node = await running_on(core, 1)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 3)))  # the loop has taken neither: 3 replaces 2
+        core.sessions.offer(restored_to(2))  # a pass that restores the plan to 2 offers it first, and the newer 3 stays
+        core.sessions.retract(SET_A, restored_to(2))  # then retracts: 3 goes, and 2 must not go with it
+        assert (await node.next_snapshot()).revision.generation == 2
+        await node.silence(0.3)  # and the revision the restore removed does not follow it
+        await node.close()
+
+    run(scenario)
+
+
+def test_a_temporary_nack_of_the_desired_revision_is_retried_after_a_restore_dropped_the_waiting_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "RETRY_FIRST_SECONDS", 0.05)
+
+    async def scenario() -> None:
+        core, _, _, _ = serving(1)
+        node = await running_on(core, 1)
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        second = await node.next_snapshot()  # in flight, unanswered
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 3)))
+        await eventually(lambda: core.sessions.by_node["edge-1"].waiting is not None)
+        core.sessions.retract(SET_A, restored_to(2))  # a restore makes the in-flight 2 the desired revision again: 3 must not wait for it
+        node.send(apply_result(second, ack=False, codes=("RELOAD_BUSY",)))
+        assert (await node.next_snapshot()).revision.generation == 2  # the retry of 2, not nothing and not 3
+        await node.silence(0.3)
+        await node.close()
+
+    run(scenario)
+
+
+def test_a_restore_that_lands_while_a_lane_decides_records_no_hold() -> None:
+    async def scenario() -> None:
+        lanes = Gated()
+        core, source, registry, status = make_core(lanes=lanes)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = restored_to(1)
+        node = await running_on(core, 1)
+        lanes.block = True
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2)))
+        await asyncio.wait_for(lanes.entered.wait(), 5)
+        core.sessions.retract(SET_A, restored_to(1))
+        lanes.reason = "needs_keys"  # the lane answers after the restore, for a revision that is not the node's any more
+        lanes.proceed.set()
+        await node.silence(0.3)
+        mine = core.sessions.by_node["edge-1"]
+        await node.close()
+        assert [event for event in status.events if event[0] == "held"] == []
+        assert mine.deferred is None and mine.held is None
+
+    run(scenario)
+
+
+def test_a_restore_that_lands_while_a_lane_decides_opens_no_secret() -> None:
+    async def scenario() -> None:
+        lanes, secrets = Gated(), MemorySecrets()
+        core, source, registry, _ = make_core(lanes=lanes, secrets=secrets)
+        registry.nodes["edge-1"] = SET_A
+        source.views[SET_A] = restored_to(1)
+        node = await running_on(core, 1)
+        lanes.block = True
+        core.sessions.offer(MemoryView(SET_A, default=snapshot_of(SET_A, 2, required=("routing", "managed", "secret_bundle"), pins=(PIN,))))
+        await asyncio.wait_for(lanes.entered.wait(), 5)
+        core.sessions.retract(SET_A, restored_to(1))
+        lanes.proceed.set()
+        await node.silence(0.3)
+        await node.close()
+        assert secrets.opened == []
+
+    run(scenario)
