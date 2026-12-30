@@ -159,7 +159,7 @@ fn unresolved(pointer: String) -> Problem {
     Problem::new(
         "SECRET_REF_UNRESOLVED",
         pointer,
-        "the secret is resolved by the control plane when the revision is published; check does not verify it",
+        "the secret is resolved when the revision is published (by the control plane, or by the controller under the kubernetes context); check does not verify it",
     )
 }
 
