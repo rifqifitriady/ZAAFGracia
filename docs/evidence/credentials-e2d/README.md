@@ -23,7 +23,7 @@ Two parts. The first is the static part (listener `client_auth`, policy `client_
 
 | Kind | Names |
 |---|---|
-| Capabilities | `client_auth`, `client_cert` (listed by standalone and managed nodes alike: 24 names; a managed node listed 26 at the time of this evidence, adding `secret_bundle` and `kubernetes_source`, and lists 28 since the API key slice adds `credential_sets` and `api_key`) |
+| Capabilities | `client_auth`, `client_cert` (listed by standalone and managed nodes alike: 24 names; a managed node listed 26 at the time of this evidence, adding `secret_bundle` and `kubernetes_source`, and lists 28 since the API key slice adds `credential_sets` and `api_key`, and 29 since the managed part adds `client_cert_sets`) |
 | Configuration | `listeners[].client_auth` (`mode`, `ca_file`, `ca_ref`, `max_chain_depth`), policy kind `client_cert` (`mappings`, `revoked`, `allow_any_authenticated`, `identity`) |
 | `auth_reason` and `reason` values | `untrusted`, and for client certificates `unmapped`, `ambiguous`, `expired`, `revoked`, `malformed` (`missing` already existed) |
 | Metric | `gatewayd_listener_client_ca_not_after_seconds{listener}` |
@@ -45,7 +45,7 @@ The amendments are in `docs/design/specs/2026-12-24-credentials-e2-design.md`; i
 
 ## Not done, not covered, or not measured
 
-- The `auth_policy` and `credential_id` log fields (they came with E2b2), a CRL file and OCSP are not built.
+- A CRL file and OCSP are not built.
 - Nothing ran on Linux or amd64; the end-to-end file was run against a `gatewayd` built on the development host only.
 - The ignored tests (72 in the workspace, 9 in `gatewayd`) were not run.
 - The two failures of the control-plane suite named above were not investigated beyond noting that they do not touch this slice.
