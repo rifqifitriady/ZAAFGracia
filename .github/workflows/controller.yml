@@ -136,10 +136,22 @@ jobs:
           install -m 0755 target/release/gatewayd "$RUNNER_TEMP/gatewayd-context/gatewayd"
       - name: Build the image
         run: docker build -f deploy/Dockerfile.controller --build-context gatewayd="$RUNNER_TEMP/gatewayd-context" -t zaaf-gracia-controller:ci .
-      - name: The image carries a gatewayd that can check a document and the distributor core
+      - name: The image carries gatewayd and the distributor core
         run: |
           docker run --rm --entrypoint /usr/local/bin/gatewayd zaaf-gracia-controller:ci --version
           docker run --rm --entrypoint /opt/controller/bin/python zaaf-gracia-controller:ci -c "import gateway_distributor, gateway_controller"
+      # The controller's own check runner, as `run` uses it: the document goes to a private directory under /tmp
+      # and `gatewayd check --context=kubernetes` vets it, as uid 10001, with /tmp the only writable path.
+      - name: The image's gatewayd checks a Kubernetes document as uid 10001 with only /tmp writable
+        run: |
+          docker run --rm -i --read-only --tmpfs /tmp --user 10001:10001 --entrypoint /opt/controller/bin/python zaaf-gracia-controller:ci - <<'EOF'
+          import asyncio, sys
+          from gateway_controller.adapter import SELF_CHECK_DOCUMENT
+          from gateway_controller.validate import Validator
+          verdict = asyncio.run(Validator("gatewayd").check(SELF_CHECK_DOCUMENT))
+          print("valid" if verdict.valid else f"invalid: {verdict.first()}")
+          sys.exit(0 if verdict.valid else 1)
+          EOF
       - name: The image checks the example config with a read-only root filesystem and runs as uid 10001
         run: |
           docker run --rm --read-only \

@@ -5,9 +5,11 @@
 # kubernetes` on every document it builds, so the image carries the binary and the same OpenSSL runtime
 # package as the gateway image. The distributor core (python/distributor-core) is built into a wheel and
 # installed next to the controller; its third-party packages come from `requirements-runtime.lock`.
-# Run read-only, with the config mounted:
+# `check` writes nothing, so it runs with a read-only root file system and the config mounted:
 #   docker run --read-only -v ./controller.json:/etc/gateway-controller/controller.json:ro \
 #     zaaf-gracia-controller:0.1.0 check --config /etc/gateway-controller/controller.json
+# `run` writes each document it vets to a private directory under /tmp, so with a read-only root file
+# system /tmp must be writable (`--tmpfs /tmp`, or an emptyDir in a pod).
 # - The service account token and CA come from the pod; outside a cluster set `kube.api_server`.
 # - SIGTERM stops leader work, releases the Lease and exits within a few seconds; the manifests set
 #   terminationGracePeriodSeconds: 30.
