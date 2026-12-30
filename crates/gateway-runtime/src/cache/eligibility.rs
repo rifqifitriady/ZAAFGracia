@@ -187,6 +187,7 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
             "authorization" | "proxy-authorization" => scan.authorization = true,
             "cookie" | "cookie2" => scan.cookie = true,
             _ if name.starts_with("x-zaaf-auth") => scan.authorization = true,
+            _ if is_key_header(policy, name) => scan.authorization = true,
             _ => {}
         }
         // The operator's stop list comes before every `continue` below, the
@@ -249,6 +250,17 @@ fn scan(policy: &CompiledCache, request: &Request<'_>) -> Scan {
         scan.unknown = true;
     }
     scan
+}
+
+/// True for a header that carries an API key on this route, in any case and
+/// with `_` for `-`: the spellings the gateway removes before the upstream,
+/// so a request that has one has a credential.
+fn is_key_header(policy: &CompiledCache, name: &str) -> bool {
+    !policy.credential_headers.is_empty()
+        && policy
+            .credential_headers
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case(&name.replace('_', "-")))
 }
 
 /// True for a name that is allow-listed, keyed or declared irrelevant, and
@@ -359,6 +371,7 @@ mod tests {
             revision: 0,
             partition: CachePartition::None,
             route_binds_cors: false,
+            credential_headers: Vec::new(),
         }
     }
 
@@ -796,6 +809,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_api_key_header_bypasses_whatever_the_modifier_or_the_operator_does_to_it() {
+        let host = ("host", "h");
+        let mut keyed = policy();
+        keyed.credential_headers = vec!["x-api-key".into(), "x-partner-token".into()];
+        for name in [
+            "x-api-key",
+            "x_api_key",
+            "x-partner-token",
+            "x_partner_token",
+        ] {
+            assert_eq!(
+                run(&keyed, &[host, (name, "secret")]).unwrap_err(),
+                Bypass::Authorization,
+                "{name}"
+            );
+            let removes = Operations {
+                remove: vec![name.into()],
+                set: vec![],
+                add: vec![],
+            };
+            assert_eq!(
+                run_with_modifier(&keyed, &[host, (name, "secret")], &removes).unwrap_err(),
+                Bypass::Authorization,
+                "the modifier removes {name}"
+            );
+            let mut ignoring = keyed.clone();
+            ignoring.ignore_request_headers = vec![name.replace('_', "-")];
+            assert_eq!(
+                run(&ignoring, &[host, (name, "secret")]).unwrap_err(),
+                Bypass::Authorization,
+                "the operator ignores {name}"
+            );
+        }
+        // A route that binds no key policy has no key header: the same name
+        // is an unknown header, as before.
+        assert_eq!(
+            run(&policy(), &[host, ("x-api-key", "secret")]).unwrap_err(),
+            Bypass::UnknownHeader
+        );
+        // Without a key the request is still keyed.
+        assert!(run(&keyed, &[host]).is_ok());
     }
 
     #[test]

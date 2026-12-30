@@ -1,7 +1,7 @@
-//! `Debug` for the generated `SecretMaterial`. The generator is told to skip
-//! the derived `Debug` (`tools/proto-gen`), because the derived one prints
-//! `value`. This one prints what an operator needs to find a secret and never
-//! the bytes.
+//! `Debug` for the generated `SecretMaterial` and `VerifierKey`. The generator
+//! is told to skip the derived `Debug` (`tools/proto-gen`), because the
+//! derived one prints the bytes. These print what an operator needs to find a
+//! secret and never the bytes.
 
 use std::fmt;
 
@@ -22,9 +22,30 @@ impl fmt::Debug for proto::SecretMaterial {
     }
 }
 
+impl fmt::Debug for proto::VerifierKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifierKey")
+            .field("vk_version", &self.vk_version)
+            .field("key", &format_args!("[redacted; {} bytes]", self.key.len()))
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::proto;
+
+    #[test]
+    fn a_verifier_key_never_prints_its_bytes() {
+        let message = proto::VerifierKey {
+            vk_version: 2,
+            key: b"canary-verifier-key-bytes".to_vec(),
+        };
+        let printed = format!("{message:?} {message:#?}");
+        assert!(!printed.contains("canary"), "{printed}");
+        assert!(!printed.contains("99, 97"), "{printed}");
+        assert!(printed.contains("vk_version"), "{printed}");
+    }
 
     const CANARY: &[u8] = b"canary-value-do-not-print";
 

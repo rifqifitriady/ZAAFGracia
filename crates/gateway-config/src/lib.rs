@@ -2,6 +2,7 @@
 //! compilation and pure route selection. No network, filesystem or proxy
 //! dependencies live in this crate.
 
+mod api_key;
 mod authorization;
 mod cidr;
 mod client_auth;
@@ -21,6 +22,7 @@ mod route;
 mod secret;
 mod structure;
 
+pub use api_key::{key_header_problem, normalised as normalised_header};
 pub use authorization::{consumer_ok, is_consumer_id, is_slug};
 pub use cidr::{Cidr, CidrSet};
 pub use client_auth::{

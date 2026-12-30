@@ -10,7 +10,7 @@ use gateway_config::{
     BackendProtocol, PreflightDecision, RequestMeta, has_dot_segment, select_preflight,
     select_route_match, single_origin,
 };
-use gateway_policy::{Identity, Rejection};
+use gateway_policy::{AuthMethod, Identity, Rejection};
 use gateway_telemetry::{
     CorsOutcome, Observation, PluginError, PluginOutcome, PolicyOutcome, PythonCall,
     RewriteObservation, StreamGuard, access_line,
@@ -102,11 +102,25 @@ pub struct RequestCtx {
     header_mutations: Vec<gateway_lua::HeaderMutation>,
     /// Set by the policy step when the route's JWT policy accepted the token.
     identity: Option<Identity>,
-    /// A verified JWT policy says `forward_credential: false`, whatever the
-    /// identity: the `Authorization` header must not reach the upstream.
-    drop_authorization: bool,
     /// Identity headers dropped for size when they were set (E2b1).
     identity_headers_dropped: u8,
+    /// The authenticator the request met, for the access log and the
+    /// `gatewayd_auth_total` metric.
+    auth_attempt: Option<gateway_policy::Attempt>,
+    /// A verified JWT policy says `forward_credential: false`, so the
+    /// `Authorization` header is removed for the upstream.
+    drop_authorization: bool,
+    /// The API key headers the route's key policies read: taken out
+    /// of the request before the plugins run and out of the upstream request
+    /// whatever the shaping added.
+    key_names: Vec<String>,
+    /// The key headers a policy forwards, with the values the client sent:
+    /// put back on the upstream request last.
+    key_headers: Vec<(String, Vec<Vec<u8>>)>,
+    /// The request carried an API key, which was taken out of it before the
+    /// response cache looked at the request: it is a request with a
+    /// credential, and the cache must treat it like one.
+    key_presented: bool,
     /// What the route's native policies decided; `None` when it binds none.
     policy_outcome: Option<PolicyOutcome>,
     /// What the route's plugins did; `None` when it binds none.
@@ -171,8 +185,12 @@ impl RequestCtx {
             rewrite: None,
             header_mutations: Vec::new(),
             identity: None,
-            drop_authorization: false,
             identity_headers_dropped: 0,
+            auth_attempt: None,
+            drop_authorization: false,
+            key_names: Vec::new(),
+            key_headers: Vec::new(),
+            key_presented: false,
             policy_outcome: None,
             plugin_outcome: None,
             plugin_id: None,
@@ -390,12 +408,32 @@ impl ProxyHttp for GatewayProxy {
         // The identity is kept for a request refused after authentication,
         // so the access log says who was refused.
         ctx.identity = evaluation.identity;
+        ctx.auth_attempt = evaluation.attempt;
         ctx.drop_authorization = evaluation.drop_authorization;
         if let Some(rejection) = evaluation.rejection {
             ctx.policy_outcome = Some(policy_outcome(&rejection));
-            let headers = rejection.headers();
+            let headers = snapshot
+                .policies()
+                .response_headers(&route.policy_ids, rejection);
             return respond_with(session, ctx, rejection.status(), rejection.code(), &headers)
                 .await;
+        }
+        // An API key never reaches a plugin: its header is taken out of the
+        // request now, in every spelling, and the plugins run on what is
+        // left. A policy that forwards the credential has the values put
+        // back on the upstream request, after the shaping
+        // (`finish_upstream_request`); otherwise they are gone. Only the
+        // header of a bound key policy is touched: a request on a route
+        // that binds none keeps a header of that name.
+        let policies = snapshot.policies();
+        let hidden = policies.hidden_key_headers(&route.policy_ids);
+        for name in policies.api_key_headers(&route.policy_ids) {
+            let values = identity_headers::take_key_header(session.req_header_mut(), name);
+            ctx.key_presented |= !values.is_empty();
+            if !hidden.contains(&name) && !values.is_empty() {
+                ctx.key_headers.push((name.to_string(), values));
+            }
+            ctx.key_names.push(name.to_string());
         }
 
         // Plugins run last, after routing and policies (V5 spec §2, C4 §10).
@@ -546,13 +584,20 @@ impl ProxyHttp for GatewayProxy {
             cors_bound,
         )?;
         // Shape the request (route filters, plugins' header changes), then
-        // strip the reserved family again, remove the credential of a policy
-        // with `forward_credential: false` and set the identity headers, in
-        // that order: nothing the shaping added survives (E2b1).
+        // strip the reserved family again, take out every spelling of a
+        // bound key header and put the forwarded ones back, remove the
+        // `Authorization` header when a verified JWT policy says so and set
+        // the identity headers, in that order: nothing the shaping added
+        // survives, and each method removes only its own credential.
+        let credentials = identity_headers::CredentialPlan {
+            remove_authorization: ctx.drop_authorization,
+            key_names: &ctx.key_names,
+            forwarded_keys: &ctx.key_headers,
+        };
         let dropped = identity_headers::finish_upstream_request(
             upstream_request,
             ctx.identity.as_ref(),
-            ctx.drop_authorization,
+            &credentials,
             |request| {
                 shape_upstream_request(
                     &ctx.snapshot,
@@ -606,6 +651,7 @@ impl ProxyHttp for GatewayProxy {
             cache_hooks::Effective {
                 target: target.as_deref(),
                 host,
+                credential: ctx.key_presented,
             },
             &mut ctx.cache,
         );
@@ -868,8 +914,14 @@ impl ProxyHttp for GatewayProxy {
             bytes_out: session.body_bytes_sent() as u64,
             stream: ctx.stream,
             deadline_exceeded: error == Some(DEADLINE_EXCEEDED),
-            jwt_policy: ctx.identity.as_ref().map(|i| i.policy_id.as_str()),
+            jwt_policy: jwt_policy_id(ctx.identity.as_ref()),
             auth_method: ctx.identity.as_ref().map(|i| i.method.as_str()),
+            auth_policy: ctx.auth_attempt.as_ref().map(|a| a.policy_id.as_str()),
+            auth_attempt_method: ctx.auth_attempt.as_ref().map(|a| a.method.as_str()),
+            credential_id: ctx
+                .identity
+                .as_ref()
+                .and_then(|i| i.credential_id.as_deref()),
             consumer_id: ctx.identity.as_ref().and_then(|i| i.consumer.as_deref()),
             identity_headers_dropped: ctx.identity_headers_dropped,
             policy: ctx.policy_outcome,
@@ -901,12 +953,29 @@ impl ProxyHttp for GatewayProxy {
     }
 }
 
+/// The id of the JWT policy that validated the request, for the access
+/// log. An identity from another method (an API key) names no JWT policy.
+fn jwt_policy_id(identity: Option<&Identity>) -> Option<&str> {
+    identity
+        .filter(|i| i.method == AuthMethod::Jwt)
+        .map(|i| i.policy_id.as_str())
+}
+
 /// Closed-set metric label for a V4 rejection.
 fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
     match rejection {
         Rejection::MissingToken => PolicyOutcome::AuthRejected { reason: "missing" },
         Rejection::InvalidToken => PolicyOutcome::AuthRejected { reason: "invalid" },
         Rejection::InvalidIdentity => PolicyOutcome::AuthRejected { reason: "identity" },
+        Rejection::InvalidKey(reason) => PolicyOutcome::AuthRejected {
+            reason: reason.as_str(),
+        },
+        Rejection::CredentialsUnavailable => PolicyOutcome::CredentialsUnavailable {
+            reason: "unavailable",
+        },
+        Rejection::CredentialsStale => PolicyOutcome::CredentialsUnavailable {
+            reason: "stale_set",
+        },
         Rejection::KeysUnavailable => PolicyOutcome::Unavailable,
         Rejection::Forbidden => PolicyOutcome::Forbidden,
         Rejection::RateLimited { .. } => PolicyOutcome::RateLimited,
@@ -2305,6 +2374,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_jwt_identity_fills_the_jwt_policy_log_field() {
+        use super::jwt_policy_id;
+        use gateway_policy::{AuthMethod, Identity};
+        let identity = |method| Identity {
+            policy_id: "the-policy".into(),
+            method,
+            subject: "alice".into(),
+            consumer: None,
+            tenant: "default".into(),
+            scopes: Vec::new().into(),
+            roles: Vec::new().into(),
+            claims: Vec::new().into(),
+            credential_id: None,
+            forward: false,
+            forward_credential: true,
+        };
+        assert_eq!(jwt_policy_id(None), None);
+        assert_eq!(
+            jwt_policy_id(Some(&identity(AuthMethod::ApiKey))),
+            None,
+            "a key policy is not a JWT policy"
+        );
+        assert_eq!(
+            jwt_policy_id(Some(&identity(AuthMethod::Jwt))),
+            Some("the-policy")
+        );
+    }
+
+    #[test]
     fn a_refusal_by_authorization_is_logged_as_forbidden_not_as_an_auth_failure() {
         use super::policy_outcome;
         use gateway_policy::Rejection;
@@ -2314,6 +2412,29 @@ mod tests {
             PolicyOutcome::Forbidden
         );
         assert_eq!(PolicyOutcome::Forbidden.as_str(), "forbidden");
+    }
+
+    #[test]
+    fn key_failures_and_unavailable_sets_have_closed_reasons() {
+        use super::policy_outcome;
+        use gateway_policy::{KeyReason, Rejection};
+        use gateway_telemetry::PolicyOutcome;
+        assert_eq!(
+            policy_outcome(&Rejection::InvalidKey(KeyReason::Revoked)),
+            PolicyOutcome::AuthRejected { reason: "revoked" }
+        );
+        assert_eq!(
+            policy_outcome(&Rejection::CredentialsStale),
+            PolicyOutcome::CredentialsUnavailable {
+                reason: "stale_set"
+            }
+        );
+        assert_eq!(
+            policy_outcome(&Rejection::CredentialsUnavailable),
+            PolicyOutcome::CredentialsUnavailable {
+                reason: "unavailable"
+            }
+        );
     }
 
     #[test]

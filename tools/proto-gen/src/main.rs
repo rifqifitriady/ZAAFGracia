@@ -46,7 +46,10 @@ fn generate(proto: &str, includes: &Path, out_dir: &Path) -> Result<(), String> 
         .build_client(true)
         .build_server(false)
         .build_transport(false)
-        .skip_debug(["gateway.control.v1.SecretMaterial"])
+        .skip_debug([
+            "gateway.control.v1.SecretMaterial",
+            "gateway.control.v1.VerifierKey",
+        ])
         .out_dir(out_dir)
         .compile_fds(descriptors)
         .map_err(|e| e.to_string())

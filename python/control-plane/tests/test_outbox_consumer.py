@@ -59,6 +59,8 @@ def _vector_document(vector: dict[str, Any], case: dict[str, Any]) -> dict[str, 
     document = copy.deepcopy(vector["base"])
     document["spec"]["policies"] = case["policies"]
     document["spec"]["routes"][0]["policy_ids"] = case["route_policy_ids"]
+    if "credential_sets" in case:
+        document["spec"]["credential_sets"] = case["credential_sets"]
     if "listeners" in case:
         document["spec"]["listeners"] = case["listeners"]
         document["spec"]["routes"][0]["listener_id"] = case["listeners"][0]["id"]
@@ -87,8 +89,9 @@ def test_required_capabilities_follow_the_document() -> None:
             "backends": [{"tls": {"enabled": True}}, {"health": {"passive": {"consecutive_failures": 5}}}],
             "policies": [
                 {"kind": "jwt", "identity": {}}, {"kind": "local_rate_limit"}, {"kind": "ip_access"}, {"kind": "cors"},
-                {"kind": "authorization"}, {"kind": "client_cert"},
+                {"kind": "authorization"}, {"kind": "client_cert"}, {"kind": "api_key"},
             ],
+            "credential_sets": [{"id": "partners", "kind": "api_key"}],
             "routes": [{"id": "r", "filters": []}],
             "plugins": [{"id": "p"}, {"id": "q", "kind": "python"}],
             "plugin_servers": [{"id": "s"}],
@@ -1044,6 +1047,25 @@ def test_references_on_a_plaintext_listener_are_not_references() -> None:
     assert secret_refs.references(plain) == []
     assert secret_refs.referenced_secret_ids(plain) == []
     assert "secret_bundle" not in capabilities.required_capabilities(plain)
+
+
+def test_credential_sets_and_the_api_key_kind_require_their_capabilities() -> None:
+    """An older node would NACK `credential_sets` and the `api_key` kind at parse time, so it is shown incompatible."""
+    declared = {"spec": {"credential_sets": [{"id": "partners", "kind": "api_key"}]}}
+    assert capabilities.required_capabilities(declared) == ["routing", "managed", "credential_sets"]
+    empty = {"spec": {"credential_sets": []}}  # an empty list is still a key an older node refuses
+    assert capabilities.required_capabilities(empty) == ["routing", "managed", "credential_sets"]
+    kind = {"spec": {"policies": [{"kind": "api_key"}]}}
+    assert capabilities.required_capabilities(kind) == ["routing", "managed", "api_key"]
+    both = {"spec": {"credential_sets": [{"id": "p"}], "policies": [{"kind": "api_key"}, {"kind": "authorization"}]}}
+    derived = capabilities.required_capabilities(both)
+    assert {"credential_sets", "api_key", "authorization"} <= set(derived)
+    assert derived == [name for name in capabilities.NAMES if name in derived]  # always in the order of NAMES
+    # Order is asserted between two names, never by position or by count.
+    assert capabilities.NAMES.index("credential_sets") < capabilities.NAMES.index("api_key")
+    for spec in ({"credential_sets": None}, {"credential_sets": "x"}, {"policies": [{"kind": "cors", "api_key": {}}]}):
+        derived = capabilities.required_capabilities({"spec": spec})
+        assert "credential_sets" not in derived and "api_key" not in derived
 
 
 def test_a_client_ca_reference_is_a_reference_of_the_ca_bundle_kind() -> None:

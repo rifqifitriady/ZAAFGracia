@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
+use crate::api_key;
 use crate::authorization;
 use crate::cidr::{Cidr, CidrSet};
 use crate::client_auth::{self, CompiledClientAuth};
@@ -446,6 +447,7 @@ pub fn compile_config(
             Policy::LocalRateLimit(_)
             | Policy::Jwt(_)
             | Policy::ResponseCache(_)
+            | Policy::ApiKey(_)
             | Policy::ClientCert(_) => {}
         }
     }
@@ -576,7 +578,19 @@ pub fn compile_config(
                         .get(other)
                         .is_some_and(|&k| matches!(spec.policies[k], Policy::Cors(_)))
                 });
-                Some(Arc::new(compile_policy(policy, binds_cors)))
+                // The headers that carry an API key on this route: a request
+                // with one is never answered from, or stored in, the cache.
+                let credential_headers = dedup_ids(&r.policy_ids)
+                    .filter_map(|other| match &spec.policies[*policy_ids.get(other)?] {
+                        Policy::ApiKey(key) => Some(key.header_name().to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                Some(Arc::new(compile_policy(
+                    policy,
+                    binds_cors,
+                    credential_headers,
+                )))
             }),
         });
     }
@@ -595,6 +609,8 @@ pub fn compile_config(
     for (i, r) in spec.routes.iter().enumerate() {
         check_policy_binding(r, i, spec, &policy_ids, &mut problems);
     }
+    api_key::check_policies(spec, &mut problems);
+    api_key::check_route_filters(spec, &policy_ids, &mut problems);
     authorization::check_bindings(spec, &policy_ids, &mut problems);
 
     // `plugin_root` and `lua_executor` serve Lua bundles only; a document
@@ -831,9 +847,9 @@ fn probe_port_ok(host: &str) -> bool {
     }
 }
 
-/// A route evaluates its JWT policy before its rate limits, so it may bind at
-/// most one JWT policy, and a `jwt_subject` rate limit needs that JWT policy
-/// to produce the subject.
+/// A route evaluates its authenticators before its rate limits, so it may
+/// bind at most one JWT policy and one api_key policy. A `jwt_subject` rate
+/// limit needs that JWT policy to produce the subject.
 fn check_policy_binding(
     route: &Route,
     index: usize,
@@ -862,6 +878,17 @@ fn check_policy_binding(
             codes::CONFLICTING_POLICIES,
             pointer.clone(),
             "a route can bind at most one JWT policy",
+        ));
+    }
+    let api_key_count = bound
+        .iter()
+        .filter(|(_, p)| matches!(p, Policy::ApiKey(_)))
+        .count();
+    if api_key_count > 1 {
+        problems.push(Problem::new(
+            codes::CONFLICTING_POLICIES,
+            pointer.clone(),
+            "a route can bind at most one api_key policy",
         ));
     }
     let cert_count = bound
@@ -918,16 +945,17 @@ fn check_policy_binding(
     }
     for (j, policy) in &bound {
         if let Policy::LocalRateLimit(limit) = policy {
-            let message = match limit.key {
-                RateLimitKey::Consumer if jwt_count == 0 && cert_count == 0 => Some(
-                    "a consumer rate limit needs a JWT or client_cert policy on the same route",
+            let missing = match limit.key {
+                RateLimitKey::ClientIp => None,
+                RateLimitKey::Consumer if jwt_count + api_key_count + cert_count == 0 => Some(
+                    "a consumer rate limit needs a JWT, api_key or client_cert policy on the same route",
                 ),
                 RateLimitKey::JwtSubject if jwt_count == 0 => {
                     Some("a jwt_subject rate limit needs a JWT policy on the same route")
                 }
                 _ => None,
             };
-            if let Some(message) = message {
+            if let Some(message) = missing {
                 problems.push(Problem::new(
                     codes::MISSING_DEPENDENCY,
                     format!("{pointer}/{j}"),

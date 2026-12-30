@@ -8,6 +8,7 @@ pub mod cache;
 pub mod client;
 pub mod clock;
 pub mod connector;
+pub mod credentials;
 pub mod envelope;
 pub mod fence;
 pub mod identity;

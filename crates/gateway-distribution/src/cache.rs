@@ -1,5 +1,6 @@
-//! The disk cache (C3 spec §10.2): the last ACKed snapshot (`snapshot.v1`)
-//! and the last control-plane contact (`contact.v1`), so a node restarts
+//! The disk cache (C3 spec §10.2): the last ACKed snapshot (`snapshot.v1`),
+//! the last control-plane contact (`contact.v1`) and the
+//! non-secret credential fence (`credentials.v1`), so a node restarts
 //! while the control plane is down and keeps its fencing state. Each file
 //! is one header line `zaaf-managed-cache 1 sha256=<hex>` (the SHA-256 of
 //! the rest, which detects truncation and corruption; not a signature)
@@ -8,13 +9,17 @@
 //! rename, fsync of the directory. The cache holds the published document
 //! only: never a private key or a secret value.
 
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gateway_config::Problem;
+use gateway_policy::api_key;
+use gateway_policy::registry::Fence;
 use serde_json::{Map, Value, json};
 
 use crate::client::{EventLevel, Events};
@@ -28,6 +33,18 @@ pub const SNAPSHOT_FILE: &str = "snapshot.v1";
 pub const CONTACT_FILE: &str = "contact.v1";
 pub const SNAPSHOT_CAP: u64 = 6_291_456;
 pub const CONTACT_CAP: u64 = 4096;
+
+/// The credential fence: epochs, generations and revoked ids with their
+/// expiry. No verifier, key or consumer is ever written. The byte cap is the
+/// only bound, and it is sized for the most a node can hold. One tombstone is
+/// written as `["<16 characters>",<12 digits>],`: 34 bytes, 12 digits being
+/// the most `MAX_EXPIRY_UNIX` allows. A registry holds at most `MAX_KEY_SETS`
+/// (32) key sets, and a key set's fence at most 20,000 tombstones (10,000 in
+/// the live set and up to 10,000 remembered). 32 x 20,000 x 34 bytes is
+/// 21,760,000 bytes, plus under 200 bytes of header and fence per key set:
+/// about 21.8 MB, under the 24 MiB (25,165,824 bytes) below.
+pub const CREDENTIALS_FILE: &str = "credentials.v1";
+pub const CREDENTIALS_CAP: u64 = 25_165_824;
 pub const CACHE_DIRECTORY_INVALID: &str = "CACHE_DIRECTORY_INVALID";
 const POINTER: &str = "/cache/directory";
 const HEADER_PREFIX: &str = "zaaf-managed-cache 1 sha256=";
@@ -52,6 +69,10 @@ const REVISION_KEYS: [&str; 5] = [
     "payload_sha256",
 ];
 const CONTACT_KEYS: [&str; 4] = ["kind", "node_id", "source_id", "last_contact_at_ms"];
+
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const CREDENTIALS_KEYS: [&str; 3] = ["kind", "node_id", "key_sets"];
 
 /// The effective user id the cache files must belong to.
 pub fn euid() -> u32 {
@@ -138,6 +159,23 @@ fn decode(bytes: &[u8]) -> Option<&[u8]> {
 fn exact<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Map<String, Value>> {
     let map = value.as_object()?;
     (map.len() == keys.len() && keys.iter().all(|k| map.contains_key(*k))).then_some(map)
+}
+
+fn parse_fence(entry: &Value) -> Option<Fence> {
+    let entry = exact(entry, &["epoch", "generation", "tombstones"])?;
+    let mut fence = Fence {
+        epoch: entry.get("epoch")?.as_u64()?,
+        generation: entry.get("generation")?.as_u64()?,
+        tombstones: BTreeMap::new(),
+    };
+    for pair in entry.get("tombstones")?.as_array()? {
+        let [lookup, until] = pair.as_array()?.as_slice() else {
+            return None;
+        };
+        let lookup = api_key::lookup_from_text(lookup.as_str()?)?;
+        fence.tombstones.insert(lookup, until.as_i64()?);
+    }
+    Some(fence)
 }
 
 fn sha_from_hex(text: &str) -> Option<[u8; 32]> {
@@ -231,7 +269,9 @@ impl Cache {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                let ours = name.starts_with(SNAPSHOT_FILE) || name.starts_with(CONTACT_FILE);
+                let ours = name.starts_with(SNAPSHOT_FILE)
+                    || name.starts_with(CONTACT_FILE)
+                    || name.starts_with(CREDENTIALS_FILE);
                 if ours && name.contains(".tmp-") {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -266,7 +306,12 @@ impl Cache {
         if bytes.len() as u64 > cap {
             return Err(std::io::Error::from(ErrorKind::FileTooLarge));
         }
-        let temporary = self.dir.join(format!("{name}.tmp-{}", std::process::id()));
+        // One name per write: an overlapping writer can neither collide with
+        // this temporary file nor delete it on its own error path.
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = self
+            .dir
+            .join(format!("{name}.tmp-{}-{sequence}", std::process::id()));
         let written = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -321,6 +366,89 @@ impl Cache {
             "last_contact_at_ms": wall_ms,
         });
         self.write_atomic(CONTACT_FILE, body.to_string().as_bytes(), CONTACT_CAP)
+    }
+
+    /// Writes `credentials.v1` before a set or delta is acknowledged. Call it
+    /// only from the registry's persist callback, with `fences_with`: there
+    /// the persist gate and the apply lock are held, so no other write of
+    /// this file overlaps and none can land with an older fence. A file over
+    /// `CREDENTIALS_CAP` is an error and nothing is written.
+    pub fn store_credentials(&self, fences: &BTreeMap<String, Fence>) -> std::io::Result<()> {
+        let key_sets: Map<String, Value> = fences
+            .iter()
+            .map(|(id, fence)| {
+                let tombstones: Vec<Value> = fence
+                    .tombstones
+                    .iter()
+                    .map(|(lookup, until)| json!([api_key::lookup_text(lookup), until]))
+                    .collect();
+                (
+                    id.clone(),
+                    json!({
+                        "epoch": fence.epoch,
+                        "generation": fence.generation,
+                        "tombstones": tombstones,
+                    }),
+                )
+            })
+            .collect();
+        let body = json!({
+            "kind": "credentials",
+            "node_id": self.node_id,
+            "key_sets": key_sets,
+        });
+        self.write_atomic(
+            CREDENTIALS_FILE,
+            body.to_string().as_bytes(),
+            CREDENTIALS_CAP,
+        )
+    }
+
+    /// Reads `credentials.v1`. A file that is missing gives nothing; one that
+    /// fails a check (permissions, size, checksum, format, another node) is
+    /// set aside like the snapshot and gives nothing, so a bad file never
+    /// stops a node from starting. Losing it loses the memory of revocations
+    /// the control plane no longer lists, never a verifier.
+    pub fn load_credentials(&self) -> BTreeMap<String, Fence> {
+        let body = match self.read_checked(CREDENTIALS_FILE, CREDENTIALS_CAP) {
+            Ok(Some(body)) => body,
+            Ok(None) => return BTreeMap::new(),
+            Err((reason, rename)) => {
+                self.reject(CREDENTIALS_FILE, reason, rename);
+                return BTreeMap::new();
+            }
+        };
+        match self.parse_credentials(&body) {
+            Ok(fences) => fences,
+            Err(reason) => {
+                self.reject(CREDENTIALS_FILE, reason, true);
+                BTreeMap::new()
+            }
+        }
+    }
+
+    fn parse_credentials(&self, body: &[u8]) -> Result<BTreeMap<String, Fence>, &'static str> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| "format")?;
+        let map = exact(&value, &CREDENTIALS_KEYS).ok_or("format")?;
+        if map.get("kind").and_then(Value::as_str) != Some("credentials") {
+            return Err("format");
+        }
+        if map.get("node_id").and_then(Value::as_str) != Some(self.node_id.as_str()) {
+            return Err(if map.get("node_id").is_some_and(Value::is_string) {
+                "node_mismatch"
+            } else {
+                "format"
+            });
+        }
+        let key_sets = map
+            .get("key_sets")
+            .and_then(Value::as_object)
+            .ok_or("format")?;
+        let mut out = BTreeMap::new();
+        for (id, entry) in key_sets {
+            out.insert(id.clone(), parse_fence(entry).ok_or("format")?);
+        }
+        Ok(out)
     }
 
     fn reject(&self, name: &str, reason: &'static str, rename: bool) {

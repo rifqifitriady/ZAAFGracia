@@ -44,6 +44,9 @@ fn lock_options(fill_timeout: Duration) -> CacheOptionOverrides {
 pub(crate) struct Effective<'a> {
     pub target: Option<&'a str>,
     pub host: Option<&'a str>,
+    /// The request carried an API key that the policy step took out of it
+    /// before the cache looked at the request.
+    pub credential: bool,
 }
 
 /// The facts of a 304 the upstream sent to a revalidation, as the route's
@@ -182,6 +185,11 @@ pub(crate) fn decide(
     }
     if body_present {
         return Err(Bypass::RequestBody);
+    }
+    // The key header is gone from `request` by now: a request that had one
+    // is a request with a credential all the same.
+    if effective.credential {
+        return Err(Bypass::Authorization);
     }
     let headers = header_lines(request);
     let target = target_of(request, effective.target);
@@ -696,6 +704,7 @@ mod tests {
             revision: 0,
             partition: CachePartition::None,
             route_binds_cors: false,
+            credential_headers: Vec::new(),
         }
     }
 
@@ -1324,6 +1333,28 @@ mod tests {
             decide(route, &p, &request, true, true, Effective::default()),
             Err(Bypass::Stream)
         );
+    }
+
+    #[test]
+    fn a_request_whose_api_key_was_taken_out_still_bypasses_as_a_credential() {
+        let config = compiled();
+        let route = &config.routes[0];
+        let p = policy();
+        let request = get("/a");
+        let taken = Effective {
+            credential: true,
+            ..Effective::default()
+        };
+        assert_eq!(
+            decide(route, &p, &request, false, false, taken),
+            Err(Bypass::Authorization)
+        );
+        // The cheap rules still come first, and a request without a key is still keyed.
+        assert_eq!(
+            decide(route, &p, &request, true, false, taken),
+            Err(Bypass::Stream)
+        );
+        assert!(decide(route, &p, &request, false, false, Effective::default()).is_ok());
     }
 
     /// The bytes of an HTTP/2 client: the preface, empty settings, and a GET

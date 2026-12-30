@@ -80,11 +80,11 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.queryByRole('heading', { name: 'spare-svc' })).toBeNull();
   });
 
-  it('shows 33 policies grouped by kind, each kind with its own tab', async () => {
+  it('shows 35 policies grouped by kind, each kind with its own tab', async () => {
     const { user } = renderDemo('/policies');
-    expect(await screen.findByRole('radio', { name: /^All 33/ })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^All 35/ })).toBeChecked();
     const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(titles()).toHaveLength(33);
+    expect(titles()).toHaveLength(35);
     for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4]] as const) {
       await user.click(screen.getByRole('radio', { name: new RegExp(`^${name} ${count}`) }));
       expect(titles()).toHaveLength(count);
@@ -100,6 +100,12 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(facts('orders-read')).toContain(`${strings.policies.denyConditions}${strings.policies.none}`);
     expect(facts('suspended-deny')).toContain(`${strings.policies.requireConditions}${strings.policies.none}`);
     expect(facts('suspended-deny')).toContain(`${strings.policies.denyConditions}roles_any (1)`);
+
+    // An API key policy shows its key set and header and cannot be edited here either.
+    await user.click(screen.getByRole('radio', { name: /^API key 2/ }));
+    expect(titles()).toEqual(['partner-key', 'internal-key']);
+    expect(screen.queryByRole('link', { name: /^Edit partner-key/ })).toBeNull();
+    expect(screen.getAllByText(strings.policies.apiKeyNote)).toHaveLength(2);
     await user.click(screen.getByRole('radio', { name: /^Response cache 2/ }));
     expect(titles()).toEqual(['storefront-cache', 'media-cache']);
     // A client certificate policy is listed with its counts and cannot be edited here either.

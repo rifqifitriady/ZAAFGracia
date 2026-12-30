@@ -26,7 +26,7 @@ from gateway_distributor import sessions
 from gateway_distributor.errors import SourceError
 from gateway_distributor.health import start as start_health
 from gateway_distributor.identity import REQUIRED_TLS_VERSION, IdentityInvalid, PeerIdentity, peer_identity
-from gateway_distributor.interfaces import AlwaysServing, NodeRegistry, SecretProvider, SnapshotSource, SourceGate, StatusSink
+from gateway_distributor.interfaces import AlwaysServing, LaneHost, NodeRegistry, NoLanes, SecretProvider, SnapshotSource, SourceGate, StatusSink
 from gateway_distributor.logs import log
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
@@ -36,6 +36,9 @@ from gateway_distributor.snapshot import SecretOpenError, SetSnapshot
 RECEIVE_CAP_BYTES = 256 * 1024
 SEND_CAP_BYTES = 8 * 1024 * 1024
 SHUTDOWN_GRACE_SECONDS = 1.0
+
+# When a lane has something due that cannot go yet, the stream looks again after this long.
+LANE_POLL_SECONDS = 0.25
 
 # gRPC server limits (spec §7.1 constants; decisions OD2 and OD3 of the C2 design). Read at use time, so tests
 # can shorten them.
@@ -127,6 +130,7 @@ class DistributorCore:
         status: StatusSink,
         gate: SourceGate | None = None,
         secrets: SecretProvider | None = None,
+        lanes: LaneHost | None = None,
         sessions: SessionRegistry | None = None,
         immediate_heartbeat: bool = False,
         ready_reasons: Callable[[], Awaitable[list[str]]] | None = None,
@@ -138,6 +142,7 @@ class DistributorCore:
         self.status = status
         self.gate: SourceGate = gate if gate is not None else AlwaysServing()
         self.secrets = secrets
+        self.lanes: LaneHost = lanes if lanes is not None else NoLanes()
         self.sessions = sessions if sessions is not None else SessionRegistry()
         self.immediate_heartbeat = immediate_heartbeat
         self._ready_reasons = ready_reasons
@@ -273,6 +278,7 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
     # No await between the checks above and `add`: the stream count and the registry stay consistent.
     handler = asyncio.current_task()
     session = Session(peer.node_id, set_id, peer, first.hello, context.peer(), task=handler)
+    d.lanes.open(session)
     older = d.sessions.add(session)
     if older is not None:
         older.supersede()
@@ -316,6 +322,7 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
         raise
     finally:
         d.sessions.remove(session)
+        d.lanes.close(session)
         try:
             await d.status.closed(session)
         except Exception as error:  # noqa: BLE001 - startup marks every node disconnected again
@@ -365,14 +372,23 @@ def _check_gate(d: DistributorCore) -> None:
         raise Close(grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
 
 
+async def _gated_write(d: DistributorCore, context: grpc.aio.ServicerContext, message: pb.ControlMessage) -> None:
+    """`_write` for a credential lane: a closed gate stops a lane's message like any other write."""
+    _check_gate(d)
+    await _write(context, message)
+
+
 async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, context: grpc.aio.ServicerContext) -> float | None:
     """Sends `snapshot` now (returns its apply deadline), keeps it as the waiting one, or drops it
     for an incompatible node. A snapshot not newer than one this stream already had is ignored."""
     _check_gate(d)
+    session.desired = snapshot  # every offer is the node's desired snapshot
     if not session.is_new(snapshot):
+        # The desired revision went back (a halted rollout): the stream's loop tells the lanes later in this turn.
         await _release(d, session, snapshot)
         return None
     session.newest = (snapshot.epoch, snapshot.generation)
+    session.deferred = None  # a newer snapshot replaces one that waits for a lane
     session.reset_retry()  # a newer revision replaces a pending retry (D3)
     missing = missing_for(snapshot, session.hello)
     if missing != session.missing:  # only a change is written, never one write per offer
@@ -381,10 +397,27 @@ async def _offer(d: DistributorCore, session: Session, snapshot: SetSnapshot, co
     if missing:
         session.waiting = None  # the newest generation supersedes an older waiting one
         return None
+    session.lane_newest = snapshot
+    await _declare(d, session)
     if session.in_flight is not None:
         session.waiting = snapshot
         return None
     return await _send(d, session, snapshot, context)
+
+
+async def _declare(d: DistributorCore, session: Session) -> None:
+    """Tells the host's lanes what they serve when it changed: the stream's newest compatible snapshot and the node's
+    desired one, if compatible. A key set is sent to a node only while its desired or its newest revision declares it."""
+    snapshots: list[SetSnapshot] = []
+    for snapshot in (session.lane_newest, session.desired):
+        if snapshot is None or any(snapshot.key == other.key for other in snapshots):
+            continue
+        if snapshot is session.lane_newest or not missing_for(snapshot, session.hello):
+            snapshots.append(snapshot)
+    keys = tuple(snapshot.key for snapshot in snapshots)
+    if keys != session.lanes_for:
+        session.lanes_for = keys
+        await d.lanes.declare(session, snapshots)
 
 
 async def _hold(d: DistributorCore, session: Session, snapshot: SetSnapshot, reason: str) -> None:
@@ -398,18 +431,32 @@ async def _release(d: DistributorCore, session: Session, snapshot: SetSnapshot) 
     baseline, which it already runs): it is cleared unless that revision is held too."""
     if session.held is None or session.held == snapshot.key:
         return
-    if await _held(d, session, snapshot):
+    if session.deferred is not None and session.deferred.key != snapshot.key:
+        session.deferred = None  # the node's desired revision changed: the one that waited for a lane is not sent
+    if await _held(d, session, snapshot, lanes=False):
         return
     await d.status.held(session, None)
     session.held = None
 
 
-async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot) -> bool:
+async def _held(d: DistributorCore, session: Session, snapshot: SetSnapshot, *, lanes: bool = True) -> bool:
     """True when `snapshot` is not to be sent for a reason about secrets: it pins a revoked version, it
     carries secrets on a stream that is not TLS 1.3, or it needs the bundle and this distributor has no
     provider. The node keeps what it runs and
     `node_status.held_reason` says why. A newer revision (or a rollback) that does not have the problem
-    replaces the hold: it is an ordinary offer."""
+    replaces the hold: it is an ordinary offer.
+
+    A host's lanes (`LaneHost.hold_reason`) can hold a snapshot too, for what it needs but the node does not have
+    yet (the control plane: key sets); the snapshot then waits in `session.deferred` until `releasable`. `lanes` is
+    False when the snapshot is not going to be sent (`_release`), so a lane never defers a revision that was not offered."""
+    reason = await d.lanes.hold_reason(session, snapshot) if lanes else None
+    if reason is not None:
+        session.deferred = snapshot
+        await _hold(d, session, snapshot, reason)
+        log("snapshot_held", level="info", node_id=session.node_id, set_id=session.set_id, snapshot_id=snapshot.snapshot_id, reason=reason)
+        return True
+    if session.deferred is not None and session.deferred.key == snapshot.key:
+        session.deferred = None
     if d.secrets is None:
         if "secret_bundle" not in snapshot.required:
             return False
@@ -550,6 +597,8 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                 raise Close(grpc.StatusCode.UNAUTHENTICATED, "certificate_expired")
             if apply_deadline is not None and now >= apply_deadline:
                 raise Close(grpc.StatusCode.DEADLINE_EXCEEDED, "apply_timeout")
+            if (lane_reason := d.lanes.expired(session, now)) is not None:
+                raise Close(grpc.StatusCode.DEADLINE_EXCEEDED, lane_reason)
             if now >= idle_deadline:
                 raise Close(grpc.StatusCode.UNAVAILABLE, "heartbeat_timeout")
             if now >= next_beat:
@@ -557,6 +606,7 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                 sequence += 1
                 await _write(context, pb.ControlMessage(heartbeat=pb.Heartbeat(sequence=sequence)))
                 next_beat = now + sessions.HEARTBEAT_SECONDS
+            await d.lanes.pump(session, lambda message: _gated_write(d, context, message), now, after_snapshot=False)
             if session.retry is not None and session.in_flight is None and now >= session.retry_at:
                 retry, session.retry = session.retry, None
                 apply_deadline = await _send(d, session, retry, context)
@@ -565,7 +615,11 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
             if reading is None:
                 reading = asyncio.create_task(_next(messages))
             retry_at = session.retry_at if session.retry is not None and session.in_flight is None else float("inf")
-            deadline = min(next_beat, idle_deadline, expiry, retry_at, apply_deadline if apply_deadline is not None else float("inf"))
+            lane_at = d.lanes.wake_at(session, loop.time())
+            deadline = min(
+                next_beat, idle_deadline, expiry, retry_at, apply_deadline if apply_deadline is not None else float("inf"),
+                max(lane_at, loop.time() + LANE_POLL_SECONDS) if lane_at is not None else float("inf"),
+            )
             await asyncio.wait({waiting, reading}, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED)
             # Control events first: a close or a snapshot is never starved by a chatty node.
             if waiting.done():
@@ -573,6 +627,8 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                 waiting = None
                 if kind == "close":
                     raise value
+                if kind == "lane":
+                    session.lane_poked = False
                 offered = session.take_offer()
                 if offered is not None:
                     sent = await _offer(d, session, offered, context)
@@ -592,5 +648,16 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
                     matched, sent = await _result(d, session, message.apply_result, context)
                     if matched:
                         apply_deadline = sent
+                elif (lane_close := await d.lanes.on_message(session, message, loop.time())) is not None:
+                    raise Close(grpc.StatusCode.UNAVAILABLE, lane_close)
+            # Every turn, after the offers: a desired revision that went back (an offer that is not newer), or one a retract
+            # changed outside the loop, is what the lanes serve from now on, beside the newest.
+            await _declare(d, session)
+            deferred = session.deferred
+            if deferred is not None and session.in_flight is None and d.lanes.releasable(session, deferred):
+                session.deferred = None
+                sent = await _send(d, session, deferred, context)
+                apply_deadline = sent if sent is not None else apply_deadline
+            await d.lanes.pump(session, lambda message: _gated_write(d, context, message), loop.time(), after_snapshot=True)
     finally:
         await _cancel(waiting, reading)

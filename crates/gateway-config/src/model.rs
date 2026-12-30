@@ -57,6 +57,10 @@ pub struct Spec {
     /// Sizing of the process-wide response cache (E4). Absent: no cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_cache_store: Option<ResponseCacheStore>,
+    /// The key sets this document uses and how stale each may get.
+    /// Never written when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_sets: Vec<CredentialSetDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -579,6 +583,8 @@ pub enum Policy {
     Authorization(AuthorizationPolicy),
     #[serde(rename = "response_cache")]
     ResponseCache(ResponseCachePolicy),
+    #[serde(rename = "api_key")]
+    ApiKey(ApiKeyPolicy),
     #[serde(rename = "client_cert")]
     ClientCert(ClientCertPolicy),
 }
@@ -598,6 +604,7 @@ impl<'de> Deserialize<'de> for Policy {
             "cors",
             "authorization",
             "response_cache",
+            "api_key",
             "client_cert",
         ];
 
@@ -622,6 +629,7 @@ impl<'de> Deserialize<'de> for Policy {
             "cors" => from_value(value).map(Policy::Cors),
             "authorization" => from_value(value).map(Policy::Authorization),
             "response_cache" => from_value(value).map(Policy::ResponseCache),
+            "api_key" => from_value(value).map(Policy::ApiKey),
             "client_cert" => from_value(value).map(Policy::ClientCert),
             other => Err(nested(
                 "/kind",
@@ -649,8 +657,101 @@ impl Policy {
             Policy::Cors(p) => &p.id,
             Policy::Authorization(p) => &p.id,
             Policy::ResponseCache(p) => &p.id,
+            Policy::ApiKey(p) => &p.id,
             Policy::ClientCert(p) => &p.id,
         }
+    }
+}
+
+/// The header an `api_key` policy reads when it names none.
+pub const DEFAULT_API_KEY_HEADER: &str = "x-api-key";
+/// `credential_sets[].max_stale_seconds` when absent.
+pub const DEFAULT_CREDENTIAL_MAX_STALE_SECONDS: u64 = 900;
+/// `credential_sets[].stale_grace_seconds` when absent.
+pub const DEFAULT_CREDENTIAL_STALE_GRACE_SECONDS: u64 = 86_400;
+
+/// `kind: api_key`: authenticates a caller by an API key issued by the
+/// control plane and verified against the node's copy of one key set.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyPolicy {
+    pub id: String,
+    /// The `credential_sets[].id` of the key set this policy verifies against.
+    pub credential_set: String,
+    /// The request header that carries the key. Absent: `x-api-key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Whether the key header reaches the upstream. Absent or false: the
+    /// gateway removes it, so a backend never holds a caller's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_credential: Option<bool>,
+    /// A route may bind this policy without an `authorization` policy: any
+    /// holder of a valid key passes. Absent or false: such a route is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_any_authenticated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ApiKeyIdentity>,
+}
+
+impl ApiKeyPolicy {
+    /// The configured header, or the default.
+    pub fn header_name(&self) -> &str {
+        self.header.as_deref().unwrap_or(DEFAULT_API_KEY_HEADER)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyIdentity {
+    /// Send the identity upstream as `x-zaaf-auth-*` request headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<bool>,
+}
+
+/// `spec.credential_sets[]`: one key set the document uses, and what
+/// a node does when its copy of the set gets old. The posture lives here and
+/// nowhere else, so it rolls out, rolls back and is audited as a revision.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialSetDecl {
+    pub id: String,
+    pub kind: CredentialSetKind,
+    /// 120 to 86400; absent: 900.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stale_seconds: Option<u64>,
+    /// Absent: `reject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_stale: Option<WhenStale>,
+    /// 0 to 604800; absent: 86400. Used only with `accept_last_known`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_grace_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSetKind {
+    ApiKey,
+    ClientCert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenStale {
+    Reject,
+    AcceptLastKnown,
+}
+
+impl CredentialSetDecl {
+    pub fn max_stale_seconds(&self) -> u64 {
+        self.max_stale_seconds
+            .unwrap_or(DEFAULT_CREDENTIAL_MAX_STALE_SECONDS)
+    }
+    pub fn stale_grace_seconds(&self) -> u64 {
+        self.stale_grace_seconds
+            .unwrap_or(DEFAULT_CREDENTIAL_STALE_GRACE_SECONDS)
+    }
+    pub fn accepts_last_known(&self) -> bool {
+        self.when_stale == Some(WhenStale::AcceptLastKnown)
     }
 }
 

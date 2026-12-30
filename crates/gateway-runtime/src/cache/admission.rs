@@ -632,6 +632,7 @@ mod tests {
             revision: 0,
             partition: CachePartition::None,
             route_binds_cors: false,
+            credential_headers: Vec::new(),
         }
     }
 

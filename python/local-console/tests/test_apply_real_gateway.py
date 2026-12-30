@@ -236,9 +236,10 @@ def test_the_status_and_reload_field_names_are_the_ones_the_console_reads(consol
     assert set(status) == {
         "version", "generation", "config_sha256", "activated_at_ms", "ready", "shutting_down", "listeners",
         "retained_generations", "last_reload", "capabilities", "upstream_health", "managed", "python_plugins",
-        "cache",
+        "cache", "credentials",
     }  # fmt: skip
     assert status["python_plugins"] == []  # no plugin servers configured
+    assert status["credentials"] == []  # standalone: key sets exist only on managed nodes
     assert status["managed"] is None  # standalone: no control plane (C2)
     assert status["ready"] is True and status["shutting_down"] is False and status["last_reload"] is None
     assert {"reload"} <= set(status["capabilities"])

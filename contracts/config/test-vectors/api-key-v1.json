@@ -1,0 +1,130 @@
+{
+  "description": "API key grammar, verifier and credential-set digest shared by the control plane and the node. mac = HMAC-SHA-256(verifier_key, 'zaaf-api-key-v1' 0x00 lookup_id secret). The set digest is SHA-256 over the canonical text built by gateway_control.api_keys.set_digest; every key here is a fixed, obviously fake test value.",
+  "keys": [
+    {
+      "name": "sequential bytes",
+      "verifier_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "lookup_id_hex": "0102030405060708090a",
+      "secret_hex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+      "key": "zgk1_AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XOA",
+      "mac_hex": "84c89239a844433ecd34e67abc0d3a884f65caa28caf210bb22cfe529345ec69"
+    },
+    {
+      "name": "all zero",
+      "verifier_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "lookup_id_hex": "00000000000000000000",
+      "secret_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "key": "zgk1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "mac_hex": "21e31a968dc182c753fcce862041ab0a90f4ddbf3256be9009faabb7c66e108e"
+    },
+    {
+      "name": "all ones",
+      "verifier_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "lookup_id_hex": "ffffffffffffffffffff",
+      "secret_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "key": "zgk1_7777777777777777777777777777777777777777777777777777777777777777777Q",
+      "mac_hex": "4ac92d43d9c319cc613d9a837d7296f4bccc219c4b7dc19df2ba144fb27448f5"
+    }
+  ],
+  "rejected_keys": [
+    {
+      "name": "too short",
+      "key": "zgk1_AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XO"
+    },
+    {
+      "name": "too long",
+      "key": "zgk1_AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XOAA"
+    },
+    {
+      "name": "other prefix",
+      "key": "zgk2_AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XOA"
+    },
+    {
+      "name": "lower case",
+      "key": "zgk1_aebagbafaydqqcikamfbcga7eywtio2cjfifoxtfnrzxvamir6lj3jflwk44br6o2xoa"
+    },
+    {
+      "name": "spare bits set",
+      "key": "zgk1_AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XOB"
+    },
+    {
+      "name": "dot instead of underscore",
+      "key": "zgk1.AEBAGBAFAYDQQCIKAMFBCGA7EYWTIO2CJFIFOXTFNRZXVAMIR6LJ3JFLWK44BR6O2XOA"
+    },
+    {
+      "name": "empty",
+      "key": ""
+    }
+  ],
+  "sets": [
+    {
+      "name": "two consumers, two verifier keys, one tombstone pair",
+      "consumers": [
+        {
+          "id": "beta",
+          "tenant": "default",
+          "scopes": [
+            "orders:write"
+          ],
+          "roles": []
+        },
+        {
+          "id": "acme",
+          "tenant": "default",
+          "scopes": [
+            "orders:read",
+            "orders:write"
+          ],
+          "roles": [
+            "admin"
+          ]
+        }
+      ],
+      "verifier_keys": [
+        {
+          "version": 2,
+          "key_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+        },
+        {
+          "version": 1,
+          "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        }
+      ],
+      "credentials": [
+        {
+          "lookup_id_hex": "02020202020202020202",
+          "vk_version": 1,
+          "mac_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+          "consumer": "beta",
+          "expires_at": 2000
+        },
+        {
+          "lookup_id_hex": "01010101010101010101",
+          "vk_version": 2,
+          "mac_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+          "consumer": "acme",
+          "expires_at": 2500
+        }
+      ],
+      "tombstones": [
+        {
+          "lookup_id_hex": "09090909090909090909",
+          "until": 3000
+        },
+        {
+          "lookup_id_hex": "08080808080808080808",
+          "until": 4000
+        }
+      ],
+      "sha256_hex": "4dfddf65296cde2b0e7ae98d15f057612d898b96744531672d05ed845d1ad681"
+    },
+    {
+      "name": "an empty set",
+      "consumers": [],
+      "verifier_keys": [],
+      "credentials": [],
+      "tombstones": [],
+      "sha256_hex": "47a2a209d1d87ba28725d576054728df8c24ec990cf948278c0100e0f3ba7cde"
+    }
+  ]
+}

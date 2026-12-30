@@ -26,6 +26,7 @@ from gateway_control.audit import AuditEntry, audited, write
 from gateway_control.problems import Problem, read_json
 from gateway_control.rbac import Caller, SetAccess, current_caller, forbidden, load_set, set_access
 from gateway_control.services import get_services
+from gateway_control.store import credentials as credentials_store
 from gateway_control.store import epochs as epochs_store
 from gateway_control.store import node_identities as identities_store
 from gateway_control.store import node_status as status_store
@@ -264,7 +265,23 @@ def stale_after(row: status_store.NodeRow) -> str | None:
     return utc_iso(last + timedelta(seconds=row.active_max_stale_seconds))
 
 
-def node_json(row: status_store.NodeRow, desired: dict[str, Any] | None, *, in_cohort: bool) -> dict[str, Any]:
+def credential_json(statuses: list[credentials_store.NodeCredentialStatus], generations: dict[str, int]) -> list[dict[str, Any]]:
+    """What the node last answered for each key set: the generation it acknowledged, how far behind that is,
+    and the code of its last refusal. Never a key, a verifier or a consumer."""
+    return [
+        {
+            "key_set": s.key_set, "epoch": s.epoch, "generation": s.generation, "result": s.result, "error_code": s.error_code,
+            "lag": max(0, generations[s.key_set] - s.generation) if s.key_set in generations else None,
+            "updated_at": utc_iso(s.updated_at),
+        }
+        for s in statuses
+    ]
+
+
+def node_json(
+    row: status_store.NodeRow, desired: dict[str, Any] | None, *, in_cohort: bool,
+    credentials: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """`desired` is the node's own desired revision (null when it has none)."""
     active = revision_ref_json(row.active_epoch, row.active_generation, row.active_sha256)
     return {
@@ -286,6 +303,7 @@ def node_json(row: status_store.NodeRow, desired: dict[str, Any] | None, *, in_c
         "stale_after": stale_after(row),
         "held_reason": row.held_reason,
         "last_result": last_result_json(row),
+        "credentials": credentials or [],
     }
 
 
@@ -323,6 +341,8 @@ async def list_nodes(
             cohort=cohort,
         )
         rows = await status_store.page(conn, set_id, after, limit)
+        generations = {k.id: k.generation for k in await credentials_store.list_key_sets(conn, set_id)}
+        answered = await credentials_store.node_statuses_of(conn, set_id, [r.node_id for r in rows])
     # The desired revision of every node is the rollout's target or its baseline, at the current epoch.
     refs: dict[int, dict[str, Any] | None] = {}
     if latest is not None:
@@ -334,7 +354,7 @@ async def list_nodes(
     for row in rows:
         generation = plan.desired_generation(view, row.node_id)
         own = refs.get(generation) if generation is not None else None
-        items.append(node_json(row, own, in_cohort=row.node_id in cohort))
+        items.append(node_json(row, own, in_cohort=row.node_id in cohort, credentials=credential_json(answered.get(row.node_id, []), generations)))
     return {
         "desired": desired,
         "rollout": {

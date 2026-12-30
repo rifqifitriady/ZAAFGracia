@@ -22,6 +22,7 @@ NAMES = (
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
     "jwt_identity", "authorization",
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
+    "credential_sets", "api_key",  # the credential channel, and the `api_key` policy kind
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
@@ -95,5 +96,11 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("client_auth")
     if "client_cert" in kinds:
         required.append("client_cert")
+    # A declared key set needs the channel that carries it, and an `api_key` policy the node-side verifier; an older
+    # node would NACK either at parse time (it denies unknown fields and kinds).
+    if isinstance(spec.get("credential_sets"), list):
+        required.append("credential_sets")
+    if "api_key" in kinds:
+        required.append("api_key")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

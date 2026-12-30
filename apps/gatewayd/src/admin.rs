@@ -512,6 +512,7 @@ fn status(state: &AdminState) -> Value {
         "capabilities": state.capabilities,
         "upstream_health": [],
         "python_plugins": [],
+        "credentials": [],
         "cache": null,
         "managed": state.managed.as_ref().map(|m| m.to_json()),
     });
@@ -564,10 +565,43 @@ fn status(state: &AdminState) -> Value {
         body["last_reload"] = json!(last);
         body["upstream_health"] = json!(upstream_health);
         body["python_plugins"] = json!(python_plugins);
+        // Per key set the active generation declares: state, generation,
+        // entries and age. Counts and times only, never a value of a set.
+        body["credentials"] = json!(credentials_json(
+            &reloader.tracker().active_snapshot(),
+            Instant::now()
+        ));
         body["cache"] = cache_status(&reloader.tracker().active_snapshot())
             .map_or(Value::Null, |s| s.to_json());
     }
     body
+}
+
+/// The `/v1/status` entry of each key set the active generation declares.
+/// Names, states, counts and times only: nothing of a set's content.
+fn credentials_json(snapshot: &gateway_runtime::Snapshot, now: Instant) -> Vec<Value> {
+    snapshot
+        .policies()
+        .credential_status(now)
+        .into_iter()
+        .map(|c| {
+            json!({
+                "key_set": c.key_set,
+                "state": c.state,
+                "epoch": c.epoch,
+                "generation": c.generation,
+                "entries": c.entries,
+                "age_seconds": c.age_seconds,
+                "stale_accepts": c.stale_accepts,
+                "answered": {
+                    "full_ack": c.answered[0],
+                    "full_nack": c.answered[1],
+                    "delta_ack": c.answered[2],
+                    "delta_nack": c.answered[3],
+                },
+            })
+        })
+        .collect()
 }
 
 /// The `/v1/status` entry of each plugin server. Only the documented fields
@@ -1440,6 +1474,41 @@ mod tests {
         assert_eq!(get(&socket, "/health/ready").status, 200);
         assert_eq!(get(&socket, "/v1/status").body["generation"], 1);
         assert_eq!(post(&socket, "/v1/reload").status, 409);
+    }
+
+    #[test]
+    fn status_lists_no_key_set_when_none_is_declared() {
+        let rig = rig();
+        let status = get(&rig.socket, "/v1/status");
+        assert_eq!(status.body["credentials"], json!([]));
+    }
+
+    #[test]
+    fn a_declared_key_set_is_listed_as_pending_with_counts_only() {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["credential_sets"] = json!([{"id": "status-test-set", "kind": "api_key"}]);
+        doc["spec"]["policies"] = json!([{
+            "id": "key", "kind": "api_key", "credential_set": "status-test-set",
+            "allow_any_authenticated": true
+        }]);
+        doc["spec"]["routes"][0]["policy_ids"] = json!(["key"]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        let snapshot = gateway_runtime::Snapshot::prepare(config, 1).unwrap();
+        let rows = credentials_json(&snapshot, Instant::now());
+        assert_eq!(
+            rows,
+            [json!({
+                "key_set": "status-test-set", "state": "pending", "epoch": 0, "generation": 0,
+                "entries": 0, "age_seconds": null, "stale_accepts": 0,
+                "answered": {"full_ack": 0, "full_nack": 0, "delta_ack": 0, "delta_nack": 0},
+            })]
+        );
     }
 
     #[test]

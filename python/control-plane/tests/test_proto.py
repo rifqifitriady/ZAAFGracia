@@ -33,7 +33,7 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
 # to `gateway_distributor.proto` changed this value and nothing on the wire: the core's
 # `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`). Update this
 # constant together with `WIRE_SHA256` in `python/distributor-core/tests/test_proto.py`.
-DESCRIPTOR_SHA256 = "03f290f19e957874b6875831655ed742b96fd6bfa53c4a8e8eeeeaee29f7d4c9"
+DESCRIPTOR_SHA256 = "2f51722e0df4aa942dc5f3f330649597017abb5b1a351bb88ffa2948752cfc21"
 
 
 def test_the_descriptor_is_pinned() -> None:

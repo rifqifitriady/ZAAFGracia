@@ -505,6 +505,7 @@ export type Policy =
       revision?: number;
       partition?: 'none' | 'principal' | 'tenant';
     }
+  | ApiKeyPolicy
   | ClientCertPolicy;
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -569,6 +570,7 @@ export interface GatewayConfig {
       max_fill_bytes?: number;
       fill_timeout_ms?: number;
     };
+    credential_sets?: CredentialSet[];
   };
 }
 export interface ListenerTls {
@@ -1045,6 +1047,18 @@ export interface AuthorizationDeny {
         ClaimMatch
       ];
 }
+export interface ApiKeyPolicy {
+  id: string;
+  kind: 'api_key';
+  credential_set: string;
+  header?: string;
+  forward_credential?: boolean;
+  allow_any_authenticated?: boolean;
+  identity?: ApiKeyIdentity;
+}
+export interface ApiKeyIdentity {
+  forward?: boolean;
+}
 export interface ClientCertPolicy {
   id: string;
   kind: 'client_cert';
@@ -1115,4 +1129,15 @@ export interface PluginServer {
 export interface PluginCircuit {
   failure_threshold?: number;
   open_ms?: number;
+}
+/**
+ * This interface was referenced by `GatewayConfig`'s JSON-Schema
+ * via the `definition` "credentialSet".
+ */
+export interface CredentialSet {
+  id: string;
+  kind: 'api_key' | 'client_cert';
+  max_stale_seconds?: number;
+  when_stale?: 'reject' | 'accept_last_known';
+  stale_grace_seconds?: number;
 }

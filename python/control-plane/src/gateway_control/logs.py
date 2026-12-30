@@ -53,6 +53,9 @@ FIELDS = (
     # E2a secrets (ids and versions only, never a value)
     "secret_id",
     "secret_version",
+    # credentials (ids only, never a key)
+    "key_set",
+    "credential_id",
 )
 
 

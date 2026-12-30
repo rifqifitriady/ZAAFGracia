@@ -53,7 +53,7 @@ export interface FleetState {
 }
 
 /** Codes the control plane retries by itself (C3 section 3): never a refusal. */
-export const TEMPORARY_CODES: readonly string[] = ['RELOAD_BUSY', 'PREPARE_TIMEOUT', 'NOT_READY'];
+export const TEMPORARY_CODES: readonly string[] = ['RELOAD_BUSY', 'PREPARE_TIMEOUT', 'NOT_READY', 'CREDENTIALS_PENDING'];
 
 const isoTime = (iso: string) => iso;
 

@@ -48,6 +48,7 @@ pub fn run(args: &CheckArgs, path: &Path) -> u8 {
     let spec = &config.native.spec;
     let mut warnings = unresolved_references(&spec.listeners);
     warnings.extend(gateway_runtime::authorization_warnings(&config));
+    warnings.extend(gateway_runtime::credential_warnings(&config));
     if spec.routes.is_empty() {
         warnings.push(gateway_runtime::no_routes_warning());
     }

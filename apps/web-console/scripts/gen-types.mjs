@@ -34,6 +34,11 @@ authorization.properties.require.title = 'AuthorizationRequire';
 authorization.properties.deny.title = 'AuthorizationDeny';
 defs.claimMatch.title = 'ClaimMatch';
 policyBranch('jwt').properties.identity.title = 'JwtIdentity';
+// An API key policy and the key sets a document declares.
+const apiKey = policyBranch('api_key');
+apiKey.title = 'ApiKeyPolicy';
+apiKey.properties.identity.title = 'ApiKeyIdentity';
+defs.credentialSet.title = 'CredentialSet';
 // A client_cert policy: the same treatment. "Exactly one key" per row is a oneOf (Ajv and Rust enforce
 // it), and maxItems would make the generator write every length as a tuple.
 const clientCert = policyBranch('client_cert');
@@ -92,6 +97,7 @@ for (const branch of filterBranches) delete branch.anyOf;
 // maxItems would make json-schema-to-typescript write every length from 0 to 16 as a tuple.
 // Ajv (schemaCheck.ts) and Rust enforce the bounds; the types use plain arrays.
 delete defs.route.properties.filters.maxItems;
+delete schema.properties.spec.properties.credential_sets.maxItems;
 for (const branch of filterBranches.slice(1)) {
   for (const list of ['set', 'add', 'remove']) delete branch.properties[list].maxItems;
 }

@@ -18,6 +18,7 @@ from typing import Any
 from uuid import UUID
 
 from gateway_control import plan
+from gateway_control.credential_refs import declared_key_sets
 from gateway_control.distributor.capabilities import required_capabilities
 from gateway_control.store.pool import Connection
 
@@ -103,6 +104,8 @@ def _snapshot(set_id: UUID, epoch: int, row: dict[str, Any]) -> SetSnapshot:
         document=document,
         required=tuple(required_capabilities(parsed, max_stale_seconds=row["max_stale_seconds"])),
         max_stale_seconds=row["max_stale_seconds"],
+        # The key sets `spec.credential_sets` declares: a node needs each before it is sent this snapshot.
+        needs=tuple(sorted({key_set for key_set, _, _ in declared_key_sets(parsed)})) if parsed is not None else (),
     )
 
 

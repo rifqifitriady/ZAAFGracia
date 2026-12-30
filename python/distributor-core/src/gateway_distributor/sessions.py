@@ -128,6 +128,22 @@ class Session:
     # The stream's handler task, and the status it is ending with once it ends (None while it runs).
     task: asyncio.Task[Any] | None = None
     closing: Close | None = None
+    # The host's lanes (`interfaces.LaneHost`): their per-stream state, which the core never reads, the snapshot
+    # that waits for them, and whether a ("lane", None) event is already queued.
+    lane_state: Any = None
+    deferred: SetSnapshot | None = None
+    lane_poked: bool = False
+    # What the lanes serve (`interfaces.LaneHost.declare`): the newest compatible snapshot this stream was offered, the
+    # node's desired snapshot as last offered or retracted to, and the keys of those the host was last told about.
+    lane_newest: SetSnapshot | None = None
+    desired: SetSnapshot | None = None
+    lanes_for: tuple[tuple[int, int, bytes], ...] = ()
+
+    def poke_lane(self) -> None:
+        """Asks the stream's loop for a turn: a host's lane has something to do. Coalesces."""
+        if not self.lane_poked:
+            self.lane_poked = True
+            self.events.put_nowait(("lane", None))
 
     def reset_retry(self) -> None:
         """An ACK, a newer revision: no pending retry, and the next one waits the first delay again."""
@@ -139,6 +155,11 @@ class Session:
         revision is never sent again. A newer `current` reaches the stream as an offer."""
         if self.retry is not None and (current is None or self.retry.key != current.key):
             self.reset_retry()
+        if self.deferred is not None and (current is None or self.deferred.key != current.key):
+            self.deferred = None  # a snapshot that waited for a host's lane is not the node's desired one any more
+        if (current.key if current is not None else None) != (self.desired.key if self.desired is not None else None):
+            self.desired = current
+            self.poke_lane()  # the loop tells the host's lanes in its next turn
 
     def schedule_retry(self, snapshot: SetSnapshot, now: float) -> None:
         delay = self.retry_delay if self.retry_delay is not None else RETRY_FIRST_SECONDS

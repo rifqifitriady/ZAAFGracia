@@ -13,6 +13,7 @@ from uuid import UUID
 import grpc
 import pytest
 from gateway_distributor import PAYLOAD_FORMAT, sessions
+from gateway_distributor.codes import TEMPORARY_NACK_CODES
 from gateway_distributor.digest import secrets_sha256
 from gateway_distributor.errors import SourceError
 from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
@@ -560,6 +561,11 @@ def test_a_nack_of_an_older_snapshot_is_no_trigger(tmp_path: Path) -> None:
 
 def test_nacks_are_classified_for_the_programmed_condition() -> None:
     assert not Nack(1, 1, ("RELOAD_BUSY", "NOT_READY")).permanent
+    # The set is the distributor core's, shared with the control plane: a key set on its way is temporary too,
+    # although a document the controller writes declares no key sets, so a node of this source never sends it.
+    assert {"RELOAD_BUSY", "PREPARE_TIMEOUT", "NOT_READY", "CREDENTIALS_PENDING"} == TEMPORARY_NACK_CODES
+    for code in TEMPORARY_NACK_CODES:
+        assert not Nack(1, 1, (code,)).permanent, code
     assert Nack(1, 1, ("RESTART_REQUIRED",)).restart_required and not Nack(1, 1, ("RESTART_REQUIRED",)).permanent
     assert Nack(1, 1, ("TLS_INVALID",)).permanent and Nack(1, 1, ("RELOAD_BUSY", "TLS_INVALID")).permanent
     assert not Nack(1, 1, ()).permanent
