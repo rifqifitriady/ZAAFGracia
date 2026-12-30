@@ -190,15 +190,19 @@ class Lanes:
         return dropped
 
     def ready(self, key_sets: set[str]) -> bool:
-        """Every key set is acknowledged on this stream at its needed epoch and at least its needed generation (a node that
-        lists no `credential_sets` is never ready for one, and neither is a key set the database does not have)."""
+        """Every key set is acknowledged on this stream at its needed (epoch, generation) or a later one (a node that
+        lists no `credential_sets` is never ready for one, and neither is a key set the database does not have).
+
+        A later epoch counts: `needed` is set when a snapshot is declared, and a fence that raises the epoch afterwards
+        reaches the head (and the lane) before it reaches `needed`, so a node that acknowledged the fenced set holds
+        something newer than what was needed."""
         if not key_sets:
             return True
         if not self.enabled:
             return False
         for key_set in key_sets:
             lane, need = self.lanes.get(key_set), self.needed.get(key_set)
-            if lane is None or lane.held is None or need is None or lane.held[0] != need[0] or lane.held[1] < need[1]:
+            if lane is None or lane.held is None or need is None or lane.held < need:
                 return False
         return True
 

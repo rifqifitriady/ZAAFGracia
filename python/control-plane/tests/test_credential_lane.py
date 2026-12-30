@@ -162,6 +162,23 @@ def test_a_key_set_is_ready_only_in_the_epoch_it_is_needed_in_and_never_when_the
     assert not unknown.ready({"gone"})
 
 
+def test_a_fence_that_raises_the_epoch_after_a_snapshot_was_declared_does_not_hold_the_snapshot() -> None:
+    """The snapshot is declared while the head still carries the old epoch; the fence moves the head afterwards and the
+    node acknowledges the fenced set. What it holds is newer than what was needed, so the snapshot may go."""
+    lanes = Lanes(True)
+    lanes.declare({"k"}, {"k": Head(1, 5, 0.0)})
+    assert lanes.needed == {"k": (1, 5)} and not lanes.ready({"k"})
+    fenced = Head(2, 5, 1.0)
+    lane = lanes.lanes["k"]
+    assert lane.plan(1.0, fenced) == "full"
+    lane.sent("full", 2, 5, 1.0)
+    assert lane.on_result(2, 5, True, [], 1.1).kind == "acked"
+    assert lane.held == (2, 5) and lanes.needed == {"k": (1, 5)}
+    assert lanes.ready({"k"})
+    lane.held = (1, 4)  # an older epoch, or the old epoch below the need, is still not enough
+    assert not lanes.ready({"k"})
+
+
 def test_a_key_set_declared_again_after_its_lane_was_dropped_starts_from_nothing_held() -> None:
     lanes = Lanes(True, reported={"partners": (1, 10)})  # the Hello: the node holds the newest generation
     lanes.declare({"partners"}, {"partners": HEAD})
