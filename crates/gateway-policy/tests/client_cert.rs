@@ -784,6 +784,20 @@ mod dynamic {
             .unwrap();
     }
 
+    /// The headers a client actually gets for this route: the key policy's
+    /// own challenge, naming its header, and nothing for the certificate.
+    fn assert_challenged_with_the_key_header(set: &PolicySet, order: &[&str], refused: Rejection) {
+        let ids: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            set.response_headers(&ids, refused),
+            vec![(
+                "www-authenticate",
+                "ApiKey header=\"x-api-key\"".to_string()
+            )],
+            "{order:?}"
+        );
+    }
+
     #[test]
     fn a_usable_key_set_keeps_a_missing_credential_a_401_beside_a_certificate_set_that_cannot_answer()
      {
@@ -805,7 +819,7 @@ mod dynamic {
                 let refused = decide(&set, &order, None, now).rejection.expect("refused");
                 assert_eq!(refused, Rejection::MissingToken, "{order:?} stale={stale}");
                 assert_eq!(refused.status(), 401);
-                assert!(!refused.headers().is_empty(), "the challenges are sent");
+                assert_challenged_with_the_key_header(&set, &order, refused);
             }
         }
     }
@@ -834,7 +848,7 @@ mod dynamic {
                 let refused = decide(&set, &order, None, now).rejection.expect("refused");
                 assert_eq!(refused, Rejection::MissingToken, "{order:?} stale={stale}");
                 assert_eq!(refused.status(), 401);
-                assert!(!refused.headers().is_empty(), "the challenges are sent");
+                assert_challenged_with_the_key_header(&set, &order, refused);
             }
         }
     }
@@ -876,10 +890,14 @@ mod dynamic {
             decide(&set, &["other", "mtls"], Some(&evidence), at(t, 0)).rejection,
             Some(Rejection::CredentialsUnavailable)
         );
-        // Beside an API key policy whose set is missing too: 503 for both.
-        assert_eq!(
-            decide(&set, &["mtls", "key"], None, at(t, 0)).rejection,
-            Some(Rejection::CredentialsUnavailable)
-        );
+        // Beside an API key policy whose set is missing too: 503 for both,
+        // in either order of the policies.
+        for order in [["mtls", "key"], ["key", "mtls"]] {
+            assert_eq!(
+                decide(&set, &order, None, at(t, 0)).rejection,
+                Some(Rejection::CredentialsUnavailable),
+                "{order:?}"
+            );
+        }
     }
 }
