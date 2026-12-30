@@ -1397,6 +1397,26 @@ async fn respond(
     respond_with(session, ctx, status, code, &[]).await
 }
 
+/// The head of a gateway error response. The extra headers are appended, not
+/// inserted: a refusal on a route with several authenticators carries one
+/// `WWW-Authenticate` line per bound method, and each must reach the client.
+fn error_head(
+    status: u16,
+    body_len: usize,
+    request_id: &str,
+    headers: &[(&'static str, String)],
+) -> Result<ResponseHeader> {
+    let mut response = ResponseHeader::build(status, Some(4))?;
+    response.insert_header("content-type", "application/json")?;
+    response.insert_header("content-length", body_len.to_string())?;
+    response.insert_header("cache-control", "no-store")?;
+    response.insert_header("x-request-id", request_id)?;
+    for (name, value) in headers {
+        response.append_header(*name, value.as_str())?;
+    }
+    Ok(response)
+}
+
 /// `respond` with extra response headers (`WWW-Authenticate`, `Retry-After`).
 async fn respond_with(
     session: &mut Session,
@@ -1408,14 +1428,7 @@ async fn respond_with(
     ctx.error = Some(code);
     let body = Bytes::from(json!({ "code": code, "request_id": ctx.request_id }).to_string());
     let head_only = session.req_header().method == "HEAD";
-    let mut response = ResponseHeader::build(status, Some(4))?;
-    response.insert_header("content-type", "application/json")?;
-    response.insert_header("content-length", body.len().to_string())?;
-    response.insert_header("cache-control", "no-store")?;
-    response.insert_header("x-request-id", ctx.request_id.as_str())?;
-    for (name, value) in headers {
-        response.insert_header(*name, value.as_str())?;
-    }
+    let mut response = error_head(status, body.len(), ctx.request_id.as_str(), headers)?;
     // Every gateway error after route match carries the route's CORS
     // headers (E1 spec §3.4).
     if let Some(state) = &ctx.cors {
@@ -1626,7 +1639,7 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body, error_head,
         failure_outcome, forward_headers, head_outcome, is_stream_request, no_response_head_bytes,
         passive_failure, replayable_request, sanitize_forwarding_headers, stale_reuse_retry,
         stale_signal, tls_sni_is_valid, upload_unfinished,
@@ -1635,6 +1648,7 @@ mod tests {
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
     use gateway_config::{CompileContext, compile_config, parse_config};
+    use gateway_policy::Rejection;
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType, RetryType};
     use serde_json::{Value, json};
@@ -1685,6 +1699,71 @@ mod tests {
         drop((first, second, third));
         assert_eq!(in_flight.current(), 0);
         assert!(admit(&strict, &in_flight).is_some());
+    }
+
+    /// A snapshot whose one route binds an API key policy and an
+    /// introspection policy.
+    fn key_and_bearer_snapshot() -> Arc<Snapshot> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["credential_sets"] = json!([{"id": "partners", "kind": "api_key"}]);
+        doc["spec"]["policies"] = json!([
+            {
+                "id": "partners-key", "kind": "api_key", "credential_set": "partners",
+                "allow_any_authenticated": true
+            },
+            {
+                "id": "idp", "kind": "introspection",
+                "endpoint": "https://idp.example.test/introspect",
+                "issuer": "https://idp.example.test", "audience": "orders",
+                "client_auth": {"type": "bearer", "token_ref": "idp-token"},
+                "allow_any_authenticated": true
+            }
+        ]);
+        doc["spec"]["routes"][0]["policy_ids"] = json!(["partners-key", "idp"]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Arc::new(Snapshot::prepare(config, 1).unwrap())
+    }
+
+    #[test]
+    fn a_refusal_sends_one_challenge_line_per_bound_method() {
+        let snapshot = key_and_bearer_snapshot();
+        let route = &snapshot.config().routes[0];
+        let headers = snapshot
+            .policies()
+            .response_headers(&route.policy_ids, Rejection::MissingToken);
+        let head = error_head(401, 2, "req-1", &headers).unwrap();
+        let challenges: Vec<&str> = head
+            .headers
+            .get_all("www-authenticate")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(challenges, ["Bearer", "ApiKey header=\"x-api-key\""]);
+    }
+
+    #[test]
+    fn single_valued_error_headers_are_written_once() {
+        let head = error_head(503, 2, "req-1", &[("retry-after", "5".to_string())]).unwrap();
+        for (name, expected) in [
+            ("content-type", "application/json"),
+            ("content-length", "2"),
+            ("cache-control", "no-store"),
+            ("x-request-id", "req-1"),
+            ("retry-after", "5"),
+        ] {
+            let values: Vec<&str> = head
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(values, [expected], "{name}");
+        }
     }
 
     fn request(headers: &[(&str, &str)]) -> RequestHeader {

@@ -680,10 +680,6 @@ def test_a_route_that_binds_an_api_key_and_an_introspection_policy_needs_every_c
         gateway.stop()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the refusal writes its challenges with insert_header, so the last one replaces the others instead of all being sent",
-)
 def test_a_request_without_a_credential_gets_one_challenge_per_bound_method(
     cp: ControlPlane, ca: TestCa, idp: IntrospectionServer, echo: Any
 ) -> None:
