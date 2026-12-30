@@ -201,8 +201,13 @@ message CredentialEntry {
 // `revoked_value`, 32 raw bytes, with `lookup_id` empty).
 message CredentialRevoked {
   bytes lookup_id = 1;
-  // The original expiry of the revoked credential, or the `not_after` of the
-  // revoked certificate.
+  // When the revocation stops mattering. For an API key, a registered entry
+  // or a certificate fingerprint (`CERT_REVOKED_CERT_SHA256`), the original
+  // expiry of that credential or the `not_after` of that certificate. For a
+  // key hash (`CERT_REVOKED_SPKI_SHA256`) it is the time after which no
+  // certificate of that key can still be accepted, which no single
+  // certificate's `not_after` decides: the operator chooses it, and a
+  // certificate of the key renewed past it is no longer refused.
   int64 until_unix = 2;
   CertRevokedKind revoked_kind = 3;
   bytes revoked_value = 4;

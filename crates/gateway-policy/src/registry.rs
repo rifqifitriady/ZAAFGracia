@@ -1211,6 +1211,46 @@ mod tests {
         assert_eq!(restarted.try_channel("new").unwrap().fence().generation, 1);
     }
 
+    /// The fence holds at most 20,000 records of both kinds together: a set
+    /// that would take it past that is refused and the old state stays, even
+    /// when no id tombstone is involved (remembered certificate hashes count).
+    #[test]
+    fn the_fence_bound_counts_remembered_certificate_hashes_with_the_tombstones() {
+        let hash = |n: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        let remembered = |count: u32| Fence {
+            epoch: 1,
+            generation: 1,
+            tombstones: BTreeMap::new(),
+            denied: (0..count).map(|n| (Denied::cert(hash(n)), 5_000)).collect(),
+        };
+        let one_more = || {
+            let mut data = SetData::client_cert();
+            data.denied.insert(Denied::spki(hash(0)), 5_000);
+            full(1, 2, data)
+        };
+        let max = u32::try_from(2 * crate::credential_set::MAX_CREDENTIALS).unwrap();
+
+        let registry = CredentialRegistry::new();
+        let full_fence = registry.channel("certs");
+        full_fence.restore(remembered(max));
+        assert_eq!(
+            full_fence.apply_full(one_more(), &mut ok, Instant::now()),
+            Err(Nack::TooLarge)
+        );
+        assert_eq!(full_fence.held_state(), None);
+
+        let room_left = registry.channel("more-certs");
+        room_left.restore(remembered(max - 1));
+        room_left
+            .apply_full(one_more(), &mut ok, Instant::now())
+            .unwrap();
+        assert_eq!(room_left.held_state(), Some((1, 2)));
+    }
+
     /// A handle a generation declares, one that holds a set, and one whose
     /// tombstones still protect a revoked key are never dropped; with only
     /// such handles the registry refuses a new id.

@@ -193,10 +193,11 @@ fn a_denied_certificate_and_key_hash_round_trip() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Revocations of certificates nobody registered count toward the same
-/// 10,000 a key set may keep, and their text form is the longest record the
-/// file holds: 32 sets of 10,000 tombstones and 10,000 hashes each are
-/// stored, read back whole and under the cap.
+/// The fence of a node may hold 20,000 records per set (a key set's own
+/// 10,000 plus the 10,000 it may carry again as remembered revocations), and
+/// the longest record is a certificate hash. 32 sets of 20,000 of them are
+/// stored, read back whole and under the cap, so a cut of the cap below this
+/// worst case fails here.
 #[test]
 fn the_most_a_node_can_hold_with_certificate_hashes_is_stored_and_read_back() {
     let dir = dir("worst-hashes");
@@ -209,19 +210,13 @@ fn the_most_a_node_can_hold_with_certificate_hashes_is_stored_and_read_back() {
             tombstones: BTreeMap::new(),
             denied: BTreeMap::new(),
         };
-        for n in 0..10_000u32 {
-            let mut id = [set; 10];
-            id[..4].copy_from_slice(&n.to_be_bytes());
-            f.tombstones.insert(id, 1_900_000_000 + i64::from(n));
+        for n in 0..20_000u32 {
             let mut hash = [set; 32];
             hash[..4].copy_from_slice(&n.to_be_bytes());
-            let denied = if n % 2 == 0 {
-                Denied::cert(hash)
-            } else {
-                Denied::spki(hash)
-            };
-            f.denied.insert(denied, 1_900_000_000 + i64::from(n));
+            f.denied
+                .insert(Denied::cert(hash), 1_900_000_000 + i64::from(n));
         }
+        assert_eq!(f.denied.len(), 20_000);
         all.insert(format!("set-{set:02}"), f);
     }
     cache.store_credentials(&all).unwrap();

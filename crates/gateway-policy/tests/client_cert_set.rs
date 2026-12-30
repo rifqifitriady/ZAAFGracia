@@ -260,7 +260,7 @@ fn a_lower_generation_is_refused_and_the_old_set_stays() {
 /// rule is the one API-key sets follow), and a set that does not match its
 /// own digest is invalid.
 #[test]
-fn the_same_generation_with_another_digest_is_invalid() {
+fn the_same_generation_with_another_digest_is_a_generation_conflict() {
     let registry = CredentialRegistry::new();
     let h = registry.channel("partner-certs");
     let t = Instant::now();

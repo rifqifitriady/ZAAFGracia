@@ -225,8 +225,13 @@ pub struct CredentialEntry {
 pub struct CredentialRevoked {
     #[prost(bytes = "vec", tag = "1")]
     pub lookup_id: ::prost::alloc::vec::Vec<u8>,
-    /// The original expiry of the revoked credential, or the `not_after` of the
-    /// revoked certificate.
+    /// When the revocation stops mattering. For an API key, a registered entry
+    /// or a certificate fingerprint (`CERT_REVOKED_CERT_SHA256`), the original
+    /// expiry of that credential or the `not_after` of that certificate. For a
+    /// key hash (`CERT_REVOKED_SPKI_SHA256`) it is the time after which no
+    /// certificate of that key can still be accepted, which no single
+    /// certificate's `not_after` decides: the operator chooses it, and a
+    /// certificate of the key renewed past it is no longer refused.
     #[prost(int64, tag = "2")]
     pub until_unix: i64,
     #[prost(enumeration = "CertRevokedKind", tag = "3")]
