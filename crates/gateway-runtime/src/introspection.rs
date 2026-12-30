@@ -326,7 +326,9 @@ impl Client {
                 )
             }
             Ok(verdict) => {
-                self.core.store(hash, &verdict, Instant::now());
+                // The time to live was worked out from the start of the request, so the
+                // entry is anchored there too: it ends by `exp` however long the call took.
+                self.core.store(hash, &verdict, now.monotonic);
                 match verdict {
                     Verdict::Active { identity, .. } => (Ok(identity), outcome::ACTIVE),
                     Verdict::Inactive => (Err(Rejection::InactiveToken), outcome::INACTIVE),
@@ -435,6 +437,8 @@ mod tests {
         Body(Vec<u8>),
         Fail(CallError),
         Stall,
+        /// The body, after the transport has taken this long.
+        Slow(Duration, Vec<u8>),
     }
 
     impl fmt::Debug for Fake {
@@ -477,6 +481,10 @@ mod tests {
                 Reply::Body(body) => Ok(body),
                 Reply::Fail(error) => Err(error),
                 Reply::Stall => std::future::pending().await,
+                Reply::Slow(after, body) => {
+                    tokio::time::sleep(after).await;
+                    Ok(body)
+                }
             }
         }
     }
@@ -862,6 +870,42 @@ mod tests {
         };
         let late = client.authenticate(&[header], ip(1), after).await;
         assert_eq!(late.result, Err(Rejection::IntrospectionUnavailable));
+        assert_eq!(fake.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_active_answer_is_never_served_past_the_token_expiry_however_long_the_call_took() {
+        // The token expires 2 s after the request started; the call takes 0.5 s. The
+        // entry must end 2 s after the start of the request, not 2 s after the call.
+        let body = serde_json::to_vec(&json!({
+            "active": true, "iss": "https://idp.example.test", "aud": "orders",
+            "sub": "alice", "exp": NOW + 2
+        }))
+        .unwrap();
+        let fake = Fake::new(move |_| Reply::Slow(Duration::from_millis(500), body.clone()));
+        let client = client(json!({"cache_ttl_seconds": 30}), fake.clone());
+        let start = now();
+        let header = "Bearer tok";
+        assert!(
+            client
+                .authenticate(&[header], ip(1), start)
+                .await
+                .result
+                .is_ok()
+        );
+        let at = |millis: u64| Now {
+            monotonic: start.monotonic + Duration::from_millis(millis),
+            ..start
+        };
+        let before = client.authenticate(&[header], ip(1), at(1900)).await;
+        assert_eq!(
+            (before.outcome, before.result.is_ok()),
+            (outcome::HIT, true)
+        );
+        // 2.25 s after the start the token has expired: the answer is not served from
+        // the cache, and the endpoint is asked again.
+        let after = client.authenticate(&[header], ip(1), at(2250)).await;
+        assert_ne!(after.outcome, outcome::HIT);
         assert_eq!(fake.calls(), 2);
     }
 

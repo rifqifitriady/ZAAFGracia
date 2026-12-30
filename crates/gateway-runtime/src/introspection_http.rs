@@ -1,5 +1,6 @@
-//! The HTTPS transport of an `introspection` policy: one POST per call through Pingora's client (OpenSSL, certificate and host name
-//! verification on), to the one configured endpoint.
+//! The HTTPS transport of an `introspection` policy: one POST per call through
+//! Pingora's client (OpenSSL, certificate and host name verification on), to
+//! the one configured endpoint.
 //!
 //! What it never does: follow a redirect (a 3xx is a failure), read more than
 //! `MAX_RESPONSE_BYTES` of a body, accept a response that is not HTTP 200
@@ -24,7 +25,8 @@ use tokio::sync::Semaphore;
 use crate::introspection::{CallError, Transport};
 use crate::tls::CaBundle;
 
-/// `INTROSPECTION_CA_*` problems reuse the TLS codes of `tls.rs`.
+/// The transport of one policy. Problems with the `ca_file` itself are reported
+/// by `tls::read_ca_bundle`, before a transport is built.
 pub struct HttpsTransport {
     connector: Connector,
     url: JwksUrl,
@@ -102,6 +104,10 @@ impl HttpsTransport {
         peer.options.read_timeout = Some(self.socket_timeout);
         peer.options.write_timeout = Some(self.socket_timeout);
         peer.options.alpn = ALPN::H1;
+        // A configured bundle replaces the system store for this connection: Pingora
+        // 0.9.1 (`connectors/tls/boringssl_openssl/mod.rs`, where `get_ca()` is read)
+        // verifies against a new, empty store filled with only these certificates.
+        // Re-check that when Pingora is upgraded.
         if let Some(ca) = &self.ca {
             peer.options.ca = Some(Arc::clone(ca));
         }
@@ -244,20 +250,28 @@ fn form_encode(bytes: &[u8], out: &mut Vec<u8>) {
 fn authorization_value(auth: &IntrospectionClientAuth, credential: &[u8]) -> Option<Secret> {
     match auth {
         IntrospectionClientAuth::ClientSecretBasic { client_id, .. } => {
-            let mut pair = Vec::new();
+            // Both buffers are sized up front, so that growing them never leaves a
+            // copy of the secret behind in a freed buffer; the base64 text is
+            // wiped before it is dropped.
+            let mut pair = Vec::with_capacity(3 * (client_id.len() + credential.len()) + 1);
             form_encode(client_id.as_bytes(), &mut pair);
             pair.push(b':');
             form_encode(credential, &mut pair);
-            let mut value = b"Basic ".to_vec();
-            value.extend_from_slice(openssl::base64::encode_block(&pair).as_bytes());
+            let encoded = openssl::base64::encode_block(&pair);
             gateway_config::wipe(&mut pair);
+            let mut value = Vec::with_capacity("Basic ".len() + encoded.len());
+            value.extend_from_slice(b"Basic ");
+            let mut encoded = encoded.into_bytes();
+            value.extend_from_slice(&encoded);
+            gateway_config::wipe(&mut encoded);
             Some(Secret::new(value))
         }
         IntrospectionClientAuth::Bearer { .. } => {
             let visible =
                 !credential.is_empty() && credential.iter().all(|b| (b'!'..=b'~').contains(b));
             visible.then(|| {
-                let mut value = b"Bearer ".to_vec();
+                let mut value = Vec::with_capacity("Bearer ".len() + credential.len());
+                value.extend_from_slice(b"Bearer ");
                 value.extend_from_slice(credential);
                 Secret::new(value)
             })
@@ -416,44 +430,108 @@ mod tests {
         seen: Arc<std::sync::Mutex<Vec<Request>>>,
     }
 
-    fn endpoint(reply: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Endpoint {
-        use openssl::asn1::Asn1Time;
-        use openssl::ec::{EcGroup, EcKey};
-        use openssl::hash::MessageDigest;
-        use openssl::nid::Nid;
-        use openssl::pkey::PKey;
-        use openssl::ssl::{SslAcceptor, SslMethod};
-        use openssl::x509::extension::SubjectAlternativeName;
-        use openssl::x509::{X509Builder, X509NameBuilder};
-        use std::io::{Read, Write};
+    /// A certificate authority made at run time.
+    struct TestCa {
+        key: openssl::pkey::PKey<openssl::pkey::Private>,
+        certificate: openssl::x509::X509,
+    }
 
+    fn new_key() -> openssl::pkey::PKey<openssl::pkey::Private> {
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::nid::Nid;
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
+        openssl::pkey::PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn name_of(common_name: &str) -> openssl::x509::X509Name {
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", common_name).unwrap();
+        name.build()
+    }
+
+    /// A certificate for `dns_name` (its subject and its only alternative name),
+    /// signed by `issuer`, or by its own key when there is none.
+    fn certificate(
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        dns_name: &str,
+        issuer: Option<&TestCa>,
+        is_ca: bool,
+    ) -> openssl::x509::X509 {
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::x509::X509Builder;
+        use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
+        let name = name_of(dns_name);
         let mut builder = X509Builder::new().unwrap();
         builder.set_version(2).unwrap();
         builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
+        match issuer {
+            Some(ca) => builder
+                .set_issuer_name(ca.certificate.subject_name())
+                .unwrap(),
+            None => builder.set_issuer_name(&name).unwrap(),
+        }
+        builder.set_pubkey(key).unwrap();
         builder
             .set_not_before(&Asn1Time::days_from_now(0).unwrap())
             .unwrap();
         builder
             .set_not_after(&Asn1Time::days_from_now(2).unwrap())
             .unwrap();
+        if is_ca {
+            let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(constraints).unwrap();
+        }
         let san = SubjectAlternativeName::new()
-            .dns("localhost")
-            .build(&builder.x509v3_context(None, None))
+            .dns(dns_name)
+            .build(&builder.x509v3_context(issuer.map(|ca| ca.certificate.as_ref()), None))
             .unwrap();
         builder.append_extension(san).unwrap();
-        builder.sign(&key, MessageDigest::sha256()).unwrap();
-        let certificate = builder.build();
+        builder
+            .sign(issuer.map_or(key, |ca| &ca.key), MessageDigest::sha256())
+            .unwrap();
+        builder.build()
+    }
+
+    fn test_ca(common_name: &str) -> TestCa {
+        let key = new_key();
+        let certificate = certificate(&key, common_name, None, true);
+        TestCa { key, certificate }
+    }
+
+    /// An endpoint whose certificate is its own trust anchor and names `localhost`.
+    fn endpoint(reply: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Endpoint {
+        let key = new_key();
+        let certificate = certificate(&key, "localhost", None, false);
+        let ca = Arc::new(vec![certificate.clone()].into_boxed_slice());
+        serve(reply, &key, &certificate, ca)
+    }
+
+    /// An endpoint whose certificate names `dns_name` and is signed by `ca`; the
+    /// bundle it offers to trust is just that authority.
+    fn endpoint_signed_by(
+        ca: &TestCa,
+        dns_name: &str,
+        reply: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+    ) -> Endpoint {
+        let key = new_key();
+        let certificate = certificate(&key, dns_name, Some(ca), false);
+        let bundle = Arc::new(vec![ca.certificate.clone()].into_boxed_slice());
+        serve(reply, &key, &certificate, bundle)
+    }
+
+    fn serve(
+        reply: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        certificate: &openssl::x509::X509,
+        ca: CaBundle,
+    ) -> Endpoint {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use std::io::{Read, Write};
 
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        acceptor.set_private_key(&key).unwrap();
-        acceptor.set_certificate(&certificate).unwrap();
+        acceptor.set_private_key(key).unwrap();
+        acceptor.set_certificate(certificate).unwrap();
         let acceptor = Arc::new(acceptor.build());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -505,11 +583,7 @@ mod tests {
                 });
             }
         });
-        Endpoint {
-            port,
-            ca: Arc::new(vec![certificate].into_boxed_slice()),
-            seen,
-        }
+        Endpoint { port, ca, seen }
     }
 
     fn http_reply(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
@@ -529,13 +603,21 @@ mod tests {
     }
 
     fn transport_to(endpoint: &Endpoint, trust: bool, auth: serde_json::Value) -> HttpsTransport {
+        let ca = trust.then(|| Arc::clone(&endpoint.ca));
+        transport_trusting(endpoint, ca, auth)
+    }
+
+    fn transport_trusting(
+        endpoint: &Endpoint,
+        ca: Option<CaBundle>,
+        auth: serde_json::Value,
+    ) -> HttpsTransport {
         let policy: IntrospectionPolicy = serde_json::from_value(serde_json::json!({
             "id": "i", "endpoint": format!("https://localhost:{}/check?x=1", endpoint.port),
             "issuer": "i", "audience": "a", "timeout_ms": 5000, "client_auth": auth
         }))
         .unwrap();
         let url = gateway_config::parse_jwks_url(&policy.endpoint).unwrap();
-        let ca = trust.then(|| Arc::clone(&endpoint.ca));
         HttpsTransport::new(&policy, url, ca, b"the-credential", "/p").unwrap()
     }
 
@@ -671,5 +753,44 @@ mod tests {
         let transport = transport_to(&endpoint, false, bearer());
         assert_eq!(transport.introspect("tok").await, Err(CallError::Tls));
         assert!(endpoint.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_certificate_for_another_name_is_refused_even_when_its_authority_is_trusted() {
+        let ca = test_ca("test authority");
+        let ok = |name: &str| {
+            endpoint_signed_by(&ca, name, || {
+                http_reply("200 OK", &["Content-Type: application/json"], b"{}")
+            })
+        };
+        // The same authority signs a certificate for the name the endpoint is reached
+        // by: accepted. This is what makes the next refusal about the name only.
+        let named = ok("localhost");
+        let transport = transport_to(&named, true, bearer());
+        assert_eq!(transport.introspect("tok").await.unwrap(), b"{}");
+
+        let other = ok("other.test");
+        let transport = transport_to(&other, true, bearer());
+        assert_eq!(transport.introspect("tok").await, Err(CallError::Tls));
+        assert!(other.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ca_file_is_the_only_trust_a_server_signed_by_another_authority_is_refused() {
+        let trusted = test_ca("trusted authority");
+        let other = test_ca("other authority");
+        // Both servers name `localhost`; only the signing authority differs.
+        let signed_by_trusted = endpoint_signed_by(&trusted, "localhost", || {
+            http_reply("200 OK", &["Content-Type: application/json"], b"{}")
+        });
+        let signed_by_other = endpoint_signed_by(&other, "localhost", || {
+            http_reply("200 OK", &["Content-Type: application/json"], b"{}")
+        });
+        let bundle = Arc::clone(&signed_by_trusted.ca);
+        let accepted = transport_trusting(&signed_by_trusted, Some(Arc::clone(&bundle)), bearer());
+        assert_eq!(accepted.introspect("tok").await.unwrap(), b"{}");
+        let refused = transport_trusting(&signed_by_other, Some(bundle), bearer());
+        assert_eq!(refused.introspect("tok").await, Err(CallError::Tls));
+        assert!(signed_by_other.seen.lock().unwrap().is_empty());
     }
 }
