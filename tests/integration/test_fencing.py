@@ -89,7 +89,8 @@ def test_fencing_rules_against_the_active_revision(served: tuple[ManagedNode, by
     assert nack_code(fake, snapshot(data, epoch=2, generation=4)) == "GENERATION_STALE"
     assert nack_code(fake, snapshot(data, epoch=1, generation=9)) == "EPOCH_STALE"
     assert nack_code(fake, snapshot(other_bytes, epoch=2, generation=5)) == "GENERATION_CONFLICT"
-    assert node.events("generation_conflict")[-1]["incoming_sha256"] == hashlib.sha256(other_bytes).hexdigest()
+    conflicts = wait_for(lambda: node.events("generation_conflict"), 10, "the generation_conflict event")  # the log line can land after the NACK
+    assert conflicts[-1]["incoming_sha256"] == hashlib.sha256(other_bytes).hexdigest()
     assert nack_code(fake, snapshot(data, epoch=3, generation=1, set_id=OTHER_SET)) == "SOURCE_CHANGED"
     assert node.status()["managed"]["active"]["generation"] == 5
     # A higher epoch is accepted at a lower generation.
