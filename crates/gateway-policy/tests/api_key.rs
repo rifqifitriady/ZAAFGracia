@@ -873,7 +873,7 @@ fn bearer_read_by(set: &PolicySet) -> Bearer {
     }
 }
 
-fn decide_with_bearer(
+fn decide_with_answered_bearer(
     set: &PolicySet,
     bound: &[&str],
     keys: &[&str],
@@ -922,7 +922,7 @@ fn a_refused_bearer_refuses_the_request_beside_a_valid_key_in_either_order() {
     ];
     for order in BOTH_ORDERS {
         for refusal in refusals {
-            let eval = decide_with_bearer(
+            let eval = decide_with_answered_bearer(
                 &set,
                 &order,
                 &[&key],
@@ -948,7 +948,8 @@ fn a_bearer_the_runtime_did_not_answer_for_refuses_the_request_beside_a_valid_ke
     for order in BOTH_ORDERS {
         // A well-formed and a malformed Bearer credential were presented.
         for header in ["Bearer abc", "Bearer a b"] {
-            let eval = decide_with_bearer(&set, &order, &[&key], &[header], None, at(t, 0));
+            let eval =
+                decide_with_answered_bearer(&set, &order, &[&key], &[header], None, at(t, 0));
             assert_eq!(
                 eval.rejection,
                 Some(Rejection::IntrospectionUnavailable),
@@ -957,7 +958,8 @@ fn a_bearer_the_runtime_did_not_answer_for_refuses_the_request_beside_a_valid_ke
             assert!(eval.identity.is_none());
         }
         // No Bearer credential at all: the key is enough.
-        let eval = decide_with_bearer(&set, &order, &[&key], &["Basic YTpi"], None, at(t, 0));
+        let eval =
+            decide_with_answered_bearer(&set, &order, &[&key], &["Basic YTpi"], None, at(t, 0));
         assert_eq!(eval.rejection, None, "{order:?}");
         assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
     }
@@ -968,13 +970,20 @@ fn a_bearer_reported_absent_is_checked_against_the_headers() {
     let (set, t) = key_and_introspection(None);
     let key = key_text();
     for order in BOTH_ORDERS {
-        let eval = decide_with_bearer(&set, &order, &[&key], &[], Some(&Bearer::Absent), at(t, 0));
+        let eval = decide_with_answered_bearer(
+            &set,
+            &order,
+            &[&key],
+            &[],
+            Some(&Bearer::Absent),
+            at(t, 0),
+        );
         assert_eq!(eval.rejection, None, "{order:?}");
         assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
         // The headers do present a Bearer credential, whatever the runtime
         // says: a valid key beside it does not admit the request.
         for header in ["Bearer abc", "Bearer a b", UNREADABLE_BEARER] {
-            let eval = decide_with_bearer(
+            let eval = decide_with_answered_bearer(
                 &set,
                 &order,
                 &[&key],
@@ -990,7 +999,7 @@ fn a_bearer_reported_absent_is_checked_against_the_headers() {
             assert!(eval.identity.is_none(), "{order:?} {header}");
         }
         // Another scheme is not a Bearer credential.
-        let eval = decide_with_bearer(
+        let eval = decide_with_answered_bearer(
             &set,
             &order,
             &[&key],
@@ -1007,7 +1016,7 @@ fn a_wrong_key_refuses_the_request_beside_a_verified_bearer() {
     let (set, t) = key_and_introspection(None);
     let wrong = format_key(&ID, &[6; 32]);
     for order in BOTH_ORDERS {
-        let eval = decide_with_bearer(
+        let eval = decide_with_answered_bearer(
             &set,
             &order,
             &[&wrong],
@@ -1028,9 +1037,10 @@ fn a_wrong_key_refuses_the_request_beside_a_verified_bearer() {
 fn nothing_presented_on_a_route_with_a_key_and_a_bearer_policy_is_one_missing_credential() {
     let (set, t) = key_and_introspection(None);
     for order in BOTH_ORDERS {
-        let eval = decide_with_bearer(&set, &order, &[], &[], None, at(t, 0));
+        let eval = decide_with_answered_bearer(&set, &order, &[], &[], None, at(t, 0));
         assert_eq!(eval.rejection, Some(Rejection::MissingToken), "{order:?}");
-        let eval = decide_with_bearer(&set, &order, &[], &[], Some(&Bearer::Absent), at(t, 0));
+        let eval =
+            decide_with_answered_bearer(&set, &order, &[], &[], Some(&Bearer::Absent), at(t, 0));
         assert_eq!(eval.rejection, Some(Rejection::MissingToken), "{order:?}");
         let challenges = set.response_headers(&ids(&order), Rejection::MissingToken);
         assert_eq!(challenges.len(), 2, "{challenges:?}");
@@ -1046,7 +1056,7 @@ fn nothing_presented_on_a_route_with_a_key_and_a_bearer_policy_is_one_missing_cr
 fn the_identity_is_the_first_verified_policy_and_the_header_goes_by_the_bearer_policy() {
     let (set, t) = key_and_introspection(Some(false));
     let key = key_text();
-    let eval = decide_with_bearer(
+    let eval = decide_with_answered_bearer(
         &set,
         &["key", "intro"],
         &[&key],
@@ -1060,7 +1070,7 @@ fn the_identity_is_the_first_verified_policy_and_the_header_goes_by_the_bearer_p
         eval.drop_authorization,
         "the introspection policy does not forward its credential"
     );
-    let eval = decide_with_bearer(
+    let eval = decide_with_answered_bearer(
         &set,
         &["intro", "key"],
         &[&key],
