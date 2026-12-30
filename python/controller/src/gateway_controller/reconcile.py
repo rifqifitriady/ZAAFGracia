@@ -117,6 +117,10 @@ class Reconciler:
         self._verified: dict[UUID, str] = {}  # the content digest `gatewayd check` last accepted, per set
         self.foreign_classes: set[str] = set()
 
+    def start_term(self) -> None:
+        """A new leader term checks every document once: a digest accepted in an earlier term is not trusted."""
+        self._verified.clear()
+
     # -- the queue's entry point --------------------------------------------------------------------------
 
     async def __call__(self, key: QueueKey) -> None:

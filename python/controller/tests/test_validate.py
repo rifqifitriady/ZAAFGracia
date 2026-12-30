@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -34,6 +35,14 @@ def test_a_document_built_by_the_adapter_passes_the_kubernetes_check(gatewayd_bi
         assert adapted.accepted
         verdict = run(runner.check(adapted.content))
         assert verdict.valid and verdict.findings == (), listeners
+
+
+def test_the_self_check_document_is_valid_in_the_kubernetes_context(gatewayd_bin: Path) -> None:
+    from gateway_controller.adapter import SELF_CHECK_DOCUMENT
+
+    assert json.loads(SELF_CHECK_DOCUMENT)["spec"]["routes"] == []
+    verdict = run(Validator(str(gatewayd_bin)).check(SELF_CHECK_DOCUMENT))
+    assert verdict.valid and verdict.findings == ()
 
 
 def test_a_document_without_listeners_is_invalid_with_a_code_and_a_pointer(gatewayd_bin: Path) -> None:
@@ -166,6 +175,42 @@ def test_a_version_line_that_is_not_a_version_fails_the_self_check(fake_gatewayd
     with pytest.raises(CheckFailure) as caught:
         run(runner.version())
     assert caught.value.kind == "failed" and not runner.runnable
+
+
+def test_one_slow_version_answer_does_not_break_the_runner_and_three_in_a_row_do(tmp_path: Path) -> None:
+    slow = tmp_path / "slow"
+    script = tmp_path / "slow-version"
+    script.write_text(
+        f"#!{sys.executable}\nimport json, os, sys, time\n"
+        f"if sys.argv[1:] == ['--version']:\n    if os.path.exists({str(slow)!r}):\n        time.sleep(30)\n    print('gatewayd fake')\n    sys.exit(0)\n"
+        "print(json.dumps({'valid': True}))\n"
+    )
+    script.chmod(0o755)
+    runner = Validator(str(script))
+
+    def version(hang: bool) -> None:
+        if hang:
+            slow.touch()
+            runner._timeout = 0.3
+            with pytest.raises(CheckFailure) as caught:
+                run(runner.version())
+            assert caught.value.kind == "timeout"
+            slow.unlink()
+        else:
+            runner._timeout = 20  # a good answer on a busy machine needs time to start
+            assert run(runner.version()) == "gatewayd fake"
+
+    version(hang=True)
+    assert runner.runnable, "one slow answer is not a broken program"
+    version(hang=True)
+    version(hang=False)  # a good answer starts the count again
+    version(hang=True)
+    version(hang=True)
+    assert runner.runnable
+    version(hang=True)
+    assert not runner.runnable, "three slow answers in a row"
+    version(hang=False)
+    assert runner.runnable and runner.last_failure is None
 
 
 def test_at_most_four_checks_run_at_once_and_a_fifth_waits_then_gives_up(fake_gatewayd: Callable[[str], Path], tmp_path: Path) -> None:

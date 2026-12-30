@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import grpc
+import pytest
 from fake_kube import FakeKube
 from pki import Pki
 from test_controller import FAST, GC, GW, LEASES_C, PODS_C, http_get, lease, until
@@ -20,6 +22,7 @@ from test_distribution import LABELS, Node
 from test_failure_modes import CLASSES, GATEWAYS, MINE, NS, raw_class, raw_gateway
 from test_ledger import CONFIG_MAPS, NAME as LEDGER_NAME
 
+from gateway_controller import __version__
 from gateway_controller.controller import Controller, PodWatch
 from gateway_controller.ledger import Entry
 from gateway_controller.kube import KubeClient, TokenSource
@@ -293,6 +296,124 @@ def test_a_standby_whose_first_check_failed_is_ready_when_the_program_is_back_wi
                     assert not second.controller.elector.is_leader and first.controller.elector.is_leader
                     assert halts == [] and queued == [] and service._tasks == [] and not service._was_healthy, "what only a leader does did not run"
                     assert 'gateway_controller_source_unhealthy_reason{reason="validator_unavailable"} 0' in (await http_get(second.controller.health_port, "/metrics"))[1].decode()
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def crashing_wrapper(tmp_path: Path, gatewayd: Path) -> tuple[Path, Path]:
+    """A wrapper around the real program whose `check` crashes (exit 101, no verdict) while a flag file exists."""
+    flag = tmp_path / "crash"
+    wrapper = tmp_path / "gatewayd-wrapper"
+    wrapper.write_text(f'#!/bin/sh\nif [ "$1" = "check" ] && [ -f "{flag}" ]; then exit 101; fi\nexec "{gatewayd}" "$@"\n')
+    wrapper.chmod(0o755)
+    return wrapper, flag
+
+
+@pytest.mark.parametrize("afterwards", ["reverted", "deleted"])
+def test_a_check_that_crashed_on_a_new_document_heals_once_the_program_works_although_no_new_document_is_checked(
+    tmp_path: Path, gatewayd_bin: Path, afterwards: str
+) -> None:
+    listeners = [{"gateway_listener": "http", "address": "0.0.0.0:8080"}, {"gateway_listener": "alt", "address": "0.0.0.0:8081"}]
+    wrapper, flag = crashing_wrapper(tmp_path, gatewayd_bin)
+
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        try:
+            async with replica(fake, tmp_path, pki, str(wrapper), listeners=listeners) as run:
+                await until(lambda: run.controller.elector.is_leader)
+                node, first = await connect(run)
+                node.ack(first)
+                await until(lambda: programmed(fake) == ("True", "Programmed"))
+                flag.touch()  # the next check crashes without a verdict
+                fake.apply(GATEWAYS, raw_gateway("public", {"name": "http", "port": 80, "protocol": "HTTP"}, {"name": "alt", "port": 81, "protocol": "HTTP"}))
+                await until(lambda: not run.service.validator.runnable)
+                assert await node.end() == (grpc.StatusCode.UNAVAILABLE, "source_unhealthy")
+                stores = run.service.reconciler._stores
+                if afterwards == "reverted":
+                    fake.apply(GATEWAYS, raw_gateway())  # back to the document that was checked before: nothing new to check
+                    await until(lambda: len((stores.gateway(NS, "public") or {}).get("spec", {}).get("listeners", [])) == 1)
+                else:
+                    fake.remove(GATEWAYS, NS, "public")
+                    await until(lambda: stores.gateway(NS, "public") is None)
+                flag.unlink()  # the program works again; from here on no pass of the key has a new document to check
+                await until(lambda: run.service.validator.runnable and run.service.reasons() == [])
+                await until_ready(run)
+                if afterwards == "reverted":
+                    again = run.node()
+                    again.hello()
+                    resent = await again.snapshot()
+                    assert resent.revision.payload_sha256 == first.revision.payload_sha256  # the reverted document is served again
+                    await again.close()
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_standby_whose_program_failed_a_check_is_ready_again_without_leading(tmp_path: Path, gatewayd_bin: Path) -> None:
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        try:
+            async with replica(fake, tmp_path, pki, str(gatewayd_bin), "first") as first:
+                await until(lambda: first.controller.elector.is_leader)
+                async with replica(fake, tmp_path, pki, str(gatewayd_bin), "second") as second:
+                    await until(lambda: second.controller.informers_synced())
+                    await until_ready(second)
+                    service = second.service
+                    service.validator._broken_by = "check"  # what a check without a verdict leaves behind, e.g. on a former leader
+                    assert not service.validator.runnable
+                    await until_ready(second)  # a standby never checks a document, so only the self-check can see that the program works
+                    assert service.validator.runnable and not second.controller.elector.is_leader
+                    assert "validator_unavailable" not in service.reasons()
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_new_term_checks_every_document_again(tmp_path: Path, gatewayd_bin: Path) -> None:
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        try:
+            async with bare(fake, tmp_path, pki, str(gatewayd_bin)) as (_, service):
+                service.reconciler._verified[SET] = "a digest accepted in an earlier term"
+                await service.started()
+                try:
+                    assert service.reconciler._verified == {}
+                finally:
+                    await service.stopped()
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_replica_that_stops_leading_no_longer_reports_the_class_claimed(tmp_path: Path, gatewayd_bin: Path) -> None:
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        try:
+            async with bare(fake, tmp_path, pki, str(gatewayd_bin)) as (_, service):
+                service.reconciler.foreign_classes.add("zaaf")  # what the leader saw while it led
+                assert "class_claimed" in await service.readiness_reasons()
+                await service.stopped()
+                assert "class_claimed" not in await service.readiness_reasons(), "a standby reconciles no class, so it cannot know"
+        finally:
+            await fake.stop()
+
+    asyncio.run(scenario())
+
+
+def test_the_info_metric_names_the_version_of_the_check_program(tmp_path: Path, gatewayd_bin: Path) -> None:
+    async def scenario() -> None:
+        fake, pki = await cluster(), Pki(tmp_path)
+        expected = subprocess.run([str(gatewayd_bin), "--version"], capture_output=True, text=True, check=True).stdout.strip().removeprefix("gatewayd ")
+        try:
+            async with replica(fake, tmp_path, pki, str(gatewayd_bin)) as run:
+                await until(lambda: run.controller.elector.is_leader)
+                info = [line for line in run.controller.render_metrics().splitlines() if line.startswith("gateway_controller_info{")]
+                assert info == [f'gateway_controller_info{{version="{__version__}",gatewayd_version="{expected}"}} 1']
         finally:
             await fake.stop()
 

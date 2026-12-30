@@ -31,7 +31,7 @@ MAX_CONCURRENT_CHECKS = 4
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024  # the node's document cap (K1 design 13); a larger input is not run
 DRAIN_SECONDS = 2.0  # how long a killed child's pipes are drained
 SLOT_WAIT_SECONDS = 2.0
-HARD_FAILURES = 3  # timeouts or oversized outputs in a row after which the program counts as not runnable
+HARD_FAILURES = 3  # timeouts or oversized outputs in a row (of checks, or of `--version`) after which the program counts as not runnable
 MAX_ERRORS = 8
 MAX_FIELD_CHARS = 256
 CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -93,14 +93,16 @@ class Validator:
         self.last_failure: FailureKind | None = None  # the last failure, for reports; not what `runnable` reads
         self._broken_by: Literal["check", "version"] | None = None  # who found the program unusable
         self._hard_failures = 0  # checks in a row that timed out or wrote too much
+        self._slow_versions = 0  # `--version` runs in a row that timed out or wrote too much
 
     @property
     def runnable(self) -> bool:
         """False once a run could not start the program or got an answer that is not a verdict, or the
-        self-check failed, or after `HARD_FAILURES` checks in a row that timed out or wrote too much.
-        Only a good verdict makes it true again (a good `version()` restores only a failure that
-        `version()` itself found), so a later timeout cannot hide an earlier failure."""
-        return self._broken_by is None and self._hard_failures < HARD_FAILURES
+        self-check found a bad version line, or after `HARD_FAILURES` checks in a row (or `HARD_FAILURES`
+        `--version` runs in a row) that timed out or wrote too much. Only a good verdict makes it true
+        again (a good `version()` restores only what `version()` itself found), so a later timeout cannot
+        hide an earlier failure."""
+        return self._broken_by is None and self._hard_failures < HARD_FAILURES and self._slow_versions < HARD_FAILURES
 
     def _note(self, kind: FailureKind, source: Literal["check", "version"], *, broken: bool, hard: bool = False) -> None:
         self.last_failure = kind
@@ -108,6 +110,8 @@ class Validator:
             self._broken_by = source
         if hard and source == "check":
             self._hard_failures += 1
+        elif hard:
+            self._slow_versions += 1
 
     async def version(self) -> str:
         """`gatewayd --version`, e.g. "gatewayd 0.2.0"; also the start-up self-check."""
@@ -116,8 +120,11 @@ class Validator:
         if status != 0 or not VERSION_RE.fullmatch(text):
             self._note("failed", "version", broken=True)
             raise CheckFailure("failed", status)
+        restored = self._broken_by == "version" or self._slow_versions > 0
+        self._slow_versions = 0
         if self._broken_by == "version":
             self._broken_by = None
+        if restored and self.runnable:
             self.last_failure = None
         return text
 
@@ -160,6 +167,7 @@ class Validator:
         self.last_failure = None
         self._broken_by = None
         self._hard_failures = 0
+        self._slow_versions = 0
         return verdict
 
     async def _execute(self, argv: list[str], source: Literal["check", "version"]) -> tuple[bytes, int]:
@@ -181,10 +189,10 @@ class Validator:
             finished = True
             return result
         except TimeoutError as error:
-            self._note("timeout", source, broken=source == "version", hard=True)
+            self._note("timeout", source, broken=False, hard=True)  # counted: one slow answer is not a broken program
             raise CheckFailure("timeout") from error
         except _OutputTooLarge as error:
-            self._note("output_too_large", source, broken=source == "version", hard=True)
+            self._note("output_too_large", source, broken=False, hard=True)
             raise CheckFailure("output_too_large") from error
         finally:
             if not finished:

@@ -10,8 +10,11 @@ leader's term:
   controller queues every key. `stopped` halts the distribution in one synchronous step (the open streams
   are closed and nothing queued for them is written), and only then ends the tasks and drops what the term held.
 * on every replica, leader or standby, a self-check asks the check program for its version every 30 seconds
-  (every second while it looks broken), so a program that failed once is found runnable again and readiness
-  recovers without a Lease. It only reads and publishes; nothing it does acts on a node.
+  while it looks runnable. While it looks broken, the self-check runs `check` on a fixed document
+  (`adapter.SELF_CHECK_DOCUMENT`) every second instead: any verdict shows that the program works again, so a
+  failure found by a check is cleared even when no reconcile has a new document to check (a reverted or
+  deleted Gateway, a standby), and readiness recovers without a Lease. It only reads and publishes; nothing it
+  does acts on a node.
 * a monitor ticks once a second while leading. When the source turns unhealthy it halts the distribution at once and does not wait for the core's next
   heartbeat tick; when it turns healthy again it queues every key, so the snapshots the unhealthy period
   held back are offered.
@@ -31,6 +34,7 @@ from uuid import UUID
 
 from gateway_distributor.server import DistributorCore, ListenUnavailable
 
+from gateway_controller.adapter import SELF_CHECK_DOCUMENT
 from gateway_controller.controller import Controller
 from gateway_controller.distribution import LEASE_FRESH_SECONDS, Distribution, make_core, source_reasons
 from gateway_controller.kube import KubeApi
@@ -47,7 +51,7 @@ from gateway_controller.validate import CheckFailure, Validator
 MONITOR_SECONDS = 1.0
 RECHECK_SECONDS = 60.0  # the periodic registry recheck that backs up the pod events
 COLLECT_SECONDS = 60.0
-SELF_CHECK_SECONDS = 30.0  # how often the node check program is asked for its version while it looks runnable
+SELF_CHECK_SECONDS = 30.0  # how often the node check program is asked for its version while it looks runnable (every monitor tick while it looks broken)
 
 
 class InformerStores:
@@ -181,9 +185,14 @@ class Service:
 
     # -- the hooks of the controller ------------------------------------------------------------------------------
 
+    async def _version(self) -> None:
+        """Asks the check program for its version; a good answer is published on `gateway_controller_info`."""
+        text = await self.validator.version()
+        self.metrics.set_gatewayd_version(text.removeprefix("gatewayd "))
+
     async def open(self) -> None:
         try:
-            await self.validator.version()
+            await self._version()
         except CheckFailure:
             log("validator_unavailable", level="error", reason=self.validator.last_failure)
         self._self_checked = time.monotonic()
@@ -197,6 +206,7 @@ class Service:
 
     async def started(self) -> None:
         self.dist.start_leading()
+        self.reconciler.start_term()  # every document is checked once in the new term
         self._was_healthy = False
         try:
             await self.ledger.reload()  # not `ensure_loaded`: a copy read in an earlier term is not trusted
@@ -223,6 +233,7 @@ class Service:
         self.dist.forget_view()
         self.secrets.forget()  # no key material stays in memory on a replica that does not lead
         self.ledger.unload()
+        self.reconciler.foreign_classes.clear()  # a standby reconciles no class, so it does not report one as claimed
         self._was_healthy = False
         self._publish_health(self.reasons())
 
@@ -247,14 +258,21 @@ class Service:
             await asyncio.sleep(self._monitor_seconds)
 
     async def self_check(self) -> None:
-        """Asks the check program for its version when it looks broken or when the last look is old. It runs on
-        every replica: a standby that found the program broken at start is ready again once the program answers,
-        and a program that vanished is found here, not only by the next reconcile."""
-        if self.validator.runnable and time.monotonic() - self._self_checked < self._self_check_seconds:
-            return
-        self._self_checked = time.monotonic()
-        with contextlib.suppress(CheckFailure):
-            await self.validator.version()
+        """While the check program looks runnable, asks it for its version when the last look is old, so a program
+        that vanished is found here and not only by the next reconcile. While it looks broken, checks the fixed
+        self-check document at every call: a verdict, valid or not, clears what any earlier run found (a check
+        without a verdict included), so the source recovers on its own once the program works. It runs on every
+        replica: a standby never checks a Gateway, and a leader may have nothing new to check."""
+        if self.validator.runnable:
+            if time.monotonic() - self._self_checked < self._self_check_seconds:
+                return
+            self._self_checked = time.monotonic()
+            with contextlib.suppress(CheckFailure):
+                await self._version()
+        else:
+            self._self_checked = time.monotonic()
+            with contextlib.suppress(CheckFailure):
+                await self.validator.check(SELF_CHECK_DOCUMENT)
         self._publish_health(self.reasons())
 
     async def tick(self) -> None:

@@ -191,7 +191,11 @@ class ControllerMetrics:
 
     def __init__(self, version: str) -> None:
         r = self.registry = Registry()
-        self.info = r.gauge("gateway_controller_info", "Build information; the value is always 1.", ("version",))
+        self.info = r.gauge(
+            "gateway_controller_info", "Build information and the version of the node check program; the value is always 1.", ("version", "gatewayd_version")
+        )
+        self._version = version
+        self._gatewayd_version = "unknown"  # until the check program answers `--version`
         self.leader = r.gauge("gateway_controller_leader", "1 while this replica holds the Lease and leads.")
         self.leader_releases = r.counter("gateway_controller_leader_releases_total", "Leases released on shutdown.")
         self.informer_synced = r.gauge("gateway_controller_informer_synced", "1 while the informer's store is current.", ("resource",), {"resource": RESOURCES})
@@ -234,7 +238,16 @@ class ControllerMetrics:
         self.set_generation = r.gauge("gateway_controller_set_generation", "The ledger generation of a set, by Gateway namespace/name.", ("set",))
         self.set_ready_nodes = r.gauge("gateway_controller_set_nodes_current", "Connected nodes whose active revision is the current one.", ("set",))
         self.series_dropped = r.counter("gateway_controller_series_dropped_total", "New series refused at the series cap.")
-        self.info.set(1, version=version)
+        self.info.set(1, version=version, gatewayd_version=self._gatewayd_version)
+
+    def set_gatewayd_version(self, gatewayd_version: str) -> None:
+        """Puts the check program's version (as `--version` printed it, checked by `validate.VERSION_RE`) on the info
+        series; the series of the previous version is removed, so there is always one."""
+        if gatewayd_version == self._gatewayd_version:
+            return
+        self.info.remove(version=self._version, gatewayd_version=self._gatewayd_version)
+        self._gatewayd_version = gatewayd_version
+        self.info.set(1, version=self._version, gatewayd_version=gatewayd_version)
 
     def render(self) -> str:
         self.series_dropped.values[()] = float(self.registry.series_dropped)

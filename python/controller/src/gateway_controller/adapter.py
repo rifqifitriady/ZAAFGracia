@@ -130,6 +130,28 @@ def canonical(document: Mapping[str, Any]) -> bytes:
     return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+# A fixed document of the adapter's shape (one HTTP listener, empty tables), checked by the self-check while the
+# check program looks broken: any verdict on it shows that the program and its temp directory work again.
+SELF_CHECK_DOCUMENT = canonical(
+    {
+        "apiVersion": API_VERSION,
+        "kind": KIND,
+        "metadata": {"name": "self-check"},
+        "spec": {
+            "listeners": [{"id": "http", "address": "127.0.0.1:8080", "protocol": "HTTP", "http2": False}],
+            "admin": {"socket_path": "/run/gateway/admin.sock"},
+            "telemetry": {"metrics_address": "127.0.0.1:9090", "log_level": "info"},
+            "limits": {"max_in_flight": 1024, "max_header_bytes": 32768, "max_body_bytes": 16777216},
+            "timeouts": {"connect_ms": 1000, "upstream_header_ms": 5000, "idle_ms": 60000, "total_ms": 0},
+            "backends": [],
+            "routes": [],
+            "policies": [],
+            "plugins": [],
+        },
+    }
+)
+
+
 def document_name(set_id: UUID) -> str:
     return f"k8s-{set_id.hex[:12]}"
 
