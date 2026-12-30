@@ -8,7 +8,8 @@ describe('client certificate contract types', () => {
   it('names the listener block and the policy, and the listener and policy use them', () => {
     expectTypeOf<Listener['client_auth']>().toEqualTypeOf<ClientAuth | undefined>();
     expectTypeOf<Extract<Policy, { kind: 'client_cert' }>>().toEqualTypeOf<ClientCertPolicy>();
-    expectTypeOf<ClientCertPolicy['mappings']>().toEqualTypeOf<CertMapping[]>();
+    expectTypeOf<NonNullable<ClientCertPolicy['mappings']>>().toEqualTypeOf<CertMapping[]>();
+    expectTypeOf<NonNullable<ClientCertPolicy['credential_set']>>().toEqualTypeOf<string>();
     expectTypeOf<NonNullable<ClientCertPolicy['revoked']>>().toEqualTypeOf<CertRevocation[]>();
     expectTypeOf<NonNullable<CertMapping['scopes']>>().toEqualTypeOf<string[]>();
   });

@@ -704,6 +704,61 @@
           }
         }
       ]
+    },
+    {
+      "name": "client_cert_policy_with_credential_set",
+      "why": "a client_cert policy that names a key set is a field an older node rejects at parse time, and its set needs the channel",
+      "policies": [
+        {
+          "id": "partners-mtls",
+          "kind": "client_cert",
+          "credential_set": "partner-certs"
+        },
+        {
+          "id": "orders-read",
+          "kind": "authorization",
+          "require": {
+            "scopes_any": [
+              "orders:read"
+            ]
+          }
+        }
+      ],
+      "route_policy_ids": [
+        "partners-mtls",
+        "orders-read"
+      ],
+      "credential_sets": [
+        {
+          "id": "partner-certs",
+          "kind": "client_cert"
+        }
+      ],
+      "required": [
+        "routing",
+        "managed",
+        "https_listeners",
+        "authorization",
+        "client_auth",
+        "client_cert",
+        "credential_sets",
+        "client_cert_sets"
+      ],
+      "listeners": [
+        {
+          "id": "https",
+          "address": "127.0.0.1:8443",
+          "protocol": "HTTPS",
+          "http2": false,
+          "tls": {
+            "certificate_file": "/etc/gateway/tls/server.pem",
+            "private_key_file": "/etc/gateway/tls/server.key"
+          },
+          "client_auth": {
+            "ca_file": "/etc/gateway/tls/clients.pem"
+          }
+        }
+      ]
     }
   ]
 }

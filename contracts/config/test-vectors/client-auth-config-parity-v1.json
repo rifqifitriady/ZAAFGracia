@@ -593,7 +593,7 @@
     },
     {
       "id": "policy_no_mappings",
-      "what": "the mappings are required",
+      "what": "neither mappings nor credential_set",
       "spec": {
         "policies": [
           {
@@ -604,11 +604,11 @@
       },
       "schema": "refuse",
       "rust": "refuse",
-      "rust_problem": ["MISSING_FIELD", "/spec/policies/0/mappings"]
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
     },
     {
       "id": "policy_empty_mappings",
-      "what": "at least one mapping",
+      "what": "an empty mappings list is neither mappings nor credential_set",
       "spec": {
         "policies": [
           {
@@ -620,7 +620,7 @@
       },
       "schema": "refuse",
       "rust": "refuse",
-      "rust_problem": ["SCHEMA_VIOLATION", "/spec/policies/0/mappings"]
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
     },
     {
       "id": "policy_row_without_key",
@@ -1129,13 +1129,13 @@
                 ]
               }
             ],
-            "credential_set": "partners"
+            "consumer_set": "partners"
           }
         ]
       },
       "schema": "refuse",
       "rust": "refuse",
-      "rust_problem": ["UNKNOWN_FIELD", "/spec/policies/0/credential_set"]
+      "rust_problem": ["UNKNOWN_FIELD", "/spec/policies/0/consumer_set"]
     },
     {
       "id": "policy_duplicate_row",
@@ -3186,6 +3186,460 @@
       "rust": "accept",
       "compile": "MISSING_DEPENDENCY",
       "compile_pointer": "/spec/routes/0/policy_ids/0"
+    },
+    {
+      "id": "policy_credential_set_alone",
+      "what": "a policy that names a key set and has no rows of its own",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "policy_credential_set_and_mappings",
+      "what": "rows and a key set together",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "mappings": [
+              {
+                "san_uri": "spiffe://acme/orders",
+                "consumer": "orders"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
+    },
+    {
+      "id": "policy_credential_set_and_revoked",
+      "what": "a static revoked list beside a key set: the set holds the revocations",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "revoked": [
+              {
+                "cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": ["INVALID_VALUE", "/spec/policies/0"]
+    },
+    {
+      "id": "policy_credential_set_not_an_identifier",
+      "what": "the key set id is an identifier",
+      "spec": {
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "Not A Set"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": ["SCHEMA_VIOLATION", "/spec/policies/0/credential_set"]
+    },
+    {
+      "id": "policy_credential_set_declared",
+      "what": "a key set of kind client_cert that the document declares",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ],
+        "credential_sets": [
+          {
+            "id": "partners",
+            "kind": "client_cert"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "policy_credential_set_wrong_kind",
+      "what": "the key set is declared with another kind",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ],
+        "credential_sets": [
+          {
+            "id": "partners",
+            "kind": "api_key"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "UNKNOWN_REFERENCE",
+      "compile_pointer": "/spec/policies/0/credential_set"
+    },
+    {
+      "id": "policy_credential_set_undeclared",
+      "what": "the key set is not declared at all",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners",
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "UNKNOWN_REFERENCE",
+      "compile_pointer": "/spec/policies/0/credential_set"
+    },
+    {
+      "id": "route_mtls_set_feeds_scope_rule",
+      "what": "a rule that reads scopes beside a key set: the consumers carry them, so the rule can match",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners"
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "scopes_any": [
+                "orders:read"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ],
+        "credential_sets": [
+          {
+            "id": "partners",
+            "kind": "client_cert"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "route_mtls_set_rule_reads_claim",
+      "what": "a certificate retains no claims, with or without a key set",
+      "spec": {
+        "listeners": [
+          {
+            "id": "http",
+            "address": "127.0.0.1:8443",
+            "protocol": "HTTPS",
+            "http2": false,
+            "tls": {
+              "certificate_file": "/etc/gateway/tls/server.pem",
+              "private_key_file": "/etc/gateway/tls/server.key"
+            },
+            "client_auth": {
+              "ca_file": "/c.pem"
+            }
+          }
+        ],
+        "policies": [
+          {
+            "id": "mtls",
+            "kind": "client_cert",
+            "credential_set": "partners"
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "claims": [
+                {
+                  "name": "dept",
+                  "one_of": [
+                    "hr"
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "mtls",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ],
+        "credential_sets": [
+          {
+            "id": "partners",
+            "kind": "client_cert"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/1"
     }
   ]
 }

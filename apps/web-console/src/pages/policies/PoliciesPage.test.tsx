@@ -337,6 +337,19 @@ describe('client certificate policies', () => {
     expect(within(card).getByText(strings.policies.clientCertNote)).toBeInTheDocument();
   });
 
+  it('shows the key set of a policy that names one, with no row count', () => {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push({ id: 'dynamic-mtls', kind: 'client_cert', credential_set: 'partner-certs' });
+    renderWithDraft(<PoliciesPage />, draft);
+    const card = screen.getByRole('heading', { name: 'dynamic-mtls' }).closest('li')!;
+    expect(within(card).getByText('Client certificate')).toBeInTheDocument();
+    expect(within(card).getByText('Key set')).toBeInTheDocument();
+    expect(within(card).getByText('partner-certs')).toBeInTheDocument();
+    expect(within(card).queryByText('Mapped certificates')).toBeNull();
+    expect(within(card).queryByText(/entr(y|ies)/)).toBeNull();
+    expect(within(card).queryByRole('link', { name: /Edit/ })).toBeNull();
+  });
+
   it('has no create form: the new-policy route goes back to the list', async () => {
     const { router } = renderApp('/policies/new/client_cert');
     await screen.findByRole('heading', { level: 1, name: 'Policies' });

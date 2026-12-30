@@ -28,7 +28,7 @@ pub use cidr::{Cidr, CidrSet};
 pub use client_auth::{
     CaSource, CaSourceOwned, CertMapping, CertRevocation, ClientAuth, ClientAuthMode,
     ClientCertIdentity, ClientCertPolicy, CompiledClientAuth, DEFAULT_MAX_CHAIN_DEPTH,
-    MAX_CERT_ENTRIES,
+    MAX_CERT_ENTRIES, is_san_dns_name, is_san_uri,
 };
 pub use compile::{
     CompileContext, CompiledActiveHealth, CompiledBackend, CompiledBackendRef, CompiledBackendTls,

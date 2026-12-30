@@ -82,10 +82,17 @@ impl ClientAuth {
 #[serde(deny_unknown_fields)]
 pub struct ClientCertPolicy {
     pub id: String,
-    /// One to 1,000 rows. A certificate that matches no row is refused.
+    /// One to 1,000 rows, or none when `credential_set` names the rows. A
+    /// certificate that matches no row is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mappings: Vec<CertMapping>,
+    /// A key set of kind `client_cert` that holds the rows, the consumers and
+    /// the revocations (managed mode only). Exclusive with `mappings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_set: Option<String>,
     /// Certificates that are refused even though the listener verified them
-    /// and a mapping matches. Never written when empty.
+    /// and a mapping matches. Static form only: the revocations of a key set
+    /// live in the set. Never written when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked: Vec<CertRevocation>,
     /// Says that a route may bind this policy without an `authorization`
@@ -155,8 +162,9 @@ fn is_hex64(value: &str) -> bool {
 }
 
 /// A URI as a certificate carries it: a scheme, a colon, and visible ASCII
-/// only, at most 512 bytes.
-fn is_uri(value: &str) -> bool {
+/// only, at most 512 bytes. The static form and the entries of a key set use
+/// this one grammar.
+pub fn is_san_uri(value: &str) -> bool {
     let Some((scheme, rest)) = value.split_once(':') else {
         return false;
     };
@@ -173,7 +181,7 @@ fn is_uri(value: &str) -> bool {
 }
 
 /// A lower-case DNS name without a wildcard, a trailing dot or an empty label.
-fn is_dns_name(value: &str) -> bool {
+pub fn is_san_dns_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
         && value.split('.').all(|label| {
@@ -270,7 +278,29 @@ pub(crate) fn check_policy(index: usize, policy: &ClientCertPolicy) -> Vec<Probl
             ));
         }
     };
-    count(&mut out, format!("{p}/mappings"), policy.mappings.len(), 1);
+    // Exactly one source of rows: the document's own, or a key set. With a
+    // key set the revocations are the set's, so a `revoked` list is refused.
+    match (policy.mappings.is_empty(), &policy.credential_set) {
+        (true, None) => out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "a client_cert policy takes exactly one of mappings and credential_set; neither is set",
+        )),
+        (false, Some(_)) => out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "a client_cert policy takes exactly one of mappings and credential_set; both are set",
+        )),
+        _ => {}
+    }
+    if policy.credential_set.is_some() && !policy.revoked.is_empty() {
+        out.push(problem(
+            codes::INVALID_VALUE,
+            p.clone(),
+            "revoked cannot be combined with credential_set: the revocations of a key set live in the set",
+        ));
+    }
+    count(&mut out, format!("{p}/mappings"), policy.mappings.len(), 0);
     count(&mut out, format!("{p}/revoked"), policy.revoked.len(), 0);
     let mut seen = std::collections::HashSet::new();
     for (i, row) in policy.mappings.iter().enumerate() {
@@ -293,8 +323,8 @@ pub(crate) fn check_policy(index: usize, policy: &ClientCertPolicy) -> Vec<Probl
         }
         for (name, value) in &set {
             let ok = match *name {
-                "san_uri" => is_uri(value),
-                "san_dns" => is_dns_name(value),
+                "san_uri" => is_san_uri(value),
+                "san_dns" => is_san_dns_name(value),
                 _ => is_hex64(value),
             };
             if !ok {
@@ -430,15 +460,15 @@ mod tests {
         assert!(is_hex64(&"a0".repeat(32)));
         assert!(!is_hex64(&"A0".repeat(32)));
         assert!(!is_hex64("abc"));
-        assert!(is_uri("spiffe://example.org/partner/acme"));
-        assert!(!is_uri("no-scheme"));
-        assert!(!is_uri("spiffe:"));
-        assert!(!is_uri("spiffe://a b"));
-        assert!(is_dns_name("partner.example.org"));
-        assert!(!is_dns_name("*.example.org"));
-        assert!(!is_dns_name("Partner.example.org"));
-        assert!(!is_dns_name("a..b"));
-        assert!(!is_dns_name("a.b."));
-        assert!(!is_dns_name("-a.b"));
+        assert!(is_san_uri("spiffe://example.org/partner/acme"));
+        assert!(!is_san_uri("no-scheme"));
+        assert!(!is_san_uri("spiffe:"));
+        assert!(!is_san_uri("spiffe://a b"));
+        assert!(is_san_dns_name("partner.example.org"));
+        assert!(!is_san_dns_name("*.example.org"));
+        assert!(!is_san_dns_name("Partner.example.org"));
+        assert!(!is_san_dns_name("a..b"));
+        assert!(!is_san_dns_name("a.b."));
+        assert!(!is_san_dns_name("-a.b"));
     }
 }
