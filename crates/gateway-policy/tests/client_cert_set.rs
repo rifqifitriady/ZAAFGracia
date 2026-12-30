@@ -9,7 +9,9 @@ use std::time::Instant;
 use gateway_policy::credential_set::{
     CertEntry, ConsumerRecord, Delta, Denied, FullSet, MatchKind, Nack, SetData, SetKind,
 };
-use gateway_policy::registry::{CertResolution, CredentialRegistry, Fence, KeySetHandle};
+use gateway_policy::registry::{
+    CertCheck, CertResolution, CredentialRegistry, Fence, KeySetHandle,
+};
 
 const NOW: i64 = 1_000;
 const SPKI: [u8; 32] = [7; 32];
@@ -231,6 +233,76 @@ fn a_revoked_key_hash_refuses_a_renewed_certificate_of_the_same_key() {
     let h = loaded(set);
     assert!(!h.is_cert_revoked(&[0x42; 32], &SPKI, NOW));
     assert!(h.is_cert_revoked(&SPKI, &[0x42; 32], NOW));
+}
+
+#[test]
+fn one_check_gives_the_deny_list_before_the_entries_from_one_snapshot() {
+    let uris = vec!["spiffe://acme/orders".to_string()];
+    let none: Vec<String> = Vec::new();
+    // Listed and denied: the deny list wins over the entry that matches.
+    let mut set = data();
+    set.denied.insert(Denied::cert(CERT), 4_000);
+    let h = loaded(set);
+    assert!(matches!(
+        h.check_cert(&CERT, &[0; 32], &uris, &none, NOW),
+        CertCheck::Revoked
+    ));
+    // Listed and not denied: what the entries say.
+    assert_eq!(
+        match h.check_cert(&[1; 32], &[0; 32], &uris, &none, NOW) {
+            CertCheck::Resolved(found) => matched(found).0,
+            CertCheck::Revoked => panic!("not denied"),
+        },
+        "orders"
+    );
+    // Past the `until` of the hash it no longer refuses.
+    assert!(matches!(
+        h.check_cert(&CERT, &[0; 32], &uris, &none, 4_000),
+        CertCheck::Resolved(CertResolution::Matched(_))
+    ));
+    // Not listed: unmapped.
+    assert!(matches!(
+        h.check_cert(&[1; 32], &[0; 32], &none, &none, NOW),
+        CertCheck::Resolved(CertResolution::Unmapped)
+    ));
+    // Before the first set nothing is denied and nothing is mapped.
+    let empty = KeyHolder::new();
+    assert!(matches!(
+        empty.0.check_cert(&CERT, &[0; 32], &uris, &none, NOW),
+        CertCheck::Resolved(CertResolution::Unmapped)
+    ));
+}
+
+#[test]
+fn a_shorter_time_from_the_set_does_not_shorten_what_the_node_remembers() {
+    let h = KeyHolder::new();
+    let mut set = data();
+    set.denied.insert(Denied::cert(CERT), 4_000);
+    h.0.apply_full(full(1, set), &mut ok, Instant::now())
+        .unwrap();
+    // A later set from a restored database lists the same hash with an
+    // earlier time: the node keeps refusing until the later one.
+    let mut earlier = data();
+    earlier.denied.insert(Denied::cert(CERT), 2_000);
+    let mut saved = None;
+    h.0.apply_full(
+        full(2, earlier),
+        &mut |f: &Fence| {
+            saved = Some(f.clone());
+            true
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(saved.unwrap().denied.get(&Denied::cert(CERT)), Some(&4_000));
+    assert!(h.0.is_cert_revoked(&CERT, &[0; 32], 3_000));
+    assert!(!h.0.is_cert_revoked(&CERT, &[0; 32], 4_000));
+    // A later time from the set does extend it.
+    let mut longer = data();
+    longer.denied.insert(Denied::cert(CERT), 6_000);
+    h.0.apply_full(full(3, longer), &mut ok, Instant::now())
+        .unwrap();
+    assert!(h.0.is_cert_revoked(&CERT, &[0; 32], 5_000));
 }
 
 #[test]

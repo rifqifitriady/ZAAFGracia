@@ -597,6 +597,55 @@ mod dynamic {
         );
     }
 
+    /// A certificate the listener refused is refused for its own reason, a 401,
+    /// whatever the set; the 503 is for a request with no certificate or one
+    /// that passed the handshake.
+    #[test]
+    fn a_certificate_the_listener_refused_is_a_401_beside_a_pending_or_stale_set() {
+        let t = Instant::now();
+        for stale in [false, true] {
+            let registry = CredentialRegistry::new();
+            if stale {
+                install(&registry, set_data(NOW as i64 + 600), t);
+            }
+            let set = policy_set(&registry, false);
+            let now = at(t, if stale { 500 } else { 0 });
+            for reason in [ClientCertReason::Untrusted, ClientCertReason::Malformed] {
+                let refused = decide(
+                    &set,
+                    &["mtls"],
+                    Some(&ClientCertEvidence::Refused(reason)),
+                    now,
+                )
+                .rejection
+                .expect("refused");
+                assert_eq!(refused, Rejection::ClientCert(reason), "stale={stale}");
+                assert_eq!(refused.status(), 401);
+            }
+            // One that passed the handshake and one that is absent: 503.
+            for presented in [Some(&cert(NOW + 60)), None] {
+                let refused = decide(&set, &["mtls"], presented, now)
+                    .rejection
+                    .expect("refused");
+                assert_eq!(refused.status(), 503, "stale={stale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clock_before_the_epoch_never_makes_a_certificate_valid() {
+        let registry = CredentialRegistry::new();
+        let t = Instant::now();
+        install(&registry, set_data(NOW as i64 + 600), t);
+        let set = policy_set(&registry, false);
+        let mut now = at(t, 1);
+        now.wall = UNIX_EPOCH - Duration::from_secs(5);
+        assert_eq!(
+            decide(&set, &["mtls"], Some(&cert(NOW + 60)), now).rejection,
+            Some(Rejection::ClientCert(ClientCertReason::Expired))
+        );
+    }
+
     #[test]
     fn a_stale_set_accepted_under_accept_last_known_serves_and_is_counted() {
         let registry = CredentialRegistry::new();

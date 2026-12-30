@@ -12,7 +12,7 @@ use gateway_config::{ClientCertPolicy, DEFAULT_TENANT};
 
 use crate::credential_set::HASH_BYTES;
 use crate::identity::{AuthMethod, Identity};
-use crate::registry::{Availability, CertResolution, CredentialRegistry, KeySetHandle};
+use crate::registry::{Availability, CertCheck, CertResolution, CredentialRegistry, KeySetHandle};
 
 /// Most URI and most DNS subject alternative names one certificate may carry.
 /// A certificate with more is refused when it is read (fail closed).
@@ -399,10 +399,13 @@ impl ClientCertRules {
         else {
             return Err(refused(ClientCertReason::Malformed));
         };
-        if set.is_cert_revoked(&cert, &spki, now_unix) {
-            return Err(refused(ClientCertReason::Revoked));
-        }
-        match set.resolve_cert(&spki, &info.san_uris, &info.san_dns, now_unix) {
+        // Revocation and mapping are read from one snapshot of the set.
+        let resolution = match set.check_cert(&cert, &spki, &info.san_uris, &info.san_dns, now_unix)
+        {
+            CertCheck::Revoked => return Err(refused(ClientCertReason::Revoked)),
+            CertCheck::Resolved(resolution) => resolution,
+        };
+        match resolution {
             CertResolution::Unmapped => Err(refused(ClientCertReason::Unmapped)),
             CertResolution::Ambiguous => Err(refused(ClientCertReason::Ambiguous)),
             CertResolution::Matched(found) => {

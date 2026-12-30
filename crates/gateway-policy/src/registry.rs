@@ -91,6 +91,14 @@ pub struct CertMatch {
     pub strongest: MatchKind,
 }
 
+/// The answer of [`KeySetHandle::check_cert`]: refused by the deny list, or what the
+/// entries say.
+#[derive(Debug, Clone)]
+pub enum CertCheck {
+    Revoked,
+    Resolved(CertResolution),
+}
+
 #[derive(Debug, Clone)]
 pub enum CertResolution {
     /// No unexpired entry names the certificate.
@@ -374,43 +382,7 @@ impl KeySetHandle {
         dns: &[String],
         now_unix: i64,
     ) -> CertResolution {
-        let held = self.held.load();
-        let Some(held) = held.as_ref().filter(|h| h.data.kind == SetKind::ClientCert) else {
-            return CertResolution::Unmapped;
-        };
-        let probes = std::iter::once((MatchKind::SpkiSha256, &spki_sha256[..]))
-            .chain(uris.iter().map(|u| (MatchKind::SanUri, u.as_bytes())))
-            .chain(dns.iter().map(|d| (MatchKind::SanDns, d.as_bytes())));
-        let mut consumer: Option<&Arc<str>> = None;
-        let mut strongest: Option<MatchKind> = None;
-        for (kind, value) in probes {
-            for id in held.index.ids(kind, value) {
-                let Some(entry) = held.data.certs.get(id) else {
-                    continue;
-                };
-                if entry.expires_at <= now_unix {
-                    continue;
-                }
-                match consumer {
-                    None => consumer = Some(&entry.consumer),
-                    Some(first) if *first != entry.consumer => return CertResolution::Ambiguous,
-                    Some(_) => {}
-                }
-                if strongest.is_none_or(|s| kind.rank() < s.rank()) {
-                    strongest = Some(kind);
-                }
-            }
-        }
-        match (consumer, strongest) {
-            (Some(id), Some(strongest)) => match held.data.consumers.get(id) {
-                Some(consumer) => CertResolution::Matched(CertMatch {
-                    consumer: consumer.clone(),
-                    strongest,
-                }),
-                None => CertResolution::Unmapped,
-            },
-            _ => CertResolution::Unmapped,
-        }
+        resolve_in(self.held.load().as_ref(), spki_sha256, uris, dns, now_unix)
     }
 
     /// Whether the certificate or its key is on the deny list, which is the
@@ -421,13 +393,31 @@ impl KeySetHandle {
         spki_sha256: &[u8; HASH_BYTES],
         now_unix: i64,
     ) -> bool {
+        revoked_in(
+            self.held.load().as_ref(),
+            cert_sha256,
+            spki_sha256,
+            now_unix,
+        )
+    }
+
+    /// The deny list and then the entries, both read from one snapshot of the
+    /// set, so a delta that lands between the two reads cannot give an answer
+    /// that neither generation gives.
+    pub fn check_cert(
+        &self,
+        cert_sha256: &[u8; HASH_BYTES],
+        spki_sha256: &[u8; HASH_BYTES],
+        uris: &[String],
+        dns: &[String],
+        now_unix: i64,
+    ) -> CertCheck {
         let held = self.held.load();
-        let Some(held) = held.as_ref() else {
-            return false;
-        };
-        [Denied::cert(*cert_sha256), Denied::spki(*spki_sha256)]
-            .iter()
-            .any(|hash| held.denied.get(hash).is_some_and(|until| *until > now_unix))
+        let held = held.as_ref();
+        if revoked_in(held, cert_sha256, spki_sha256, now_unix) {
+            return CertCheck::Revoked;
+        }
+        CertCheck::Resolved(resolve_in(held, spki_sha256, uris, dns, now_unix))
     }
 
     /// Nothing uses this handle and nothing in it still protects anything:
@@ -611,11 +601,19 @@ impl KeySetHandle {
         };
         next.tombstones.retain(|_, until| *until > issued_at);
         next.denied.retain(|_, until| *until > issued_at);
+        // A shorter time from the set never shortens what this node
+        // remembers: the later of the two stands.
         for (id, until) in &data.tombstones {
-            next.tombstones.insert(*id, *until);
+            next.tombstones
+                .entry(*id)
+                .and_modify(|held| *held = (*held).max(*until))
+                .or_insert(*until);
         }
         for (hash, until) in &data.denied {
-            next.denied.insert(*hash, *until);
+            next.denied
+                .entry(*hash)
+                .and_modify(|held| *held = (*held).max(*until))
+                .or_insert(*until);
         }
         let mut resurrected = 0;
         let mut still_revoked = |id: &LookupId| {
@@ -659,6 +657,65 @@ impl KeySetHandle {
         self.touch(now);
         Ok(result)
     }
+}
+
+fn resolve_in(
+    held: Option<&Arc<Held>>,
+    spki_sha256: &[u8; HASH_BYTES],
+    uris: &[String],
+    dns: &[String],
+    now_unix: i64,
+) -> CertResolution {
+    let Some(held) = held.filter(|h| h.data.kind == SetKind::ClientCert) else {
+        return CertResolution::Unmapped;
+    };
+    let probes = std::iter::once((MatchKind::SpkiSha256, &spki_sha256[..]))
+        .chain(uris.iter().map(|u| (MatchKind::SanUri, u.as_bytes())))
+        .chain(dns.iter().map(|d| (MatchKind::SanDns, d.as_bytes())));
+    let mut consumer: Option<&Arc<str>> = None;
+    let mut strongest: Option<MatchKind> = None;
+    for (kind, value) in probes {
+        for id in held.index.ids(kind, value) {
+            let Some(entry) = held.data.certs.get(id) else {
+                continue;
+            };
+            if entry.expires_at <= now_unix {
+                continue;
+            }
+            match consumer {
+                None => consumer = Some(&entry.consumer),
+                Some(first) if *first != entry.consumer => return CertResolution::Ambiguous,
+                Some(_) => {}
+            }
+            if strongest.is_none_or(|s| kind.rank() < s.rank()) {
+                strongest = Some(kind);
+            }
+        }
+    }
+    match (consumer, strongest) {
+        (Some(id), Some(strongest)) => match held.data.consumers.get(id) {
+            Some(consumer) => CertResolution::Matched(CertMatch {
+                consumer: consumer.clone(),
+                strongest,
+            }),
+            None => CertResolution::Unmapped,
+        },
+        _ => CertResolution::Unmapped,
+    }
+}
+
+fn revoked_in(
+    held: Option<&Arc<Held>>,
+    cert_sha256: &[u8; HASH_BYTES],
+    spki_sha256: &[u8; HASH_BYTES],
+    now_unix: i64,
+) -> bool {
+    let Some(held) = held else {
+        return false;
+    };
+    [Denied::cert(*cert_sha256), Denied::spki(*spki_sha256)]
+        .iter()
+        .any(|hash| held.denied.get(hash).is_some_and(|until| *until > now_unix))
 }
 
 fn entries_of(held: &Held) -> usize {

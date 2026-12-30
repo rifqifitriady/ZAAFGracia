@@ -866,10 +866,11 @@ impl Evaluation {
 }
 
 /// Whole seconds since the Unix epoch, for the expiry of a client
-/// certificate; a clock before it reads as 0.
+/// certificate; a clock before it reads as the far future, so everything
+/// reads as expired (the same as for API keys).
 fn unix_seconds(wall: SystemTime) -> i64 {
     wall.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .map_or(i64::MAX, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// True for an `Authorization` value that is empty or names a scheme other
