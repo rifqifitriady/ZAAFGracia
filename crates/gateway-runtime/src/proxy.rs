@@ -986,7 +986,8 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
             reason: "malformed",
         },
         Rejection::InactiveToken => PolicyOutcome::AuthRejected { reason: "inactive" },
-        Rejection::IntrospectionUnavailable => PolicyOutcome::AuthRejected {
+        // An endpoint that cannot answer is counted like a key set that cannot.
+        Rejection::IntrospectionUnavailable => PolicyOutcome::CredentialsUnavailable {
             reason: "unavailable",
         },
         // The miss limiter of an introspection policy: a 429 like a route limit, logged as
@@ -2470,7 +2471,6 @@ mod tests {
         for (rejection, reason) in [
             (Rejection::MalformedToken, "malformed"),
             (Rejection::InactiveToken, "inactive"),
-            (Rejection::IntrospectionUnavailable, "unavailable"),
             (
                 Rejection::IntrospectionLimited {
                     retry_after_secs: 3,
@@ -2484,6 +2484,14 @@ mod tests {
                 "{rejection:?}"
             );
         }
+        // An endpoint that cannot answer counts like a key set that cannot: the credential
+        // was not judged, so it is not an authentication failure.
+        assert_eq!(
+            policy_outcome(&Rejection::IntrospectionUnavailable),
+            PolicyOutcome::CredentialsUnavailable {
+                reason: "unavailable"
+            }
+        );
     }
 
     #[test]
