@@ -179,6 +179,7 @@ class CredentialConsumer:
                 )
                 rows = await cursor.fetchall()
             seen = set()
+            changed: list[tuple[UUID, str, int]] = []
             for row in rows:
                 key = (row["set_id"], row["id"])
                 seen.add(key)
@@ -190,12 +191,28 @@ class CredentialConsumer:
                 self.heads[key] = new
                 if old is None or (old.epoch, old.generation) != (new.epoch, new.generation):
                     self._poke_set(row["set_id"], row["id"])
+                    changed.append((row["set_id"], row["id"], new.generation))
             for key in [k for k in self.heads if k not in seen]:
                 del self.heads[key]
                 self._moved.pop(key, None)
             for key in [k for k in self._states if k not in self.heads]:
                 del self._states[key]
                 self._locks.pop(key, None)
+            await self._prune(changed)
+
+    async def _prune(self, changed: list[tuple[UUID, str, int]]) -> None:
+        """The periodic pruning of the changelog (spec 10.2): a key set whose generation moved keeps its last
+        `store.CHANGE_WINDOW` generations of changes. A delta reaches back at most `WINDOW_GENERATIONS` (500), so
+        what goes is never needed. A failure is logged and retried with the key set's next change."""
+        due = [(set_id, key_set, generation) for set_id, key_set, generation in changed if generation > store.CHANGE_WINDOW + 1]
+        if not due:
+            return
+        try:
+            async with self.db.connection() as conn, conn.transaction():
+                for set_id, key_set, generation in due:
+                    await store.prune_changes(conn, set_id, key_set, generation)
+        except psycopg.Error as error:
+            log("credential_prune_failed", level="warn", reason=type(error).__name__)
 
     def _poke_set(self, set_id: UUID, key_set: str) -> None:
         for session in list(self.sessions.by_node.values()):

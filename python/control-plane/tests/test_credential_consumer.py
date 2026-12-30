@@ -217,6 +217,37 @@ def test_a_revocation_reaches_a_current_node_as_one_delta_after_the_spacing(data
     run(database, scenario)
 
 
+def test_the_periodic_read_prunes_the_changelog_to_its_window(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec 10.2: the changelog keeps the last `CHANGE_WINDOW` generations of a key set; a periodic job prunes the rest."""
+    monkeypatch.setattr(store, "CHANGE_WINDOW", 3)
+    set_id = UUID(insert_set(database, "prune"))
+    register_node(database, "edge-1", str(set_id))
+
+    async def touch() -> None:
+        conn = await connect(database)
+        try:
+            async with conn.transaction():
+                await conn.execute("SELECT 1 FROM key_sets WHERE set_id = %s AND id = %s FOR UPDATE", (set_id, KEY_SET))
+                await store.commit_change(conn, set_id, KEY_SET, [("upsert_consumer", "c0")])
+        finally:
+            await conn.close()
+
+    async def scenario(w: World) -> None:
+        await seed(database, set_id)
+        w.session("edge-1", set_id)
+        await w.consumer.refresh()
+        assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [2], "nothing past the window yet"
+        for _ in range(6):
+            await touch()
+        await w.consumer.refresh()
+        assert generation_of(database, set_id) == 8
+        assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [6, 7, 8]
+        await w.consumer.refresh()  # an unchanged head prunes nothing more
+        assert [g for (g,) in rows(database, "SELECT DISTINCT generation FROM credential_changes ORDER BY 1")] == [6, 7, 8]
+
+    run(database, scenario)
+
+
 def test_a_key_set_of_another_deployment_set_or_one_not_declared_is_never_sent(database: str) -> None:
     mine, other = UUID(insert_set(database, "mine")), UUID(insert_set(database, "other"))
 
