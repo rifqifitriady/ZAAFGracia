@@ -147,6 +147,11 @@ struct Inner {
     upstream_ejections: BTreeMap<(String, &'static str), u64>,
     upstream_probes: BTreeMap<(String, &'static str), u64>,
     probe_duration: BTreeMap<String, Histogram>,
+    /// Introspection requests by policy id and a closed outcome, the duration
+    /// of the endpoint calls, and the last seen cache size.
+    introspection_requests: BTreeMap<(String, &'static str), u64>,
+    introspection_duration: BTreeMap<String, Histogram>,
+    introspection_entries: BTreeMap<String, u64>,
     health_backends: HealthBackends,
 }
 
@@ -209,6 +214,9 @@ const BUILT_IN: &[&str] = &[
     "cache_not_stored_total",
     "cache_lock_waits_total",
     "cache_lock_wait_seconds",
+    "introspection_requests_total",
+    "introspection_duration_seconds",
+    "introspection_cache_entries",
 ];
 
 /// Values read at scrape time. A separate lock: they are copied (cheap
@@ -665,6 +673,81 @@ impl Metrics {
         }
     }
 
+    /// One request asked an `introspection` policy about its token.
+    /// `outcome` is a closed set; `call` (the endpoint call, for requests that
+    /// made one) feeds the duration histogram; `cache_entries` is the policy's
+    /// cache size after the request. Policy ids are bounded by the
+    /// configuration; `retain_policies` drops the series of a removed policy.
+    pub fn introspection(
+        &self,
+        policy: &str,
+        outcome: &'static str,
+        call: Option<Duration>,
+        cache_entries: u64,
+    ) {
+        let policy = policy.to_string();
+        let mut inner = self.lock();
+        let Inner {
+            series,
+            introspection_requests,
+            introspection_duration,
+            introspection_entries,
+            ..
+        } = &mut *inner;
+        if let Some(count) = slot(
+            introspection_requests,
+            (policy.clone(), outcome),
+            || (OTHER.to_string(), outcome),
+            series,
+            || 0,
+        ) {
+            *count += 1;
+        }
+        if let Some(call) = call
+            && let Some(h) = slot(
+                introspection_duration,
+                policy.clone(),
+                || OTHER.to_string(),
+                series,
+                || Histogram::new(&DURATION_BUCKETS),
+            )
+        {
+            h.observe(call);
+        }
+        if let Some(entries) = slot(
+            introspection_entries,
+            policy,
+            || OTHER.to_string(),
+            series,
+            || 0,
+        ) {
+            *entries = cache_entries;
+        }
+    }
+
+    /// Drops the introspection series of every policy `keep` rejects (`_other`
+    /// is always kept). Called when a configuration is published.
+    pub fn retain_policies(&self, keep: &dyn Fn(&str) -> bool) {
+        let mut inner = self.lock();
+        let count = |inner: &Inner| {
+            inner.introspection_requests.len()
+                + inner.introspection_duration.len()
+                + inner.introspection_entries.len()
+        };
+        let before = count(&inner);
+        inner
+            .introspection_requests
+            .retain(|(p, _), _| p == OTHER || keep(p));
+        inner
+            .introspection_duration
+            .retain(|p, _| p == OTHER || keep(p));
+        inner
+            .introspection_entries
+            .retain(|p, _| p == OTHER || keep(p));
+        let after = count(&inner);
+        inner.series -= before - after;
+    }
+
     /// Drops every `upstream_response_seconds`, `upstream_responses_total`,
     /// `upstream_retries_total`, `upstream_ejections_total`,
     /// `upstream_probes_total` and `upstream_probe_duration_seconds` series
@@ -964,6 +1047,41 @@ impl Metrics {
             "backend",
             &inner.probe_duration,
         );
+        labelled_counters(
+            &mut out,
+            "introspection_requests_total",
+            "Requests that asked an introspection policy about their token, by policy and outcome. hit: answered from the cache; active, inactive: the endpoint's answer; unreadable: an active answer whose identity cannot be read, refused like an inactive token; unavailable: the endpoint was unreachable, too slow or did not give an answer, counted like an unavailable key set; overloaded: max_in_flight calls were running; rate_limited: the miss limit of the client; malformed, missing: no call was made; coalesced: shared the answer of a call in progress.",
+            &inner
+                .introspection_requests
+                .iter()
+                .map(|((p, outcome), v)| {
+                    (
+                        format!("policy=\"{}\",outcome=\"{outcome}\"", label_value(p)),
+                        *v,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        histograms(
+            &mut out,
+            "introspection_duration_seconds",
+            "Duration of each call to an introspection endpoint, by policy; a call cut at its deadline is observed at the deadline.",
+            "policy",
+            &inner.introspection_duration,
+        );
+        header(
+            &mut out,
+            "introspection_cache_entries",
+            "Entries in the answer cache of an introspection policy as of its last request, by policy.",
+            "gauge",
+        );
+        for (policy, entries) in &inner.introspection_entries {
+            let _ = writeln!(
+                out,
+                "{PREFIX}introspection_cache_entries{{policy=\"{}\"}} {entries}",
+                label_value(policy)
+            );
+        }
         header(
             &mut out,
             "overload_rejections_total",
@@ -2045,6 +2163,70 @@ mod tests {
                  max={max:?}; 4x50k observes took {wall:?}"
             );
         }
+    }
+
+    #[test]
+    fn introspection_series_carry_the_policy_and_a_closed_outcome_and_never_a_token() {
+        let m = Metrics::new("t");
+        m.introspection("idp", "active", Some(Duration::from_millis(20)), 1);
+        m.introspection("idp", "hit", None, 1);
+        m.introspection("idp", "hit", None, 1);
+        m.introspection("idp", "unavailable", Some(Duration::from_secs(2)), 1);
+        let text = m.render();
+        for line in [
+            "# TYPE gatewayd_introspection_requests_total counter",
+            "gatewayd_introspection_requests_total{policy=\"idp\",outcome=\"active\"} 1",
+            "gatewayd_introspection_requests_total{policy=\"idp\",outcome=\"hit\"} 2",
+            "gatewayd_introspection_requests_total{policy=\"idp\",outcome=\"unavailable\"} 1",
+            "# TYPE gatewayd_introspection_duration_seconds histogram",
+            "gatewayd_introspection_duration_seconds_count{policy=\"idp\"} 2",
+            "# TYPE gatewayd_introspection_cache_entries gauge",
+            "gatewayd_introspection_cache_entries{policy=\"idp\"} 1",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_introspection_outcomes_are_described_the_way_requests_are_refused() {
+        let m = Metrics::new("t");
+        m.introspection("idp", "unreadable", Some(Duration::from_millis(5)), 0);
+        let text = m.render();
+        let help = text
+            .lines()
+            .find(|l| l.starts_with("# HELP gatewayd_introspection_requests_total"))
+            .expect("the help line");
+        // An endpoint that cannot be reached is counted like a key set that cannot
+        // (`unavailable`); an answer whose identity cannot be read is refused like an
+        // inactive token (`unreadable` here, `rejected` in `gatewayd_auth_total`).
+        for outcome in [
+            "hit",
+            "active",
+            "inactive",
+            "unreadable",
+            "unavailable",
+            "overloaded",
+            "rate_limited",
+            "malformed",
+            "missing",
+            "coalesced",
+        ] {
+            assert!(help.contains(outcome), "{outcome} in {help}");
+        }
+        assert!(help.contains("unreachable"), "{help}");
+    }
+
+    #[test]
+    fn a_removed_introspection_policy_loses_its_series_and_frees_its_budget() {
+        let m = Metrics::new("t");
+        m.introspection("old", "hit", Some(Duration::from_millis(1)), 3);
+        m.introspection("new", "hit", None, 1);
+        m.retain_policies(&|p| p == "new");
+        let text = m.render();
+        assert!(!text.contains("policy=\"old\""), "{text}");
+        assert!(text.contains("policy=\"new\""));
+        // The built-in names are reserved: an extension cannot register them.
+        assert!(!m.register_gauge("introspection_cache_entries", "Clash.", || 1.0));
     }
 
     #[test]
