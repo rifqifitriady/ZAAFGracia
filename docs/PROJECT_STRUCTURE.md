@@ -16,6 +16,7 @@ api-gateway-mvp/
 │   └── web-console/README.md  # konsep tersedia, source frontend belum dibuat
 ├── crates/
 │   ├── gateway-config/{Cargo.toml,src/,tests/,README.md}
+│   ├── gateway-schema/{Cargo.toml,src/,tests/,README.md}  # E5a: subset JSON Schema, checker dan validator terbatas; belum dipakai crate lain
 │   ├── gateway-distribution/{Cargo.toml,src/,tests/}  # C2 managed client
 │   ├── gateway-runtime/{Cargo.toml,src/lib.rs,README.md}
 │   ├── gateway-policy/{Cargo.toml,src/lib.rs,README.md}
@@ -49,8 +50,8 @@ api-gateway-mvp/
 ├── tests/performance/plugin_profile.py  # C4d: profil latensi plugin Python, skenario A sampai E (spec C4 §16); dijalankan manual di VM lab
 ├── deploy/tests/{install-managed-dryrun.sh,plugin-smoke.sh,plugin-managed-smoke.sh,units-hardening.sh}  # plugin-smoke.sh: uji host Linux untuk plugin server (C4c); plugin-managed-smoke.sh: node managed dengan plugin server (C4d); units-hardening.sh: memeriksa baris hardening (LimitCORE=0 dan sandbox dasar) pada unit systemd (E2a)
 ├── docs/evidence/python-plugin-c4d/  # C4d: catatan bukti; run Linux CI pertama sudah tercatat, hasil profil per arsitektur dari VM lab belum
-├── tools/{check_blueprint.py,proto-gen/}
-├── scripts/check-tls-backend.sh
+├── tools/{check_blueprint.py,proto-gen/,schema-oracle/}  # schema-oracle: E5a, crate uji dengan workspace dan Cargo.lock sendiri (pustaka JSON Schema acuan), di luar workspace gateway
+├── scripts/{check-tls-backend.sh,check-schema-limits.sh}  # check-schema-limits.sh: cek mutasi manual untuk setiap batas dan aturan gateway-schema (bukan bagian CI)
 ├── artifacts/README.md
 └── docs/
     ├── README.md
@@ -82,6 +83,7 @@ Semua path berikut relatif terhadap root project. Path ini adalah peta target ke
 | Workspace | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | Exact dependency dan toolchain; tidak menambah semua feature TLS |
 | Binary | `apps/gatewayd/Cargo.toml`, `apps/gatewayd/src/{main,cli,lifecycle,admin}.rs` | Wiring dan proses; algoritma routing tidak berada di CLI |
 | Config | `crates/gateway-config/Cargo.toml`, `crates/gateway-config/src/{lib,model,error,parse,structure,compile,route,path,request,cidr,cors,filters,duplicate,protected,secret,python_plugin,response_cache}.rs` | Native config → compiled/runtime model; bebas Pingora/Lua |
+| Schema | `crates/gateway-schema/Cargo.toml`, `crates/gateway-schema/src/{lib,limits,keyword,problem,text,pointer,pattern,totals,compile,validate}.rs`, `crates/gateway-schema/tests/`, `scripts/check-schema-limits.sh`, `tools/schema-oracle/` | E5a: pemeriksa subset "ZAAF request schema subset v1" (ADR-023) dan validator terbatas (kedalaman, anggaran langkah, tenggat); murni, tanpa I/O, hanya bergantung pada `serde_json` dan `regex`; `pattern` mengikuti ECMA 262 dengan flag `u` untuk subset yang diterima; pustaka referensi `jsonschema` hanya ada di `tools/schema-oracle`, di luar workspace; dipakai nanti oleh `gateway-config` (E5b1), `gateway-runtime` (E5b2) dan `apps/gatewayd` (E5c) |
 | Policy | `crates/gateway-policy/Cargo.toml`, `crates/gateway-policy/src/{lib,identity,jwt,jwks,rate_limit,decision}.rs` | Native policy dan state; JWT fetcher terpisah dari pure evaluation |
 | Runtime | `crates/gateway-runtime/Cargo.toml`, `crates/gateway-runtime/src/{lib,proxy,context,snapshot,upstream,tls,distribution,plugin_step,python_set,python_plugin}.rs`, `crates/gateway-runtime/src/python_plugin/{circuit,client,describe,error,gate,output,request,socket}.rs`, `crates/gateway-runtime/src/cache/{admin,admission,eligibility,hooks,key,route,store}.rs` | Adapter Pingora, resource registry dan bounded I/O; cache respons lokal (E4a): kunci, kelayakan request, admisi respons, store ber-batas, hook Pingora |
 | Distribution | `crates/gateway-distribution/src/{bootstrap,identity,connector,client,envelope,fence,backoff,status}.rs`, `apps/gatewayd/src/managed.rs` | C2: managed node; tonic over the OpenSSL connector, no Pingora; applies snapshots through the `Apply` trait |
