@@ -478,6 +478,8 @@ impl PolicySet {
             authenticators += 1;
             // Only a policy that reads a key set can be unavailable: any
             // other authenticator of the route has an answer of its own.
+            // One that reads a usable set and was shown nothing has one too
+            // (the `Absent` arm below).
             other_authenticator |= !prepared.state.reads_key_set();
             challenge_bound |= method != AuthMethod::ClientCert;
             let this = Attempt {
@@ -486,6 +488,7 @@ impl PolicySet {
             };
             match found {
                 Presented::Absent => {
+                    other_authenticator = true;
                     attempt.get_or_insert(this);
                 }
                 Presented::AbsentUnavailable(rejection) => {
@@ -506,8 +509,9 @@ impl PolicySet {
             }
         }
         if authenticators > 0 && identity.is_none() {
-            // A route that binds only key policies and holds no usable key
-            // set answers that, not a challenge for a key nobody can check.
+            // A route where no bound authenticator holds a usable key set
+            // answers that, not a challenge for a credential nobody can
+            // check. One usable authenticator is enough for the 401.
             if let Some(rejection) = unavailable.filter(|_| !other_authenticator) {
                 return Evaluation::refused(None, attempt, rejection);
             }
