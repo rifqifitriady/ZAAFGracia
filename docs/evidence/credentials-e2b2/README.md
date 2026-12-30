@@ -23,6 +23,19 @@ Features and capabilities come first in this slice. No load test, benchmark, fan
 | Dependency baseline | `grep -c '^name = "\(hmac\|secrecy\)"' Cargo.lock`, and `git diff main -- Cargo.lock` | no `hmac` or `secrecy` crate in `Cargo.lock`; the slice adds no crate (the keyed digest uses OpenSSL, as the node already does for JWT); `Cargo.lock` gains three dependency edges between crates it already holds: `gateway-distribution` on `gateway-policy`, and `gateway-policy` on `arc-swap` and on `zeroize`; `subtle` stays transitive only |
 | Redaction | `tests/integration/test_credential_redaction.py` | the secret half of a key, its raw bytes and their hex, list and base64 spellings are found in no log, status, metrics, cache file, API answer or database row; the search finds them when they are planted |
 
+The table above describes the slice before it was merged with main. After the merge with main and the final review fixes, on the same host and from the committed tree:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean, exit 0 |
+| `cargo test --workspace --locked` | 76 test binaries, 1803 passed, 0 failed, 72 ignored |
+| Control-plane tests (PostgreSQL 17) | 1252 passed, 1 skipped, 2 failed (the same two `tests/test_core_missing.py` tests as above) |
+| Distributor core tests | 73 passed, 1 failed (the independence test, as above) |
+| Kubernetes controller tests | 509 passed |
+| `test_client_cert.py`, `test_authorization.py`, `test_identity_headers.py` (release `gatewayd`) | 54 passed |
+| `test_api_key.py`, `test_credential_redaction.py` (release `gatewayd`) | 13 passed |
+| Console (after the merge; the final fixes change no console file) | 155 test files and 2492 tests passed; types, lint and both generator checks clean |
+
 ## Names added by this slice
 
 Capabilities `credential_sets` and `api_key` (managed only; after the merge with main a standalone node lists 24 names and a managed node 28, with `secret_bundle`, `kubernetes_source`, `credential_sets` and `api_key`); policy kind `api_key`; `spec.credential_sets[]`; problem codes unchanged (`UNKNOWN_REFERENCE`, `DUPLICATE_ID`, `INVALID_VALUE`, `CONFLICTING_POLICIES`, `MISSING_DEPENDENCY`); start-up warnings `CREDENTIAL_STALE_ACCEPT` and `CREDENTIALS_NOT_PERSISTED`; events `credential_set_stale` and `credential_set_recovered`; NACK code `CREDENTIALS_PENDING` (temporary); NACK codes `CREDENTIAL_BASE_MISMATCH`, `CREDENTIAL_SET_INVALID`, `CREDENTIAL_SET_TOO_LARGE`, `GENERATION_CONFLICT`, `EPOCH_STALE`, `NOT_READY`; metric `gatewayd_auth_total`; the credential set families of `/metrics` and the `credentials` list of `/v1/status`; cache file `credentials.v1`; migration `0005_credentials.sql`; held reason `credentials_pending`; API error `credential_set_full`, `key_set_in_use`, `credential_set_unknown`.
