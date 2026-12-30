@@ -115,7 +115,8 @@ class DistributorCore:
     one registry. `immediate_heartbeat` sends the first `Heartbeat` as soon as a stream is accepted
     instead of after `sessions.HEARTBEAT_SECONDS` (meant for the Kubernetes controller, K1 spec §11.1).
     `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
-    `listen_unavailable`)."""
+    `listen_unavailable`). `on_refused` is called with the code of every stream refused before it opened
+    (the code the `stream_refused` log line carries), for a host that counts them; it must not raise."""
 
     def __init__(
         self,
@@ -129,6 +130,7 @@ class DistributorCore:
         sessions: SessionRegistry | None = None,
         immediate_heartbeat: bool = False,
         ready_reasons: Callable[[], Awaitable[list[str]]] | None = None,
+        on_refused: Callable[[str], None] | None = None,
     ) -> None:
         self.config = listen
         self.source = source
@@ -139,6 +141,7 @@ class DistributorCore:
         self.sessions = sessions if sessions is not None else SessionRegistry()
         self.immediate_heartbeat = immediate_heartbeat
         self._ready_reasons = ready_reasons
+        self.on_refused = on_refused
         self.port: int | None = None
         self.health_port: int | None = None
         self.stopping = False
@@ -211,7 +214,7 @@ class DistributorCore:
                 session.close(grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
 
 
-async def _refuse(context: grpc.aio.ServicerContext, code: grpc.StatusCode, details: str, peer: PeerIdentity | None) -> None:
+async def _refuse(d: DistributorCore, context: grpc.aio.ServicerContext, code: grpc.StatusCode, details: str, peer: PeerIdentity | None) -> None:
     log(
         "stream_refused",
         level="warn",
@@ -220,6 +223,8 @@ async def _refuse(context: grpc.aio.ServicerContext, code: grpc.StatusCode, deta
         serial=peer.serial if peer else None,
         peer=context.peer(),
     )
+    if d.on_refused is not None:
+        d.on_refused(details)
     await context.abort(code, details)
 
 
@@ -237,34 +242,34 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
     try:
         peer = peer_identity(context.auth_context())
     except IdentityInvalid:
-        return await _refuse(context, grpc.StatusCode.UNAUTHENTICATED, "identity_invalid", None)
+        return await _refuse(d, context, grpc.StatusCode.UNAUTHENTICATED, "identity_invalid", None)
     # The gate comes before the registry: a standby or a source that is not current answers every node
     # the same way, whatever its registry knows (K1 spec §11.3).
     if not d.gate.serving():
-        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "not_leader", peer)
+        return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, "not_leader", peer)
     if not d.gate.healthy():
-        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "source_unhealthy", peer)
+        return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, "source_unhealthy", peer)
     try:
         set_id = await d.registry.registered_set(peer.node_id)
     except SourceError as error:  # e.g. database_unavailable or database_timeout; the node backs off
-        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
+        return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
     if set_id is None:
-        return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
+        return await _refuse(d, context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
     messages = aiter(request_iterator)
     try:
         first = await asyncio.wait_for(_next(messages), sessions.HELLO_TIMEOUT_SECONDS)
     except TimeoutError:
-        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_timeout", peer)
+        return await _refuse(d, context, grpc.StatusCode.INVALID_ARGUMENT, "hello_timeout", peer)
     except StopAsyncIteration:
-        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
+        return await _refuse(d, context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
     if not first.HasField("hello"):
-        return await _refuse(context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
+        return await _refuse(d, context, grpc.StatusCode.INVALID_ARGUMENT, "hello_required", peer)
     if first.hello.node_id != peer.node_id:
-        return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_id_mismatch", peer)
+        return await _refuse(d, context, grpc.StatusCode.PERMISSION_DENIED, "node_id_mismatch", peer)
     if d.stopping:
-        return await _refuse(context, grpc.StatusCode.UNAVAILABLE, "shutting_down", peer)
+        return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, "shutting_down", peer)
     if _live_others(d, peer.node_id) >= sessions.MAX_STREAMS:
-        return await _refuse(context, grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams", peer)
+        return await _refuse(d, context, grpc.StatusCode.RESOURCE_EXHAUSTED, "too_many_streams", peer)
     # No await between the checks above and `add`: the stream count and the registry stay consistent.
     handler = asyncio.current_task()
     session = Session(peer.node_id, set_id, peer, first.hello, context.peer(), task=handler)
@@ -279,9 +284,9 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
         try:
             registered = await d.status.accepted(session)
         except SourceError as error:  # e.g. database_unavailable or database_timeout; the node backs off
-            return await _refuse(context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
+            return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, error.code, peer)
         if not registered:
-            return await _refuse(context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
+            return await _refuse(d, context, grpc.StatusCode.PERMISSION_DENIED, "node_not_registered", peer)
         opened = True
         log("stream_opened", node_id=peer.node_id, set_id=set_id, serial=peer.serial, peer=context.peer())
         await context.send_initial_metadata(())

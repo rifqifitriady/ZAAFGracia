@@ -57,6 +57,29 @@ def test_a_standby_and_an_unhealthy_source_answer_a_node_their_registry_does_not
     run(scenario)
 
 
+def test_the_host_is_told_the_code_of_every_refused_stream_and_of_no_stream_that_opened() -> None:
+    async def scenario() -> None:
+        refused: list[str] = []
+        gate = ToggleGate(serving=False)
+        core, _, registry, _ = make_core(gate=gate, on_refused=refused.append)
+        registry.nodes["edge-1"] = SET_A
+        assert await Node(core, "edge-1").ended() == (UNAVAILABLE, "not_leader")
+        gate.set(serving=True, healthy=False)
+        assert await Node(core, "edge-1").ended() == (UNAVAILABLE, "source_unhealthy")
+        gate.set(healthy=True)
+        assert await Node(core, "edge-9").ended() == (grpc.StatusCode.PERMISSION_DENIED, "node_not_registered")
+        mismatch = Node(core, "edge-1")
+        mismatch.send(hello("edge-2"))
+        assert await mismatch.ended() == (grpc.StatusCode.PERMISSION_DENIED, "node_id_mismatch")
+        opened = Node(core, "edge-1")
+        opened.send(hello("edge-1"))
+        await eventually(lambda: "edge-1" in core.sessions.by_node)
+        await opened.close()  # a stream that ends after it opened is not a refusal
+        assert refused == ["not_leader", "source_unhealthy", "node_not_registered", "node_id_mismatch"]
+
+    run(scenario)
+
+
 def test_the_gate_is_read_at_every_heartbeat_tick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sessions, "HEARTBEAT_SECONDS", 0.1)
 
