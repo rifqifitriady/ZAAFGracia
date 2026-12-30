@@ -4,9 +4,10 @@ import asyncio
 import json
 
 import pytest
+from gateway_distributor.codes import TEMPORARY_NACK_CODES
 
 from gateway_controller import health
-from gateway_controller.metrics import MAX_SERIES, ControllerMetrics, Registry
+from gateway_controller.metrics import APPLY_CODES, MAX_SERIES, ControllerMetrics, Registry
 
 
 def test_counter_gauge_and_histogram_render_as_prometheus_text() -> None:
@@ -170,6 +171,13 @@ def test_the_reason_list_is_closed() -> None:
     for reason in ("class_claimed", "ledger_unavailable", "validator_unavailable"):
         assert reason in health.REASONS
     assert len(set(health.REASONS)) == len(health.REASONS)
+
+
+def test_every_temporary_nack_code_has_its_own_apply_result_label() -> None:
+    assert set(TEMPORARY_NACK_CODES) <= set(APPLY_CODES)
+    metrics = ControllerMetrics("0.1.0")
+    metrics.apply_results.inc(status="nack", code="CREDENTIALS_PENDING")
+    assert 'gateway_controller_apply_results_total{status="nack",code="CREDENTIALS_PENDING"} 1' in metrics.render()
 
 
 def test_the_controller_families_exist_and_200_sets_stay_under_the_series_cap() -> None:
