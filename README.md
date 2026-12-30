@@ -340,9 +340,11 @@ Web console: see [apps/web-console/README.md](apps/web-console/README.md) (`pnpm
 | `crates/gateway-lua/` | Lua plugin bundles, sandbox and bounded executor (no Pingora) |
 | `crates/gateway-policy/` | JWT (RS256) validation, JWKS parsing and freshness, identity extraction, authorization rules, per-node token buckets (no Pingora, no I/O) |
 | `crates/gateway-runtime/` | Snapshots, capability gate, Pingora request path, deadline |
+| `crates/gateway-schema/` | Request schema subset (E5a): bounded JSON Schema checker and validator, not used by the gateway yet (no I/O, no Pingora) |
 | `crates/gateway-telemetry/` | Metrics registry and `/metrics` endpoint, access-log line and redaction (no Pingora) |
 | `tools/proto-gen/` | Regenerates the checked-in Rust code for `contracts/proto` (not shipped) |
-| `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`) |
+| `tools/schema-oracle/` | Compares `gateway-schema` with a reference JSON Schema library; its own workspace and `Cargo.lock`, not part of the gateway build (not shipped) |
+| `scripts/` | `check-tls-backend.sh` (one TLS backend for `gatewayd`), `check-schema-limits.sh` (manual mutation check of the `gateway-schema` limits and rules) |
 | `tests/performance/` | NFR-02/03 baseline load script and the Python plugin latency profile (neither runs in CI) |
 | `tests/integration/` | End-to-end tests against the release binary |
 | `deploy/` | VM install scripts, systemd unit, container recipe, packaging and install tests |
