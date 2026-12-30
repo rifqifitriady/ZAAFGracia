@@ -211,8 +211,11 @@ def test_a_registered_certificate_is_admitted_with_its_consumer(
     # A route that binds no policy serves a caller with no certificate at all.
     assert get(port, pki, None, "/open/page").status_code == 200
     assert 'method="client_cert",outcome="ok"' in node.metrics()
-    line = [x for x in access_lines(node) if x.get("status") == 200 and x.get("auth_method") == "client_cert"][-1]
-    assert line["consumer_id"] == "client_cert:acme"
+    request_id = response.headers["x-request-id"]
+    line = wait_for(
+        lambda: next((entry for entry in access_lines(node) if entry.get("request_id") == request_id), None), 10, "the access-log line of the admitted request"
+    )
+    assert (line["status"], line["auth_method"], line["consumer_id"]) == (200, "client_cert", "client_cert:acme")
 
 
 def test_an_unregistered_certificate_is_401_unmapped(
@@ -359,7 +362,9 @@ def test_a_node_restarted_with_the_control_plane_down_answers_503_credentials_un
     nobody = get(port, pki)
     assert nobody.status_code == 503 and nobody.json()["code"] == "credentials_unavailable", "a route that needs the set cannot say who is unknown"
     assert get(port, pki, None, "/open/page").status_code == 200, "a route that binds no key set still serves"
-    stored = (node.cache_dir / "credentials.v1").read_text() if (node.cache_dir / "credentials.v1").exists() else ""
+    fence_file = node.cache_dir / "credentials.v1"
+    assert fence_file.exists(), "the fence of the key set was never written"
+    stored = fence_file.read_text()
     assert "spiffe://" not in stored and "orders" not in stored, "an entry of the key set reached the disk"
 
     cp.start_distributor()
@@ -381,7 +386,8 @@ def test_a_revoked_fingerprint_is_written_to_the_fence_and_stays_refused_after_a
     wait_for(lambda: code(port, pki, revoked) == 401, BOUND_SECONDS, "the revoked fingerprint to be refused")
     wait_for(lambda: converged(cp, certs.set_id), BOUND_SECONDS, "the node's answer for the key set")
 
-    fence = (node.cache_dir / "credentials.v1").read_text()
+    fence_file = node.cache_dir / "credentials.v1"
+    fence = fence_file.read_text()
     assert f"cert:{revoked.cert_sha256}" in fence, "the revoked fingerprint is not in the fence"
     assert "spiffe://" not in fence and kept.cert_sha256 not in fence
 
@@ -389,6 +395,9 @@ def test_a_revoked_fingerprint_is_written_to_the_fence_and_stays_refused_after_a
     node.restart()
     wait_for(lambda: code(port, pki, kept) == 503, 30, "the restarted node to serve from its cache")
     assert get(port, pki, revoked).json()["code"] == "credentials_unavailable", "with no set the node cannot tell, so it refuses with 503"
+    # The restart kept the file. That the node reads the fence back and refuses the hash with the control plane's set
+    # no longer listing it is the Rust test of the fence round trip; here the control plane resends the revocation.
+    assert f"cert:{revoked.cert_sha256}" in fence_file.read_text(), "the restart dropped the revoked fingerprint from the fence"
     cp.start_distributor()
     cp.start_api()
     wait_for(lambda: code(port, pki, kept) == 200, 60, "the node to receive its set once the control plane is back")
