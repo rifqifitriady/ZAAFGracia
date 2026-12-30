@@ -1956,7 +1956,8 @@
           ]
         },
         "policy_ids": [
-          "internal-only-ip"
+          "internal-only-ip",
+          "internal-idp"
         ],
         "plugin_ids": []
       },
@@ -2176,6 +2177,7 @@
           ]
         },
         "policy_ids": [
+          "legacy-idp",
           "per-ip-api"
         ],
         "plugin_ids": [],
@@ -2395,6 +2397,34 @@
         "credential_set": "partner-keys",
         "allow_any_authenticated": true,
         "forward_credential": true,
+        "identity": {
+          "forward": true
+        }
+      },
+      {
+        "id": "legacy-idp",
+        "kind": "introspection",
+        "endpoint": "https://idp.example.org/oauth2/introspect",
+        "issuer": "https://idp.example.org",
+        "audience": "legacy-api",
+        "client_auth": {
+          "type": "client_secret_basic",
+          "client_id": "legacy-gateway",
+          "client_secret_ref": "legacy-idp-client-credential"
+        },
+        "allow_any_authenticated": true
+      },
+      {
+        "id": "internal-idp",
+        "kind": "introspection",
+        "endpoint": "https://idp.example.org/internal/introspect",
+        "issuer": "https://idp.example.org/internal",
+        "audience": "notifications",
+        "client_auth": {
+          "type": "bearer",
+          "token_ref": "internal-idp-token"
+        },
+        "allow_any_authenticated": true,
         "identity": {
           "forward": true
         }

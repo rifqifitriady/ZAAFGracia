@@ -80,11 +80,11 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.queryByRole('heading', { name: 'spare-svc' })).toBeNull();
   });
 
-  it('shows 35 policies grouped by kind, each kind with its own tab', async () => {
+  it('shows 37 policies grouped by kind, each kind with its own tab', async () => {
     const { user } = renderDemo('/policies');
-    expect(await screen.findByRole('radio', { name: /^All 35/ })).toBeChecked();
+    expect(await screen.findByRole('radio', { name: /^All 37/ })).toBeChecked();
     const titles = () => screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
-    expect(titles()).toHaveLength(35);
+    expect(titles()).toHaveLength(37);
     for (const [name, count] of [['Rate limit', 9], ['JWT', 7], ['IP access', 7], ['CORS', 4]] as const) {
       await user.click(screen.getByRole('radio', { name: new RegExp(`^${name} ${count}`) }));
       expect(titles()).toHaveLength(count);
@@ -115,6 +115,13 @@ describe('the pages of example mode over the demonstration configuration', () =>
     expect(screen.getAllByText(strings.policies.clientCertNote)).toHaveLength(2);
     expect(facts('payments-mtls')).toContain(`${strings.policies.certMappings}2 entries`);
     expect(facts('payments-mtls')).toContain(`${strings.policies.certRevoked}1 entry`);
+    // A token introspection policy is listed with its issuer, audience and endpoint and cannot be edited here either.
+    await user.click(screen.getByRole('radio', { name: /^Introspection 2/ }));
+    expect(titles()).toEqual(['legacy-idp', 'internal-idp']);
+    expect(screen.queryByRole('link', { name: /^Edit legacy-idp/ })).toBeNull();
+    expect(screen.getAllByText(strings.policies.introspectionNote)).toHaveLength(2);
+    expect(facts('legacy-idp')).toContain(`${strings.policies.introspectionEndpoint}https://idp.example.org/oauth2/introspect`);
+    expect(facts('internal-idp')).toContain(`${strings.policies.audience}notifications`);
   });
 
   it('lists all 21 listeners, with TLS, client IP and HTTP/2 shown per listener', async () => {

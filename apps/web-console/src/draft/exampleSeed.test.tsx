@@ -56,7 +56,7 @@ describe('the draft example mode starts from', () => {
     expect((await screen.findAllByText('No structural issues')).length).toBeGreaterThan(0);
     const main = screen.getByRole('main');
     const count = (label: string) => within(main).getByText(label).nextElementSibling?.textContent;
-    expect([count('Listeners'), count('Routes'), count('Upstreams'), count('Policies'), count('Plugins')]).toEqual(['21', '30', '26', '35', '8']);
+    expect([count('Listeners'), count('Routes'), count('Upstreams'), count('Policies'), count('Plugins')]).toEqual(['21', '30', '26', '37', '8']);
   });
 
   describe('when the seed does not answer', () => {

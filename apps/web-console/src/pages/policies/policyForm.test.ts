@@ -154,6 +154,27 @@ describe('policyForm: fields the form does not edit', () => {
     expect(fromForm(toForm(jwt), jwt)).toEqual(jwt);
   });
 
+  it('saves the token profile and the required claims of a jwt policy unchanged after an edit', () => {
+    const profiled = {
+      ...jwt,
+      token_profile: 'rfc9068',
+      required_claims: [
+        { name: 'token_use', one_of: ['access'] },
+        { name: 'azp', one_of: ['web-app', 'mobile-app'] },
+      ],
+    } as Policy;
+    const form = toForm(profiled);
+    expect(form.token_profile).toBe('rfc9068'); // a string the form edits as text
+    expect(form).not.toHaveProperty('required_claims'); // a list of objects the form has no field for
+    const edited = fromForm({ ...form, audience: 'billing' }, profiled) as unknown as Record<string, unknown>;
+    expect(edited.token_profile).toBe('rfc9068');
+    expect(edited.required_claims).toEqual([
+      { name: 'token_use', one_of: ['access'] },
+      { name: 'azp', one_of: ['web-app', 'mobile-app'] },
+    ]);
+    expect(fromForm(form, profiled)).toEqual(profiled);
+  });
+
   it('keeps editing the booleans it does know', () => {
     const cors = { id: 'web', kind: 'cors' as const, allow_origins: ['https://a.example'], allow_methods: ["GET" as const], allow_credentials: true };
     expect(toForm(cors).allow_credentials).toBe('true');

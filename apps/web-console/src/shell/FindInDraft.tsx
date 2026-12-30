@@ -4,7 +4,7 @@ import { ComboBox, Input, Label, ListBox, ListBoxItem, Popover, type Key } from 
 import { useNavigate } from 'react-router';
 import { useDraft } from '../draft/DraftProvider';
 import { strings } from '../i18n/strings';
-import { policyKindLabel } from '../pages/policies/policyKind';
+import { isReadOnlyPolicyKind, policyKindLabel } from '../pages/policies/policyKind';
 import { policiesPath, policyEditPath, routePath, upstreamEditPath } from '../paths';
 import styles from './FindInDraft.module.css';
 
@@ -45,8 +45,8 @@ export function FindInDraft() {
         kind: 'policy' as const,
         id: p.id,
         detail: policyKindLabel(p.kind),
-        // An authorization policy has no editor: its hit opens the list.
-        href: p.kind === 'authorization' ? policiesPath : policyEditPath(p.id),
+        // A read-only policy has no editor: its hit opens the list.
+        href: isReadOnlyPolicyKind(p.kind) ? policiesPath : policyEditPath(p.id),
       })),
     ],
     [spec],

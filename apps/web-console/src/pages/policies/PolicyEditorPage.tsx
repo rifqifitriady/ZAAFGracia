@@ -67,11 +67,12 @@ const FIELDS: Record<Policy['kind'], FieldSpec[]> = {
     { name: 'allow_credentials', label: t.credentialsLabel, type: 'checkbox', help: t.credentialsHelp },
     { name: 'max_age_seconds', label: t.maxAge, type: 'number', help: t.maxAgeHelp },
   ],
-  // Listed and kept, never edited here: `original` is never an authorization or an API key policy.
+  // Listed and kept, never edited here: `original` is never an authorization, API key, client certificate or introspection policy.
   authorization: [],
   api_key: [],
   response_cache: [],
   client_cert: [],
+  introspection: [],
 };
 
 function withPolicy(config: GatewayConfig, previousId: string | null, policy: Policy): GatewayConfig {

@@ -51,6 +51,7 @@ export const POLICY_KINDS = [
   'response_cache',
   'api_key',
   'client_cert',
+  'introspection',
 ] as const;
 export const FILTER_TYPES = [
   'url_rewrite',

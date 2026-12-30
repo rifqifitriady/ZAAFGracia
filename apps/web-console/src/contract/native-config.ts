@@ -506,7 +506,99 @@ export type Policy =
       partition?: 'none' | 'principal' | 'tenant';
     }
   | ApiKeyPolicy
-  | ClientCertPolicy;
+  | ClientCertPolicy
+  | {
+      id: string;
+      kind: 'introspection';
+      endpoint: string;
+      ca_file?: string;
+      issuer: string;
+      audience: string;
+      client_auth:
+        | {
+            type: 'client_secret_basic';
+            client_id: ClaimName;
+            client_secret_ref: string;
+          }
+        | {
+            type: 'bearer';
+            token_ref: string;
+          };
+      timeout_ms?: number;
+      cache_ttl_seconds?: number;
+      negative_cache_seconds?: number;
+      max_cache_entries?: number;
+      max_in_flight?: number;
+      miss_limit_per_ip?: number;
+      identity?: {
+        /**
+         * @maxItems 4
+         */
+        scope_claims?:
+          | []
+          | [ClaimName]
+          | [ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName];
+        /**
+         * @maxItems 4
+         */
+        role_claim?:
+          | []
+          | [ClaimName]
+          | [ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName];
+        tenant_claim?: ClaimName;
+        /**
+         * @maxItems 8
+         */
+        claims?:
+          | []
+          | [ClaimName]
+          | [ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+          | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
+          | [
+              ClaimName,
+              ClaimName,
+              ClaimName,
+              ClaimName,
+              ClaimName,
+              ClaimName,
+              ClaimName,
+              ClaimName
+            ];
+        forward?: boolean;
+      };
+      allow_any_authenticated?: boolean;
+      forward_credential?: boolean;
+      /**
+       * @maxItems 8
+       */
+      required_claims?:
+        | []
+        | [ClaimMatch]
+        | [ClaimMatch, ClaimMatch]
+        | [ClaimMatch, ClaimMatch, ClaimMatch]
+        | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+        | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+        | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+        | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+        | [
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch,
+            ClaimMatch
+          ];
+    };
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
  * via the `definition` "claimName".
@@ -748,6 +840,29 @@ export interface JwtPolicy {
   identity?: JwtIdentity;
   allow_any_authenticated?: boolean;
   forward_credential?: boolean;
+  token_profile?: 'generic' | 'rfc9068';
+  /**
+   * @maxItems 8
+   */
+  required_claims?:
+    | []
+    | [ClaimMatch]
+    | [ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch
+      ];
 }
 export interface JwtIdentity {
   /**
@@ -783,89 +898,6 @@ export interface JwtIdentity {
     | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName]
     | [ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName, ClaimName];
   forward?: boolean;
-}
-export interface IpAccessPolicy {
-  id: string;
-  kind: 'ip_access';
-  /**
-   * @maxItems 1000
-   */
-  allow?: Cidr[];
-  /**
-   * @maxItems 1000
-   */
-  deny?: Cidr[];
-}
-export interface CorsPolicy {
-  id: string;
-  kind: 'cors';
-  /**
-   * @maxItems 100
-   */
-  allow_origins: string[];
-  allow_methods: (
-    'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS' | 'CONNECT' | 'TRACE'
-  )[];
-  /**
-   * @maxItems 64
-   */
-  allow_headers?: HeaderName[];
-  /**
-   * @maxItems 64
-   */
-  expose_headers?: HeaderName[];
-  allow_credentials?: boolean;
-  max_age_seconds?: number;
-}
-export interface AuthorizationPolicy {
-  id: string;
-  kind: 'authorization';
-  require?: AuthorizationRequire;
-  deny?: AuthorizationDeny;
-}
-export interface AuthorizationRequire {
-  /**
-   * @maxItems 32
-   */
-  scopes_all?: ClaimName[];
-  /**
-   * @maxItems 32
-   */
-  scopes_any?: ClaimName[];
-  /**
-   * @maxItems 32
-   */
-  roles_any?: ClaimName[];
-  /**
-   * @maxItems 32
-   */
-  tenants_any?: string[];
-  /**
-   * @maxItems 32
-   */
-  consumers_any?: string[];
-  /**
-   * @maxItems 8
-   */
-  claims?:
-    | []
-    | [ClaimMatch]
-    | [ClaimMatch, ClaimMatch]
-    | [ClaimMatch, ClaimMatch, ClaimMatch]
-    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
-    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
-    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
-    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
-    | [
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch,
-        ClaimMatch
-      ];
 }
 /**
  * This interface was referenced by `GatewayConfig`'s JSON-Schema
@@ -1001,6 +1033,89 @@ export interface ClaimMatch {
         ClaimName,
         ClaimName,
         ClaimName
+      ];
+}
+export interface IpAccessPolicy {
+  id: string;
+  kind: 'ip_access';
+  /**
+   * @maxItems 1000
+   */
+  allow?: Cidr[];
+  /**
+   * @maxItems 1000
+   */
+  deny?: Cidr[];
+}
+export interface CorsPolicy {
+  id: string;
+  kind: 'cors';
+  /**
+   * @maxItems 100
+   */
+  allow_origins: string[];
+  allow_methods: (
+    'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS' | 'CONNECT' | 'TRACE'
+  )[];
+  /**
+   * @maxItems 64
+   */
+  allow_headers?: HeaderName[];
+  /**
+   * @maxItems 64
+   */
+  expose_headers?: HeaderName[];
+  allow_credentials?: boolean;
+  max_age_seconds?: number;
+}
+export interface AuthorizationPolicy {
+  id: string;
+  kind: 'authorization';
+  require?: AuthorizationRequire;
+  deny?: AuthorizationDeny;
+}
+export interface AuthorizationRequire {
+  /**
+   * @maxItems 32
+   */
+  scopes_all?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  scopes_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  roles_any?: ClaimName[];
+  /**
+   * @maxItems 32
+   */
+  tenants_any?: string[];
+  /**
+   * @maxItems 32
+   */
+  consumers_any?: string[];
+  /**
+   * @maxItems 8
+   */
+  claims?:
+    | []
+    | [ClaimMatch]
+    | [ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch, ClaimMatch]
+    | [
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch,
+        ClaimMatch
       ];
 }
 export interface AuthorizationDeny {

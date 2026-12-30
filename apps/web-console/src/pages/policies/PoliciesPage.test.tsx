@@ -313,6 +313,38 @@ describe('response cache policies', () => {
   });
 });
 
+describe('introspection policies', () => {
+  const policy: Policy = {
+    id: 'idp',
+    kind: 'introspection',
+    endpoint: 'https://idp.example.org/oauth2/introspect',
+    issuer: 'https://idp.example.org',
+    audience: 'orders-api',
+    client_auth: { type: 'client_secret_basic', client_id: 'gateway', client_secret_ref: 'idp-client-secret' },
+  };
+
+  it('lists the policy without an editor and says where it is written', async () => {
+    const draft = loadExampleConfig();
+    draft.spec.policies.push(policy);
+    const { user } = renderWithDraft(<PoliciesPage />, draft);
+    await user.click(screen.getByRole('radio', { name: /Introspection/ }));
+    const item = screen.getByRole('heading', { name: 'idp' }).closest('li')!;
+    expect(within(item).getByText('Token introspection')).toBeInTheDocument();
+    expect(within(item).getByText('https://idp.example.org/oauth2/introspect')).toBeInTheDocument();
+    expect(within(item).getByText('orders-api')).toBeInTheDocument();
+    expect(within(item).queryByRole('link', { name: 'Edit idp' })).toBeNull();
+    expect(within(item).getByText(strings.policies.introspectionNote)).toBeInTheDocument();
+    expect(within(item).getByText(/Managed nodes only/)).toBeInTheDocument();
+    expect(within(item).getByRole('button', { name: 'Delete idp' })).toBeInTheDocument();
+  });
+
+  it('has no create form: the new-policy route goes back to the list', async () => {
+    const { router } = renderApp('/policies/new/introspection');
+    await screen.findByRole('heading', { level: 1, name: 'Policies' });
+    expect(router.state.location.pathname).toBe('/policies');
+  });
+});
+
 describe('client certificate policies', () => {
   const SPKI = 'a'.repeat(64);
   const policy: Policy = {
