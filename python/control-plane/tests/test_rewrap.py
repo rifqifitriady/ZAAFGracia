@@ -231,3 +231,26 @@ def test_a_rewrap_tells_the_operator_to_restart_the_processes_and_a_dry_run_does
     assert "restart" not in capsys.readouterr().out
     assert cli.main(["rewrap-secrets", "--config", path]) == 0
     assert "restart gateway-control serve and gateway-control distributor" in capsys.readouterr().out
+
+
+def test_verifier_keys_move_to_the_active_key_and_still_open(
+    tmp_path: Path, database: str, issuer: FakeIssuer, gatewayd_bin: Path
+) -> None:
+    from gateway_control import api_keys
+
+    set_id = UUID(insert_set(database, "partners-set"))
+    sealed = FileKeyWrap({"kek-test": OLD}, "kek-test").seal(bytes([5]) * 32, aad=api_keys.verifier_key_aad(set_id, "partners", 1))
+    execute(database, "INSERT INTO key_sets (set_id, id, kind, created_by) VALUES (%s, 'partners', 'api_key', 'test')", (set_id,))
+    execute(
+        database,
+        """INSERT INTO verifier_keys (set_id, key_set, vk_version, ciphertext, nonce, wrapped_key, wrap_nonce, kek_id)
+           VALUES (%s, 'partners', 1, %s, %s, %s, %s, %s)""",
+        (set_id, sealed.ciphertext, sealed.nonce, sealed.wrapped_key, sealed.wrap_nonce, sealed.kek_id),
+    )
+    assert cli.main(["rewrap-secrets", "--config", config(tmp_path, database, issuer, gatewayd_bin)]) == 0
+    assert rows(database, "SELECT kek_id FROM verifier_keys") == [("kek-new",)]
+    with psycopg.connect(database, autocommit=True) as conn:
+        row = conn.execute("SELECT ciphertext, nonce, wrapped_key, wrap_nonce, kek_id FROM verifier_keys").fetchone()
+    assert row is not None
+    moved = Sealed(bytes(row[0]), bytes(row[1]), bytes(row[2]), bytes(row[3]), row[4])
+    assert FileKeyWrap({"kek-new": NEW}, "kek-new").open(moved, aad=api_keys.verifier_key_aad(set_id, "partners", 1)) == bytes([5]) * 32

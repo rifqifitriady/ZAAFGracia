@@ -523,3 +523,32 @@ def test_stale_after_estimates_when_a_disconnected_node_runs_out(
     execute(database, "UPDATE node_status SET last_seen_at = '2026-01-01T11:00:00Z', disconnected_at = NULL WHERE node_id = 'edge-2'")
     items = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"]
     assert items[1]["stale_after"] == "2026-01-01T11:30:00Z"
+
+
+def test_nodes_list_what_each_node_answered_for_each_key_set(client: TestClient, database: str, payments: str, admin: dict[str, str]) -> None:
+    for node_id in ("edge-1", "edge-2"):
+        register_node(database, node_id, payments)
+    for key_set, generation in (("partners", 5), ("legacy", 2)):
+        execute(database, "INSERT INTO key_sets (set_id, id, kind, generation, created_by) VALUES (%s, %s, 'api_key', %s, 'test')", (payments, key_set, generation))
+    for node_id, key_set, generation, result, code in (
+        ("edge-1", "partners", 3, "ack", None), ("edge-1", "legacy", 1, "nack", "CREDENTIAL_SET_INVALID"), ("edge-2", "partners", 5, "ack", None),
+    ):
+        execute(
+            database,
+            "INSERT INTO node_credential_status (set_id, node_id, key_set, epoch, generation, result, error_code) VALUES (%s, %s, %s, 1, %s, %s, %s)",
+            (payments, node_id, key_set, generation, result, code),
+        )
+    items = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"]
+    shown = {i["node_id"]: [{k: c[k] for k in ("key_set", "epoch", "generation", "result", "error_code", "lag")} for c in i["credentials"]] for i in items}
+    assert shown == {
+        "edge-1": [
+            {"key_set": "legacy", "epoch": 1, "generation": 1, "result": "nack", "error_code": "CREDENTIAL_SET_INVALID", "lag": 1},
+            {"key_set": "partners", "epoch": 1, "generation": 3, "result": "ack", "error_code": None, "lag": 2},
+        ],
+        "edge-2": [{"key_set": "partners", "epoch": 1, "generation": 5, "result": "ack", "error_code": None, "lag": 0}],
+    }
+    assert all(c["updated_at"].endswith("Z") for i in items for c in i["credentials"])
+    # A key set the node never answered for is simply absent, and a node with no answer has an empty list.
+    execute(database, "DELETE FROM node_credential_status WHERE node_id = 'edge-2'")
+    items = client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"]
+    assert [i["credentials"] for i in items if i["node_id"] == "edge-2"] == [[]]

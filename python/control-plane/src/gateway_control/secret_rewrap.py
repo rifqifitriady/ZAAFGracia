@@ -1,4 +1,4 @@
-"""Key rotation of stored secrets (E2 spec 9.8): every version's data key is wrapped again under the
+"""Key rotation of stored secrets and verifier keys (E2 spec 9.8): every version's data key is wrapped again under the
 active key-encryption key. The value ciphertext is not touched and not decrypted: the command needs
 the old key to unwrap a data key and the new key to wrap it, and reads no secret value. Each version
 is one statement guarded by the key id it was read with, so two runs at once, or a run during a
@@ -15,8 +15,12 @@ import psycopg
 
 from gateway_control.secret_keys import FileKeyWrap, KeyWrapError, Sealed
 
-_PAGE = """SELECT set_id, secret_id, version, wrapped_key, wrap_nonce, kek_id
-           FROM secret_versions WHERE kek_id <> %s {after} ORDER BY set_id, secret_id, version LIMIT %s"""
+# Everything sealed under a key-encryption key: secret values and the verifier keys of key sets.
+# `(table, columns that identify a row)`; both tables hold `wrapped_key`, `wrap_nonce` and `kek_id`.
+_TABLES = (
+    ("secret_versions", ("set_id", "secret_id", "version")),
+    ("verifier_keys", ("set_id", "key_set", "vk_version")),
+)
 
 
 @dataclass
@@ -27,22 +31,29 @@ class RewrapResult:
     failed_keys: set[str] = field(default_factory=set)  # ids of the keys that failed: the one a stored wrapping names, or the active one (an id is not secret)
 
 
-def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool = False, batch: int = 100) -> RewrapResult:
-    """`conn` is a synchronous connection in autocommit mode (the one `cli._connect` makes)."""
-    row = conn.execute("SELECT count(*) FROM secret_versions WHERE kek_id = %s", (key_wrap.active,)).fetchone()
-    result = RewrapResult(current=int(row[0]) if row else 0)
-    after: tuple[object, str, int] | None = None
+def _rewrap_table(
+    conn: psycopg.Connection, key_wrap: FileKeyWrap, table: str, columns: tuple[str, ...], result: RewrapResult, *, dry_run: bool, batch: int
+) -> None:
+    names = ", ".join(columns)
+    row = conn.execute(f"SELECT count(*) FROM {table} WHERE kek_id = %s", (key_wrap.active,)).fetchone()
+    result.current += int(row[0]) if row else 0
+    page_sql = f"SELECT {names}, wrapped_key, wrap_nonce, kek_id FROM {table} WHERE kek_id <> %s {{after}} ORDER BY {names} LIMIT %s"
+    update_sql = (
+        f"UPDATE {table} SET wrapped_key = %s, wrap_nonce = %s, kek_id = %s WHERE "
+        + " AND ".join(f"{c} = %s" for c in columns)
+        + " AND kek_id = %s"
+    )
+    after: tuple[object, ...] | None = None
     while True:
         if after is None:
-            page = conn.execute(_PAGE.format(after=""), (key_wrap.active, batch)).fetchall()
+            page = conn.execute(page_sql.format(after=""), (key_wrap.active, batch)).fetchall()
         else:
-            page = conn.execute(
-                _PAGE.format(after="AND (set_id, secret_id, version) > (%s, %s, %s)"), (key_wrap.active, *after, batch)
-            ).fetchall()
+            page = conn.execute(page_sql.format(after=f"AND ({names}) > ({', '.join(['%s'] * len(columns))})"), (key_wrap.active, *after, batch)).fetchall()
         if not page:
-            return result
-        for set_id, secret_id, version, wrapped, wrap_nonce, kek_id in page:
-            after = (set_id, secret_id, version)
+            return
+        for record in page:
+            identity, (wrapped, wrap_nonce, kek_id) = tuple(record[: len(columns)]), record[len(columns) :]
+            after = identity
             # Moving a data key needs neither the value nor its nonce, so a page does not read them.
             sealed = Sealed(b"", b"", bytes(wrapped), bytes(wrap_nonce), kek_id)
             try:
@@ -58,11 +69,15 @@ def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool
                 result.failed_keys.add(key_wrap.active)
                 continue
             if not dry_run:
-                changed = conn.execute(
-                    """UPDATE secret_versions SET wrapped_key = %s, wrap_nonce = %s, kek_id = %s
-                       WHERE set_id = %s AND secret_id = %s AND version = %s AND kek_id = %s""",
-                    (new.wrapped_key, new.wrap_nonce, new.kek_id, set_id, secret_id, version, kek_id),
-                ).rowcount
+                changed = conn.execute(update_sql, (new.wrapped_key, new.wrap_nonce, new.kek_id, *identity, kek_id)).rowcount
                 if changed == 0:
                     continue  # another run moved it first
             result.rewrapped += 1
+
+
+def rewrap_all(conn: psycopg.Connection, key_wrap: FileKeyWrap, *, dry_run: bool = False, batch: int = 100) -> RewrapResult:
+    """`conn` is a synchronous connection in autocommit mode (the one `cli._connect` makes)."""
+    result = RewrapResult()
+    for table, columns in _TABLES:
+        _rewrap_table(conn, key_wrap, table, columns, result, dry_run=dry_run, batch=batch)
+    return result

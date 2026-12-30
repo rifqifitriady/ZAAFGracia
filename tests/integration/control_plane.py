@@ -6,7 +6,8 @@
 - `ManagedNode`: `gatewayd serve --managed` with a node certificate from the test CA.
 
 Imported by the managed-mode files (`test_distribution.py`, `test_fencing.py`, `test_rollout.py`,
-`test_cp_outage.py`, `test_cp_outage_30min.py`, `test_secret_bootstrap.py`, `test_secret_bundle.py`), which run in the
+`test_cp_outage.py`, `test_cp_outage_30min.py`, `test_secret_bootstrap.py`, `test_secret_bundle.py`, `test_api_key.py`,
+`test_credential_redaction.py`), which run in the
 control-plane venv (control-plane.yml); rust.yml and package.yml ignore them.
 
 When a test fails, `keep_logs_on_failure` copies the logs of every process the harness started for
