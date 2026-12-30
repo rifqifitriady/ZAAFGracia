@@ -5,6 +5,7 @@ in the core's `test_lanes.py` and end to end with a real node."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -334,6 +335,47 @@ def test_a_verifier_key_that_does_not_open_is_never_sent_and_leaves_the_snapshot
         assert w.consumer.gate.holding == set() and not w.consumer.gate.queue
 
     run(database, scenario, key_wrap=FileKeyWrap({"kek-test": bytes(reversed(KEK))}, "kek-test"))
+
+
+def test_the_logs_of_the_lane_host_never_hold_a_verifier_key_a_mac_or_the_key_encryption_key(database: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """Over a full set, a delta after a revocation and a verifier key that does not open, none of the secret material is written to the logs."""
+    sent = UUID(insert_set(database, "logs-sent"))
+    unopened = UUID(insert_set(database, "logs-unopened"))
+    verifier = bytes([5]) * 32
+
+    def spellings(raw: bytes) -> list[str]:
+        standard, url = base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()
+        return [raw.hex(), api_keys.b32encode(raw), standard, standard.rstrip("="), url, url.rstrip("=")]
+
+    async def normal(w: World) -> None:
+        lookup = await seed(database, sent, key=5)
+        session = w.session("edge-1", sent)
+        await w.declare(session)
+        [full] = await w.pump(session, after_snapshot=True)
+        assert await w.answer(session, full) is None
+        await change(database, sent, lookup)
+        await w.consumer.refresh()
+        w.now[0] += 1
+        [delta] = await w.pump(session, after_snapshot=False)
+        assert delta.WhichOneof("payload") == "credential_delta" and await w.answer(session, delta) is None
+
+    async def not_opened(w: World) -> None:
+        await seed(database, unopened, key=5)
+        session = w.session("edge-2", unopened)
+        await w.declare(session)
+        assert await w.pump(session, after_snapshot=True) == []
+        assert session.lane_state.lanes[KEY_SET].last_error == "KEY_UNAVAILABLE"
+
+    capsys.readouterr()
+    run(database, normal)
+    run(database, not_opened, key_wrap=FileKeyWrap({"kek-test": bytes(reversed(KEK))}, "kek-test"))
+    log = capsys.readouterr()
+    macs = [bytes(m) for (m,) in rows(database, "SELECT mac FROM credentials")]
+    assert len(macs) == 2
+    canaries = [*spellings(verifier), *spellings(KEK), *spellings(bytes(reversed(KEK))), *[t for mac in macs for t in spellings(mac)]]
+    assert '"event":"credential_set_unsendable"' in log.err, "the path with the key that does not open was taken"
+    for canary in canaries:
+        assert canary not in log.err and canary not in log.out, canary[:6]
 
 
 def test_a_node_that_reports_a_set_of_another_epoch_or_from_the_future_gets_a_full_set_and_the_snapshot_waits(database: str) -> None:
