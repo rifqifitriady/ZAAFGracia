@@ -340,7 +340,8 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
   notifications are lost. One snapshot per stream is unacknowledged at a time; while a node
   applies one, only the newest waiting revision is sent next. Nodes answer ACK or NACK within
   120 s, or the stream is closed with `DEADLINE_EXCEEDED apply_timeout`.
-- A snapshot NACKed only with temporary codes (`RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`) is
+- A snapshot NACKed only with temporary codes (`RELOAD_BUSY`, `PREPARE_TIMEOUT`, `NOT_READY`,
+  `CREDENTIALS_PENDING`) is
   sent again on the same stream after 1 s, doubling to 60 s. The backoff starts over on an ACK, a
   newer revision or a new stream. Every other NACK (`RESTART_REQUIRED`, `GENERATION_STALE`,
   `GENERATION_CONFLICT`, `INTERNAL`, configuration errors, ...) is not resent on that stream: the
@@ -594,11 +595,33 @@ because of secrets: `secret_revoked`, `secret_provider_missing`, `secret_unavail
 stream is not TLS 1.3). The node keeps what it runs. Revisions without secrets are still sent.
 
 **Key rotation.** `gateway-control rewrap-secrets --config FILE [--dry-run]` wraps the data key of every stored
-version again under `secrets.active`, one statement per version, without reading a value. Exit 0: nothing
+secret version and of every verifier key of a key set again under `secrets.active`, one statement per row,
+without reading a value; the counts it prints include both. Exit 0: nothing
 failed; 1: some version names a key that is not configured (the command prints the key ids); 2: no `secrets`
 section or an unusable key file; 3: the database is unavailable. After it changed rows it prints a reminder to
 restart `gateway-control serve` and `gateway-control distributor` once the old key is out of the config. The
 procedure is in the runbook.
+
+## API keys (E2b2)
+
+A key set belongs to one deployment set (`/api/v1/deployment-sets/{id}/key-sets`). It holds consumers (who may call: tenant, scopes, roles), credentials (the keys, each with an expiry) and the verifier keys that make the stored digests. A key set starts at generation 1, and every later change (a consumer, a key, a revocation, a verifier key) raises the generation by one in the same transaction that writes the audit row and wakes the distributor. Key sets, consumers and key ids are never reused, even after a delete.
+
+| Endpoint | Role | Notes |
+|---|---|---|
+| `POST /key-sets`, `DELETE /key-sets/{k}` | admin | 409 `key_set_in_use` while the newest revision declares the set |
+| `GET /key-sets`, `GET /key-sets/{k}` | viewer | |
+| `POST /key-sets/{k}/consumers`, `PUT`, `DELETE .../consumers/{c}` | publisher | `PUT` needs `If-Match` (428 without it, 412 when stale); a consumer with active keys cannot be deleted |
+| `POST /key-sets/{k}/credentials` | publisher | body `{"consumer","expires_at"}`; the key is in the 201 answer only |
+| `POST .../credentials/{id}/rotate` | publisher | a new key for the same consumer; the old one stays valid for `overlap_seconds` (default 86,400, at most 2,592,000) |
+| `POST .../credentials/{id}/revoke` | publisher | final and idempotent |
+| `POST /key-sets/{k}/verifier-keys/rotate`, `.../verifier-keys/{n}/retire` | admin | a retired version must have no unexpired key |
+| `GET /credential-status` | viewer | per key set and node: the generation the node acknowledged and its lag |
+
+Publishing a document that names a key set that does not exist is refused with 422 `credential_set_unknown` (error code `UNKNOWN_REFERENCE`, pointer `/spec/credential_sets/{i}`); so is a rollback to such a revision. `gateway-control rewrap-secrets` also wraps the verifier keys under the active key-encryption key, and its counts include them. The audit trail names ids and generations (`key_set.create`, `consumer.create`, `credential.create`, `credential.rotate`, `credential.revoke`, `verifier_key.rotate`, ...), never a key.
+
+A node keeps a key set only while its desired or the newest published revision declares it. When the newest revision stops declaring a key set, the distributor stops sending it (no more changes and no more confirmations), and the node's copy is dropped; the drop is bounded by the `max_stale_seconds` of the key set, so it fails closed. Publish the revision that stops using a key set only after the routes no longer need it.
+
+**Upgrading (migration 0005).** Apply it (`gateway-control migrate`) and restart every API instance and the distributor, as for 0004; there is no down-migration, so take a backup first. Creating a key needs the `secrets` section (verifier keys are encrypted under its key). Upgrade the control plane before the nodes: a node without the `credential_sets` capability is shown `incompatible` for a document that uses key sets.
 
 ## Set policy
 

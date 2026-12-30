@@ -353,12 +353,12 @@ Semua task berikut **planned**, terpisah dari scope M1. Capability flags membuat
 
 **Target:** M2-extension. **Depends:** V3/V4/V6+ C1–C3 untuk managed lifecycle. **Files target:** gateway-policy credential/introspection/authz, runtime client-TLS, CP credential metadata/secret provider dan tests.
 
-- [ ] Threat model dan kontrak secret terpisah dari config publik; raw API key hanya creation response, verifier/storage aman, scope/expiry/overlap rotate/revoke dengan propagasi terukur.
+- [ ] Threat model dan kontrak secret terpisah dari config publik; raw API key hanya creation response, verifier/storage aman, scope/expiry/overlap rotate/revoke dengan propagasi terukur. **E2b2:** key sets, consumer, kredensial dan kanal kredensial ke node sudah ada dan diuji (lihat `docs/evidence/credentials-e2b2/README.md`); kotak ini tetap terbuka karena propagasi belum diukur.
 - [x] CP secret bundle (dipindah dari C3): `Snapshot.secrets` terisi, digest per secret, tanpa secret di disk cache node; sampai saat itu node menolak bundle tidak kosong dengan `SECRETS_UNSUPPORTED`. Bukti E2a: bundle secret, referensi sertifikat listener, TLS 1.3 ke distributor, rotasi key dan hardening proses; run CI pertama (PR 26, commit 9f24c51, 28 Desember 2026) lulus di semua workflow, lihat `docs/evidence/credentials-e2a/README.md`.
 - [ ] JWT access-token verification tetap V4; opaque token introspection memakai TLS/trusted endpoint, credentials terpisah, bounded cache+deadline/singleflight dan fail-closed. Uji inactive/expired/outage/cache eviction serta ID/refresh token rejection.
 - [ ] Coarse scopes/claims/roles berasal identity tervalidasi; buang identity header client dan uji cross-tenant deny. Admin role bukan role pengguna API. **E2b1 (JWT saja):** identity dari JWT yang sudah diverifikasi, policy `authorization` (403 `forbidden`), strip `x-zaaf-auth*` dari request klien dan forward dari identity; sumber lain (introspection, API key, client cert) mengikuti di E2b2 dan E2c.
 - [ ] Uji client mTLS chain/expiry/wrong CA, mapping identity, cert rotation dan revocation/freshness; long-lived connection handling eksplisit.
-- [ ] Tunjukkan batas outage/revocation per mode. Tidak menambah OAuth authorization server atau password database pengguna API.
+- [ ] Tunjukkan batas outage/revocation per mode. Tidak menambah OAuth authorization server atau password database pengguna API. **E2b2:** perilaku API key dan freshness tercatat di `docs/OPERATIONS.md` dan diuji fungsional; angka waktu belum diukur.
 
 ### E3 — upstream health, ejection dan circuit breaker
 

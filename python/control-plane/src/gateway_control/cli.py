@@ -49,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
     migrate_cmd.add_argument("--check", action="store_true", help="exit 1 if migrations are pending; change nothing")
     distributor = commands.add_parser("distributor", help="distribute snapshots to managed nodes over mTLS gRPC")
     distributor.add_argument("--config", required=True, type=Path)
-    rewrap = commands.add_parser("rewrap-secrets", help="wrap the data keys of stored secrets again under the active key-encryption key")
+    rewrap = commands.add_parser("rewrap-secrets", help="wrap the data keys of stored secrets and verifier keys again under the active key-encryption key")
     rewrap.add_argument("--config", required=True, type=Path)
     rewrap.add_argument("--dry-run", action="store_true", help="count what would change; change nothing")
     return parser

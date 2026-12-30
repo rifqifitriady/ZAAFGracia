@@ -1,5 +1,12 @@
 # Changelog dokumentasi
 
+## E2b2 — API key dan kanal kredensial — 30 Desember 2026
+
+- Policy `api_key` dan `spec.credential_sets[]` (hanya node managed); control plane mendapat key set, consumer, kredensial (tampil sekali, rotate dengan overlap, revoke) dan verifier key, migrasi `0005_credentials.sql`, kanal kredensial pada protokol node (`CredentialSet`, `CredentialDelta`, `CredentialSetStatus`, `CredentialApplyResult`) dan berkas `credentials.v1` di cache node. Console menampilkan policy `api_key` hanya-baca; layar pembuatan kunci menyusul.
+- Perilaku baru yang terlihat: `auth_reason` mendapat nilai untuk key, metrik `gatewayd_auth_total`, jawaban 503 `credentials_unavailable` dan `credentials_stale`, `WWW-Authenticate: ApiKey header="..."`. Rotasi key-encryption key (`gateway-control rewrap-secrets`) kini ikut membungkus ulang verifier key, dan angka yang dicetaknya mencakup keduanya.
+- Batasan yang dicatat: node menyimpan key set hanya selama revisi yang diinginkan atau revisi terbaru yang terbit masih menyebutnya; setelah revisi terbaru berhenti menyebutnya, distributor berhenti mengirim dan salinan node dibuang, dibatasi oleh `max_stale_seconds` (gagal tertutup). Terbitkan revisi yang berhenti memakai key set hanya setelah route tidak lagi membutuhkannya.
+- Diselaraskan: README, OPERATIONS (bagian "API keys and the credential channel (E2b2)", metrik, kolom log, batasan), runbook managed (14b), README control plane, catatan rilis v0.3.0 (draf), ACCEPTANCE_MATRIX (FR-31), IMPLEMENTATION_PLAN, README contoh standalone, teks desain E2 (keputusan yang berbeda dari rancangan awal) dan `docs/evidence/credentials-e2b2/README.md` (angka waktu: belum diukur).
+
 ## CI: pemindaian image gateway mingguan — 28 Desember 2026
 
 - Workflow `Package` kini juga berjalan setiap Senin pukul 04:37 UTC (sama seperti pemindaian image controller), sehingga temuan baru pada base image atau paket yang terkunci muncul tanpa perubahan kode. Runbook rilis diselaraskan.
