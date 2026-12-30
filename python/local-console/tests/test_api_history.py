@@ -122,12 +122,14 @@ def test_the_recorder_runs_with_the_app_not_with_a_request(tmp_path, gatewayd_bi
     settings = Settings(config_path=EXAMPLE_CONFIG, base=base, gatewayd=gatewayd_bin, state_dir=tmp_path / "state",
                         port=PORT, static_dir=None)
     with TestClient(create_app(settings, hasher=FAST_HASHER, clock=clock, history_fetch=fetch), base_url=BASE_URL):
-        for _ in range(200):  # no request is made: the lifespan hook started the recorder
-            if calls:
+        # No request is made: the lifespan hook started the recorder. The scrape is answered before its write
+        # lands, so wait for the file too; leaving the app first would cancel the write in between.
+        for _ in range(500):
+            if calls and (tmp_path / "state" / FILE_NAME).exists():
                 break
             time.sleep(0.01)
         assert calls == [("127.0.0.1", 19090)]
-    assert (tmp_path / "state" / FILE_NAME).exists()
+        assert (tmp_path / "state" / FILE_NAME).exists()
 
 
 def test_the_covered_seconds_of_an_hour_never_exceed_the_hour(tmp_path, gatewayd_bin, clock) -> None:
