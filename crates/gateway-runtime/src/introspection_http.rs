@@ -134,6 +134,17 @@ impl HttpsTransport {
                 _ => CallError::Connect,
             })
         })?;
+        // Pingora's client accepts TLS 1.0 and has no setting for a floor, so the version
+        // is checked here, before the request (and the credential in it) is written. The
+        // version is the connection's own: a session is never reused, so this is a new
+        // handshake each time.
+        let negotiated = session
+            .digest()
+            .and_then(|digest| digest.ssl_digest.as_ref())
+            .map(|tls| tls.version.as_ref());
+        if !negotiated.is_some_and(tls_version_allowed) {
+            return Err(Failure::Connect(CallError::Tls));
+        }
         let io = |_| Failure::Final(CallError::Io);
         let body = form_body(token);
         let mut request =
@@ -196,6 +207,12 @@ impl HttpsTransport {
         }
         Ok(out)
     }
+}
+
+/// Whether the credential may be sent over a connection that negotiated `version`
+/// (as OpenSSL names it): TLS 1.2 and 1.3 only. An unknown name is refused.
+fn tls_version_allowed(version: &str) -> bool {
+    matches!(version, "TLSv1.2" | "TLSv1.3")
 }
 
 /// A failure that tries the next address, or one that ends the call.
@@ -548,10 +565,23 @@ mod tests {
         certificate: &openssl::x509::X509,
         ca: CaBundle,
     ) -> Endpoint {
+        serve_versions(reply, key, certificate, ca, |_| {})
+    }
+
+    /// `serve`, with `tune` applied to the acceptor before it is built (to limit the
+    /// protocol versions the endpoint speaks).
+    fn serve_versions(
+        reply: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        certificate: &openssl::x509::X509,
+        ca: CaBundle,
+        tune: impl FnOnce(&mut openssl::ssl::SslAcceptorBuilder),
+    ) -> Endpoint {
         use openssl::ssl::{SslAcceptor, SslMethod};
         use std::io::{Read, Write};
 
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        tune(&mut acceptor);
         acceptor.set_private_key(key).unwrap();
         acceptor.set_certificate(certificate).unwrap();
         let acceptor = Arc::new(acceptor.build());
@@ -814,5 +844,49 @@ mod tests {
         let refused = transport_trusting(&signed_by_other, Some(bundle), bearer());
         assert_eq!(refused.introspect("tok").await, Err(CallError::Tls));
         assert!(signed_by_other.seen.lock().unwrap().is_empty());
+    }
+
+    fn endpoint_speaking(min: openssl::ssl::SslVersion, max: openssl::ssl::SslVersion) -> Endpoint {
+        let key = new_key();
+        let certificate = certificate(&key, "localhost", None, false);
+        let bundle = Arc::new(vec![certificate.clone()].into_boxed_slice());
+        serve_versions(
+            || http_reply("200 OK", &["Content-Type: application/json"], b"{}"),
+            &key,
+            &certificate,
+            bundle,
+            |acceptor| {
+                acceptor.set_min_proto_version(Some(min)).unwrap();
+                acceptor.set_max_proto_version(Some(max)).unwrap();
+                acceptor.set_cipher_list("ALL:@SECLEVEL=0").unwrap();
+            },
+        )
+    }
+
+    #[test]
+    fn only_tls_1_2_and_1_3_may_carry_the_credential() {
+        for version in ["TLSv1.2", "TLSv1.3"] {
+            assert!(tls_version_allowed(version), "{version}");
+        }
+        for version in ["TLSv1", "TLSv1.1", "SSLv3", "DTLSv1", "", "unknown"] {
+            assert!(!tls_version_allowed(version), "{version}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_that_speaks_tls_1_2_is_accepted() {
+        use openssl::ssl::SslVersion;
+        let endpoint = endpoint_speaking(SslVersion::TLS1_2, SslVersion::TLS1_2);
+        let transport = transport_to(&endpoint, true, bearer());
+        assert_eq!(transport.introspect("tok").await.unwrap(), b"{}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_that_speaks_only_a_version_before_tls_1_2_gets_no_credential() {
+        use openssl::ssl::SslVersion;
+        let endpoint = endpoint_speaking(SslVersion::TLS1, SslVersion::TLS1_1);
+        let transport = transport_to(&endpoint, true, bearer());
+        assert_eq!(transport.introspect("tok").await, Err(CallError::Tls));
+        assert!(endpoint.seen.lock().unwrap().is_empty());
     }
 }
