@@ -102,6 +102,36 @@ impl fmt::Debug for Identity {
 }
 
 impl Identity {
+    /// What this identity holds in memory, estimated from the lengths of what
+    /// it stores: the text of every field, a `String` header (24 bytes) for
+    /// each scope, role and claim part, and a fixed allowance for the
+    /// structure, the shared-pointer headers and the table slot that holds it.
+    /// A bound worked out from the lengths, not a measurement; it is used to
+    /// bound a cache by bytes.
+    pub fn retained_bytes(&self) -> usize {
+        const FIXED: usize = 400;
+        const STRING_HEADER: usize = 24;
+        let list = |values: &[String]| {
+            values
+                .iter()
+                .map(|v| STRING_HEADER + v.len())
+                .sum::<usize>()
+        };
+        FIXED
+            + self.policy_id.len()
+            + self.subject.len()
+            + self.consumer.as_ref().map_or(0, |c| c.len())
+            + self.tenant.len()
+            + list(&self.scopes)
+            + list(&self.roles)
+            + self
+                .claims
+                .iter()
+                .map(|(name, value)| 2 * STRING_HEADER + name.len() + value.len())
+                .sum::<usize>()
+            + self.credential_id.as_ref().map_or(0, |c| c.len())
+    }
+
     /// The consumer as the rate limiter keys it: the qualified consumer, or
     /// the method and subject when the subject is not a consumer id, so that a
     /// caller without a consumer still has its own bucket.

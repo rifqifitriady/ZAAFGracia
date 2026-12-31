@@ -572,3 +572,59 @@ fn the_printed_form_carries_settings_only() {
     let printed = format!("{i:?}");
     assert!(printed.contains("intro") && !printed.contains("alice"));
 }
+
+#[test]
+fn the_answers_of_one_policy_stop_at_the_memory_budget_whatever_max_cache_entries_is() {
+    // Identities with 64 scopes and 64 roles of 128 bytes take about 19 KiB each (22 KiB with
+    // retained claims and a long subject):
+    // far fewer of them than `max_cache_entries` fit in the fixed budget.
+    let i = introspection(json!({
+        "max_cache_entries": 100_000,
+        "identity": {"role_claim": ["roles"]}
+    }));
+    let long = |prefix: &str, n: usize| format!("{prefix}{n:0>width$}", width = 127);
+    let scopes: Vec<String> = (0..64).map(|n| long("s", n)).collect();
+    let roles: Vec<String> = (0..64).map(|n| long("r", n)).collect();
+    let body = answer(json!({"scope": scopes.join(" "), "roles": roles}));
+    let verdict = read(&i, &body);
+    let (identity, _) = active(verdict.clone());
+    let each = identity.retained_bytes();
+    assert!(
+        (19 * 1024..24 * 1024).contains(&each),
+        "64 scopes and 64 roles of 128 bytes are estimated at about 19 KiB, got {each}"
+    );
+    let start = Instant::now();
+    let mut stored = 0usize;
+    for n in 0..5_000 {
+        if i.store(i.hash(&format!("token-{n}")), &verdict, start) {
+            stored += 1;
+        }
+    }
+    assert_eq!(i.cache_len(), stored);
+    assert!(
+        stored < 5_000,
+        "the budget stopped the cache before 5,000 entries"
+    );
+    assert!(stored * each <= gateway_policy::MAX_CACHE_BYTES);
+    assert!(
+        (stored + 1) * each > gateway_policy::MAX_CACHE_BYTES,
+        "the cache is stopped by the budget, not earlier"
+    );
+    // Past the budget the token is not cached; the answers already held stay.
+    assert_eq!(i.lookup(&i.hash("token-4999"), start), None);
+    assert!(i.lookup(&i.hash("token-0"), start).is_some());
+}
+
+#[test]
+fn typical_identities_are_stopped_by_the_entry_count_long_before_the_budget() {
+    let i = introspection(json!({"max_cache_entries": 10_000, "identity": {}}));
+    let verdict = read(&i, &answer(json!({})));
+    let (identity, _) = active(verdict.clone());
+    assert!(identity.retained_bytes() < 1024);
+    let start = Instant::now();
+    for n in 0..10_000 {
+        assert!(i.store(i.hash(&format!("t{n}")), &verdict, start), "{n}");
+    }
+    assert!(!i.store(i.hash("one-more"), &verdict, start));
+    assert_eq!(i.cache_len(), 10_000);
+}
