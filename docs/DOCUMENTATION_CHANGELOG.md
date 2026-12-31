@@ -1,5 +1,11 @@
 # Changelog dokumentasi
 
+## Tindak lanjut setelah E2c — daftar test managed dan prosedur introspeksi — 31 Desember 2026
+
+- README: daftar file test end-to-end mode managed dan perintah `pytest` di sampingnya kini memuat `test_api_key.py`, `test_credential_redaction.py` dan `test_client_cert_managed.py`, sama dengan `control-plane.yml`.
+- Runbook managed: bagian baru 14d (token opak): menyimpan secret klien, mengatur policy `introspection`, merotasi secret klien, arti jawaban 401, 429, 503 (termasuk `overloaded`) dan 504 `deadline_exceeded`, serta tempat melihatnya (metrik, field log akses, event `introspection_unavailable`) dan batas pencabutan token. Isinya diturunkan dari bagian introspeksi di OPERATIONS; tidak ada angka kinerja baru.
+- Kode: kutipan nomor bagian spesifikasi desain ("E2 spec x.y") dihapus dari docstring Python; migrasi SQL tidak diubah karena checksum-nya tercatat per database. Daftar kapabilitas node tiruan di test control plane disamakan dengan node managed (31 nama).
+
 ## E2c — profil token JWT dan introspeksi token opak — 31 Desember 2026
 
 - Konfigurasi: policy baru `introspection` (endpoint HTTPS RFC 7662, `ca_file`, `issuer`, `audience`, `client_auth` dengan `client_secret_ref` atau `token_ref`, `timeout_ms`, `cache_ttl_seconds`, `negative_cache_seconds`, `max_cache_entries`, `max_in_flight`, `miss_limit_per_ip`, `identity`, `required_claims`, `allow_any_authenticated`, `forward_credential`) dan dua field `jwt` baru (`token_profile`, `required_claims`). Satu rute mengikat paling banyak satu policy bearer (`CONFLICTING_POLICIES`); policy ini hanya untuk node managed (`CAPABILITY_UNAVAILABLE` di standalone).
