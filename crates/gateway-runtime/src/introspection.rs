@@ -176,9 +176,10 @@ impl fmt::Debug for Client {
 /// - `abandon` hands them none, and each of them asks again (a call that was
 ///   never made);
 /// - dropped before either (the task panicked or was torn down with its
-///   runtime), it gives the miss charge back (when the transport had not
-///   returned yet: `call` clears the charge once it has) and hands every
-///   waiter the failure answer, so nobody waits for a call that will never end.
+///   runtime), it gives the miss charge back, unless `call` had settled it
+///   already (it clears the charge where it refunds or keeps it), and hands
+///   every waiter the failure answer, so nobody waits for a call that will
+///   never end.
 struct Flight {
     client: Arc<Client>,
     hash: gateway_policy::TokenHash,
@@ -463,11 +464,6 @@ impl Client {
         };
         drop(token);
         drop(permit);
-        // The transport returned: from here the charge is settled below (kept for an answer,
-        // given back for a failure), so a later panic must not give it back a second time or
-        // give back the charge of a call that was answered. The guard covers only a call
-        // whose transport never returned.
-        flight.charged = None;
         let call = started.elapsed();
         let verdict = body
             .map_err(CallError::as_str)
@@ -478,6 +474,8 @@ impl Client {
                 // answer: the charge is given back, so that an outage moves the clients
                 // behind one address to 503 and never to 429.
                 self.core.refund_miss(client_ip, now.monotonic);
+                // Settled: a panic after this point must not give it back a second time.
+                flight.charged = None;
                 self.unavailable(reason);
                 (
                     Err(Rejection::IntrospectionUnavailable),
@@ -485,6 +483,9 @@ impl Client {
                 )
             }
             Ok(verdict) => {
+                // The endpoint answered: the charge is kept, and a panic after this point must
+                // not give it back. A panic while the body was read (above) still does.
+                flight.charged = None;
                 // The time to live was worked out from the start of the request, so the
                 // entry is anchored there too: it ends by `exp` however long the call took.
                 self.core.store(hash, &verdict, now.monotonic);
