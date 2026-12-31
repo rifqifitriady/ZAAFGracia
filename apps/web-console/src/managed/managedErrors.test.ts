@@ -157,6 +157,7 @@ describe('write problem copy', () => {
     'secret_kind_mismatch',
     'secrets_too_large',
     'secret_busy',
+    'credential_set_unknown',
   ];
 
   it.each(WRITE_CODES)('has a sentence for %s that is not the neutral unknown one', (code) => {
@@ -168,13 +169,17 @@ describe('write problem copy', () => {
 
   it('says what to change for each code the publish and the rollback answer because of a secret or an audience', () => {
     expect(problemText('admin_audience_reuse')).toMatch(/issuer and audience/);
-    expect(problemText('admin_audience_reuse')).toMatch(/own audience/);
+    expect(problemText('admin_audience_reuse')).toMatch(/audience of your own API/);
     expect(problemText('secret_unavailable')).toMatch(/revoked|does not exist/);
-    expect(problemText('secret_unavailable')).toMatch(/new version/);
+    expect(problemText('secret_unavailable')).toMatch(/cannot be rolled back to/);
+    expect(problemText('secret_unavailable')).toMatch(/current version/);
     expect(problemText('secret_kind_mismatch')).toMatch(/another kind/);
     expect(problemText('secrets_too_large')).toMatch(/64 secrets/);
     expect(problemText('secrets_too_large')).toMatch(/3 MiB/);
-    expect(problemText('secret_busy')).toMatch(/try again/i);
+    expect(problemText('secrets_too_large')).not.toMatch(/snapshot/i);
+    expect(problemText('credential_set_unknown')).toMatch(/key set/);
+    expect(problemText('secret_busy').match(/try again/gi)).toHaveLength(1);
+    expect(problemText('secret_busy')).not.toMatch(/nothing was/i);
   });
 
   it('has no entry for the codes the console server never lets through: it answers request_invalid for them', () => {

@@ -51,7 +51,7 @@ const BEFORE_THE_WRITE = ['set_busy', 'validator_busy', 'secret_busy', 'idp_unav
 const READ_AGAIN = ['version_conflict', 'generation_conflict', 'rollout_not_open', 'precondition_required', 'if_match_invalid'];
 
 /**
- * `refused`: a 4xx, so nothing was written. `not_done`: 503 `set_busy`, `validator_busy` or `idp_unavailable`. `unknown`: no answer, a timeout,
+ * `refused`: a 4xx, so nothing was written. `not_done`: 503 `set_busy`, `validator_busy`, `secret_busy` or `idp_unavailable`. `unknown`: no answer, a timeout,
  * an answer that is not JSON, or a 5xx that does not say it came before the write. An unknown outcome carries no retry hint.
  * The text of an unknown outcome is for the log only: it names the code and can read as a failure, so the flows replace it
  * with a sentence that is true once the reads have finished.
