@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, NoAnswer } from '../../api/client';
 import { opsStrings } from '../../i18n/managedOps';
+import { problemText } from '../../managed/managedErrors';
 import { ManagedSessionContext } from '../../managed/ManagedContext';
 import { RECHECK_DELAY_MS } from '../../managed/publishFlow';
 import type { ManagedApi } from '../../managed/ManagedApi';
@@ -169,6 +170,15 @@ describe('the Rollback dialog', () => {
     expect(await within(dialog).findByText(t.invalidTitle)).toBeVisible();
     expect(within(dialog).getByText('/spec/routes/0')).toBeVisible();
     expect(within(dialog).getByText(/no such backend/)).toBeVisible();
+  });
+
+  it('lists the errors of any refusal that names them, such as a policy that reuses the sign-in audience', async () => {
+    mount(apiFor({ rollback: async () => { throw new ApiError(422, 'admin_audience_reuse', '', { code: 'admin_audience_reuse', errors: [{ code: 'ADMIN_AUDIENCE_REUSE', pointer: '/spec/policies/2', message: 'use the API own audience' }] }, null); } }));
+    const dialog = await openIt();
+    await userEvent.click(await within(dialog).findByRole('button', { name: t.confirm }));
+    expect(await within(dialog).findByText(problemText('admin_audience_reuse'))).toBeVisible();
+    expect(within(dialog).getByText('/spec/policies/2')).toBeVisible();
+    expect(within(dialog).getByText(/use the API own audience/)).toBeVisible();
   });
 
   it('says a 409 no_changes means the revision already equals the current one', async () => {
