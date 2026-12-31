@@ -13,6 +13,8 @@ mod events;
 mod generation;
 mod health;
 mod identity_headers;
+mod introspection;
+mod introspection_http;
 mod jwks_refresh;
 mod lifecycle;
 mod limits;
@@ -64,6 +66,11 @@ pub use health::{
     MAX_PROBE_HEAD_BYTES, MAX_PROBES_IN_FLIGHT, NO_HEALTHY_UPSTREAM, PassiveOutcome, PingoraProber,
     ProbeTarget, Prober, Reason, SplitMix, Transition, UpstreamHealth,
 };
+pub use introspection::{
+    Answer as IntrospectionAnswer, CallError as IntrospectionCallError,
+    Client as IntrospectionClient, IntrospectionSet, Transport as IntrospectionTransport, outcome,
+};
+pub use introspection_http::HttpsTransport;
 pub use jwks_refresh::{JWKS_REFRESH_THREAD, JwksRefreshers};
 pub use lifecycle::{Drain, GENERATION_DRAINED, Lifecycle};
 pub use limits::{InFlight, InFlightPermit, request_head_bytes};

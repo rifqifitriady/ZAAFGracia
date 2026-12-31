@@ -9,7 +9,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use gateway_config::{DEFAULT_SCOPE_CLAIMS, DEFAULT_TENANT, JwtIdentity};
+use gateway_config::{
+    DEFAULT_INTROSPECTION_SCOPE_CLAIMS, DEFAULT_SCOPE_CLAIMS, DEFAULT_TENANT, JwtIdentity,
+};
 pub use gateway_config::{is_consumer_id, is_slug};
 use serde_json::{Map, Value};
 
@@ -62,8 +64,9 @@ pub struct Identity {
     pub method: AuthMethod,
     /// The token's `sub` (without control characters, at most 256 bytes).
     pub subject: String,
-    /// `jwt:<sub>` when `sub` is a consumer id (`is_consumer_id`), else none:
-    /// a consumer rule then matches nothing.
+    /// `<method>:<sub>` (`jwt:alice`, `introspection:alice`) when `sub` is a
+    /// consumer id (`is_consumer_id`), else none: a consumer rule then matches
+    /// nothing.
     pub consumer: Option<Arc<str>>,
     pub tenant: Arc<str>,
     /// Sorted, without duplicates.
@@ -119,6 +122,9 @@ pub struct IdentityInvalid;
 /// Where the identity of a JWT comes from, with the defaults resolved.
 #[derive(Debug, Clone)]
 pub struct IdentityRules {
+    /// The method of the identities this builds: `Jwt`, or `Introspection` for
+    /// an `introspection` policy.
+    method: AuthMethod,
     scope_claims: Vec<String>,
     role_path: Vec<String>,
     tenant_claim: Option<String>,
@@ -149,6 +155,30 @@ impl IdentityRules {
         )
     }
 
+    /// The rules of an `introspection` policy: the same block as a `jwt`
+    /// policy, read from the introspection response, with `scope` alone as the
+    /// default scope claim (RFC 7662 has no `scp`) and the method
+    /// `introspection`.
+    pub fn for_introspection(identity: Option<&JwtIdentity>) -> Self {
+        let mut rules = match identity {
+            None => Self::disabled(),
+            Some(identity) => Self::build(
+                identity.scope_claims.clone().unwrap_or_else(|| {
+                    DEFAULT_INTROSPECTION_SCOPE_CLAIMS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect()
+                }),
+                identity.role_claim.clone().unwrap_or_default(),
+                identity.tenant_claim.clone(),
+                identity.claims.clone(),
+                identity.forward.unwrap_or(false),
+            ),
+        };
+        rules.method = AuthMethod::Introspection;
+        rules
+    }
+
     fn build(
         scope_claims: Vec<String>,
         role_path: Vec<String>,
@@ -157,6 +187,7 @@ impl IdentityRules {
         forward: bool,
     ) -> Self {
         Self {
+            method: AuthMethod::Jwt,
             scope_claims,
             role_path,
             tenant_claim,
@@ -177,8 +208,9 @@ impl IdentityRules {
         self
     }
 
-    /// The identity of a token whose signature and claims were validated:
-    /// `claims` must be the claim set of a `Verified` token.
+    /// The identity of a token whose signature and claims were validated
+    /// (`claims` is the claim set of a `Verified` token), or of an active
+    /// introspection response.
     pub fn extract(
         &self,
         policy_id: &str,
@@ -191,8 +223,9 @@ impl IdentityRules {
         let retained = self.retained(claims)?;
         Ok(Identity {
             policy_id: policy_id.to_string(),
-            method: AuthMethod::Jwt,
-            consumer: is_consumer_id(&subject).then(|| Arc::from(format!("jwt:{subject}"))),
+            method: self.method,
+            consumer: is_consumer_id(&subject)
+                .then(|| Arc::from(format!("{}:{subject}", self.method.as_str()))),
             subject,
             tenant,
             scopes,

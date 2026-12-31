@@ -711,6 +711,7 @@ dependencies = [
  "gateway-lua",
  "gateway-policy",
  "gateway-telemetry",
+ "http",
  "httpdate",
  "hyper-util",
  "log",

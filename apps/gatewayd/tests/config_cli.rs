@@ -1673,6 +1673,108 @@ fn explain_lists_a_client_certificate_policy_beside_an_api_key_policy() {
     );
 }
 
+/// `gateway.json` with an introspection policy (and an authorization policy)
+/// on its route; `client_auth` is the policy's own block. Each test passes its own
+/// file name, because tests run in parallel and share the temporary directory.
+fn introspection_document(file_name: &str, client_auth: Value) -> PathBuf {
+    let mut doc: Value =
+        serde_json::from_slice(&std::fs::read(example("gateway.json")).unwrap()).unwrap();
+    let policies = doc["spec"]["policies"].as_array_mut().unwrap();
+    policies.push(json!({
+        "id": "partner-idp", "kind": "introspection",
+        "endpoint": "https://idp.example.test/introspect",
+        "issuer": "https://idp.example.test", "audience": "orders",
+        "client_auth": client_auth, "identity": {}
+    }));
+    policies.push(json!({
+        "id": "partner-authz", "kind": "authorization", "require": {"scopes_any": ["orders:read"]}
+    }));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["ip-limit", "partner-idp", "partner-authz"]);
+    temp_file(file_name, &serde_json::to_vec(&doc).unwrap())
+}
+
+#[test]
+fn explain_names_an_introspection_policy_as_such_and_not_as_a_jwt_policy() {
+    let path = introspection_document(
+        "introspection-explain.json",
+        json!({"type": "client_secret_basic", "client_id": "gateway",
+               "client_secret_ref": "idp-client-secret"}),
+    );
+    let args = [
+        "explain",
+        "--config",
+        path.to_str().unwrap(),
+        "--host",
+        "api.localhost",
+        "--method",
+        "GET",
+        "--path",
+        "/api/orders",
+    ];
+    let out = gatewayd(&[&args[..], &["--output", "json"]].concat());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(
+        stdout_json(&out)["authentication"],
+        json!({
+            "authenticators": [{"policy_id": "partner-idp", "method": "introspection"}],
+            "authorization_policy_ids": ["partner-authz"]
+        })
+    );
+    let text = String::from_utf8_lossy(&gatewayd(&args).stdout).to_string();
+    assert!(
+        text.contains("authentication: token introspection `partner-idp`"),
+        "{text}"
+    );
+    assert!(!text.contains("JWT"), "{text}");
+    // Never a secret reference, and never a value.
+    assert!(!text.contains("idp-client-secret"), "{text}");
+}
+
+#[test]
+fn check_reports_the_secret_references_of_an_introspection_policy_as_unresolved() {
+    for (client_auth, pointer) in [
+        (
+            json!({"type": "client_secret_basic", "client_id": "gateway",
+                   "client_secret_ref": "idp-client-secret"}),
+            "/spec/policies/1/client_auth/client_secret_ref",
+        ),
+        (
+            json!({"type": "bearer", "token_ref": "idp-token"}),
+            "/spec/policies/1/client_auth/token_ref",
+        ),
+    ] {
+        let path = introspection_document("introspection-check.json", client_auth);
+        let out = gatewayd(&[
+            "check",
+            "--config",
+            path.to_str().unwrap(),
+            "--output",
+            "json",
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        let body = stdout_json(&out);
+        let unresolved: Vec<&Value> = body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] == "SECRET_REF_UNRESOLVED")
+            .collect();
+        assert_eq!(unresolved.len(), 1, "{body}");
+        assert_eq!(unresolved[0]["pointer"], pointer);
+        assert!(
+            unresolved[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("the secret is resolved when the revision is published"),
+        );
+    }
+}
+
 #[test]
 fn explain_names_the_key_set_of_a_client_certificate_policy_that_has_one() {
     let mut doc: Value = serde_json::from_slice(&std::fs::read(key_document()).unwrap()).unwrap();

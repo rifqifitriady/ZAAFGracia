@@ -6,6 +6,7 @@ import {
   KeySquare,
   Pencil,
   Plus,
+  ScanSearch,
   ShieldBan,
   ShieldCheck,
   Stamp,
@@ -41,6 +42,7 @@ const ICONS: Record<PolicyKind, LucideIcon> = {
   response_cache: Database,
   api_key: KeySquare,
   client_cert: Stamp,
+  introspection: ScanSearch,
 };
 
 /** At most three origins, then "+N more". */
@@ -136,6 +138,23 @@ function Facts({ policy }: { policy: Policy }) {
           <div>
             <dt>{t.certRevoked}</dt>
             <dd>{(policy.revoked ?? []).length === 0 ? t.none : t.certEntries((policy.revoked ?? []).length)}</dd>
+          </div>
+        </>
+      );
+    case 'introspection':
+      return (
+        <>
+          <div>
+            <dt>{t.issuer}</dt>
+            <dd>{policy.issuer}</dd>
+          </div>
+          <div>
+            <dt>{t.audience}</dt>
+            <dd>{policy.audience}</dd>
+          </div>
+          <div>
+            <dt>{t.introspectionEndpoint}</dt>
+            <dd className="mono">{policy.endpoint}</dd>
           </div>
         </>
       );
@@ -270,6 +289,7 @@ export function PoliciesPage() {
                 { value: 'api_key', label: t.filterApiKey, count: count('api_key') },
                 { value: 'response_cache', label: t.filterResponseCache, count: count('response_cache') },
                 { value: 'client_cert', label: t.filterClientCert, count: count('client_cert') },
+                { value: 'introspection', label: t.filterIntrospection, count: count('introspection') },
               ]}
             />
           </div>
@@ -323,6 +343,7 @@ export function PoliciesPage() {
                     {policy.kind === 'authorization' && <p className={r.note}>{t.authorizationNote}</p>}
                     {policy.kind === 'api_key' && <p className={r.note}>{t.apiKeyNote}</p>}
                     {policy.kind === 'client_cert' && <p className={r.note}>{t.clientCertNote}</p>}
+                    {policy.kind === 'introspection' && <p className={r.note}>{t.introspectionNote}</p>}
                     {blocked?.id === policy.id && (
                       <p className={r.blocked} role="alert">
                         {t.deleteBlocked(blocked.routes)}

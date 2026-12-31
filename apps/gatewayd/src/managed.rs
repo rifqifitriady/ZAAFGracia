@@ -387,8 +387,9 @@ fn load_snapshot(bootstrap: &Bootstrap, bytes: &[u8]) -> Result<Loaded, Vec<Prob
 /// The node-local paths a snapshot names, absolute, with their pointers:
 /// `plugin_root` resolves against the bootstrap directory (as the runtime
 /// resolves it in managed mode), TLS files against the working directory
-/// (as `listener_tls` and the upstream CA bundle open them), and a plugin
-/// server's `socket_path` is absolute by schema, so it is taken as written.
+/// (as `listener_tls` and the upstream CA bundle open them; so does the CA
+/// bundle of an introspection policy), and a plugin server's `socket_path` is
+/// absolute by schema, so it is taken as written.
 fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String, PathBuf)> {
     let spec = &config.native.spec;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -437,6 +438,15 @@ fn snapshot_paths(bootstrap: &Bootstrap, config: &CompiledConfig) -> Vec<(String
             format!("/spec/plugin_servers/{i}/socket_path"),
             PathBuf::from(&server.socket_path),
         ));
+    }
+    // The CA bundle an introspection endpoint is verified against is read at
+    // every reload, so it is confined like the other CA files.
+    for (i, policy) in spec.policies.iter().enumerate() {
+        if let gateway_config::Policy::Introspection(introspection) = policy
+            && let Some(ca_file) = &introspection.ca_file
+        {
+            paths.push((format!("/spec/policies/{i}/ca_file"), cwd.join(ca_file)));
+        }
     }
     paths
 }
@@ -1160,6 +1170,8 @@ mod tests {
             "credential_sets",
             "api_key",
             "client_cert_sets",
+            "introspection",
+            "jwt_profile",
         ] {
             assert!(names.contains(&name), "{name}");
         }
@@ -2158,6 +2170,40 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn an_introspection_ca_file_is_confined_like_the_other_files_of_the_node() {
+        let b = bootstrap();
+        let codes = |ca_file: &'static str| -> Vec<(String, String)> {
+            let bytes = minimal(|doc| {
+                doc["spec"]["policies"] = json!([{
+                    "id": "idp", "kind": "introspection",
+                    "endpoint": "https://idp.example.test/introspect",
+                    "issuer": "https://idp.example.test", "audience": "orders",
+                    "client_auth": {"type": "bearer", "token_ref": "idp-token"},
+                    "allow_any_authenticated": true,
+                    "ca_file": ca_file
+                }]);
+                doc["spec"]["routes"][0]["policy_ids"] = json!(["idp"]);
+            });
+            match load_snapshot(&b, &bytes) {
+                Ok(_) => vec![],
+                Err(problems) => problems
+                    .into_iter()
+                    .map(|p| (p.code.to_string(), p.pointer))
+                    .collect(),
+            }
+        };
+        assert!(codes("/etc/gateway/idp-ca.pem").is_empty());
+        let refused = [(
+            "PATH_NOT_ALLOWED".to_string(),
+            "/spec/policies/0/ca_file".to_string(),
+        )];
+        assert_eq!(codes("/etc/elsewhere/idp-ca.pem"), refused);
+        assert_eq!(codes("/etc/gateway/../../root/idp-ca.pem"), refused);
+        // The node's own control-plane CA file can never be named: use a separate file.
+        assert_eq!(codes("/etc/gateway/ca.pem"), refused);
     }
 
     fn first_apply() -> (

@@ -135,8 +135,9 @@ pub enum PolicyOutcome {
     Forbidden,
     /// The policy could not decide (for example JWKS unavailable).
     Unavailable,
-    /// An API key set is missing or too old to decide; `reason` is
-    /// `unavailable` or `stale_set`. The response is 503.
+    /// A credential source needed for the decision is missing or too old: an
+    /// API key set (`unavailable` or `stale_set`) or an unreachable
+    /// introspection endpoint (`unavailable`). The response is 503.
     CredentialsUnavailable {
         reason: &'static str,
     },

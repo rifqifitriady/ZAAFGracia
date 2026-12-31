@@ -1,0 +1,3616 @@
+{
+  "$comment": "Parity cases for the configuration shapes of the introspection policy and the jwt `token_profile` and `required_claims` fields. The JSON Schema (contracts/config/native-v1alpha1.schema.json) and the Rust parser (gateway_config::parse_config) must give each case the verdict written here. Consumed by crates/gateway-config/tests/introspection_config_parity.rs and apps/web-console/src/schema/introspectionConfigParity.test.ts. A case whose two verdicts differ carries a `divergence`. A refusal by parse_config names the code and the pointer of its first problem in `rust_problem`. A case with `compile` is also held to that verdict by compile_config; `compile_code` names the problem code a refusal carries and `compile_pointer` its pointer.",
+  "version": 1,
+  "base": {
+    "apiVersion": "gateway.example.org/v1alpha1",
+    "kind": "GatewayConfig",
+    "metadata": {
+      "name": "parity"
+    },
+    "spec": {
+      "listeners": [
+        {
+          "id": "http",
+          "address": "127.0.0.1:8080",
+          "protocol": "HTTP",
+          "http2": false
+        }
+      ],
+      "admin": {
+        "socket_path": "/run/gateway/admin.sock"
+      },
+      "telemetry": {
+        "metrics_address": "127.0.0.1:9090",
+        "log_level": "info"
+      },
+      "limits": {
+        "max_in_flight": 1024,
+        "max_header_bytes": 32768,
+        "max_body_bytes": 16777216
+      },
+      "timeouts": {
+        "connect_ms": 1000,
+        "upstream_header_ms": 5000,
+        "idle_ms": 60000,
+        "total_ms": 30000
+      },
+      "backends": [
+        {
+          "id": "echo",
+          "protocol": "HTTP1",
+          "load_balancing": "round_robin",
+          "endpoints": [
+            {
+              "address": "127.0.0.1:9000",
+              "weight": 1
+            }
+          ],
+          "tls": {
+            "enabled": false
+          }
+        }
+      ],
+      "routes": [
+        {
+          "id": "echo-route",
+          "listener_id": "http",
+          "hostnames": [
+            "api.localhost"
+          ],
+          "matches": [
+            {
+              "path": {
+                "type": "PathPrefix",
+                "value": "/api"
+              },
+              "methods": [
+                "GET",
+                "POST"
+              ]
+            }
+          ],
+          "action": {
+            "type": "forward",
+            "backend_refs": [
+              {
+                "backend_id": "echo",
+                "weight": 1
+              }
+            ]
+          },
+          "policy_ids": [],
+          "plugin_ids": []
+        }
+      ],
+      "policies": [],
+      "plugins": []
+    }
+  },
+  "cases": [
+    {
+      "id": "intro_minimal",
+      "what": "an introspection policy with the required fields only",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_bearer_auth",
+      "what": "a bearer client credential",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer",
+              "token_ref": "idp-token"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_every_field",
+      "what": "every optional field set",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "ca_file": "/etc/gateway/idp-ca.pem",
+            "timeout_ms": 800,
+            "cache_ttl_seconds": 60,
+            "negative_cache_seconds": 10,
+            "max_cache_entries": 5000,
+            "max_in_flight": 16,
+            "miss_limit_per_ip": 30,
+            "allow_any_authenticated": true,
+            "forward_credential": false,
+            "identity": {
+              "scope_claims": [
+                "scope"
+              ],
+              "role_claim": [
+                "realm_access",
+                "roles"
+              ],
+              "tenant_claim": "tid",
+              "claims": [
+                "dept"
+              ],
+              "forward": true
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_identity_empty_scope_claims",
+      "what": "identity.scope_claims may be empty: no scopes are read",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": {
+              "scope_claims": []
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_missing_endpoint",
+      "what": "endpoint is required",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/endpoint"
+      ]
+    },
+    {
+      "id": "intro_missing_issuer",
+      "what": "issuer is required",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/issuer"
+      ]
+    },
+    {
+      "id": "intro_missing_audience",
+      "what": "audience is required",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/audience"
+      ]
+    },
+    {
+      "id": "intro_missing_client_auth",
+      "what": "client_auth is required",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/client_auth"
+      ]
+    },
+    {
+      "id": "intro_unknown_field",
+      "what": "an unknown field",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "jwks_url": "https://idp.example.test/jwks"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/jwks_url"
+      ]
+    },
+    {
+      "id": "intro_unknown_ca_ref",
+      "what": "an introspection policy takes ca_file only: ca_ref is an unknown field",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "ca_ref": "idp-ca"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/ca_ref"
+      ]
+    },
+    {
+      "id": "intro_unknown_client_auth_field",
+      "what": "an unknown field inside client_auth",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer",
+              "token_ref": "idp-token",
+              "scheme": "Bearer"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/client_auth"
+      ]
+    },
+    {
+      "id": "intro_endpoint_http",
+      "what": "http is refused",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "http://idp.example.test/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/endpoint"
+      ]
+    },
+    {
+      "id": "intro_endpoint_2048",
+      "what": "2048 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_endpoint_2049",
+      "what": "2049 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/endpoint"
+      ]
+    },
+    {
+      "id": "intro_endpoint_ip_literal",
+      "what": "an IP literal host is a compile refusal (the rules of jwks_url)",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://192.0.2.10/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "INVALID_VALUE",
+      "compile_pointer": "/spec/policies/0/endpoint"
+    },
+    {
+      "id": "intro_endpoint_user_info",
+      "what": "user info in the URL is a compile refusal",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://user:pw@idp.example.test/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "INVALID_VALUE",
+      "compile_pointer": "/spec/policies/0/endpoint"
+    },
+    {
+      "id": "intro_endpoint_fragment",
+      "what": "a fragment is a compile refusal",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/introspect#x",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "INVALID_VALUE",
+      "compile_pointer": "/spec/policies/0/endpoint"
+    },
+    {
+      "id": "intro_endpoint_port",
+      "what": "an explicit port",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test:8443/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "intro_timeout_ms_min",
+      "what": "timeout_ms at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": 100
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_timeout_ms_max",
+      "what": "timeout_ms at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": 5000
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_timeout_ms_below",
+      "what": "timeout_ms below its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": 99
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/timeout_ms"
+      ]
+    },
+    {
+      "id": "intro_timeout_ms_above",
+      "what": "timeout_ms above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": 5001
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/timeout_ms"
+      ]
+    },
+    {
+      "id": "intro_cache_ttl_seconds_min",
+      "what": "cache_ttl_seconds at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "cache_ttl_seconds": 0
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_cache_ttl_seconds_max",
+      "what": "cache_ttl_seconds at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "cache_ttl_seconds": 300
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_cache_ttl_seconds_above",
+      "what": "cache_ttl_seconds above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "cache_ttl_seconds": 301
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/cache_ttl_seconds"
+      ]
+    },
+    {
+      "id": "intro_negative_cache_seconds_min",
+      "what": "negative_cache_seconds at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "negative_cache_seconds": 0
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_negative_cache_seconds_max",
+      "what": "negative_cache_seconds at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "negative_cache_seconds": 60
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_negative_cache_seconds_above",
+      "what": "negative_cache_seconds above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "negative_cache_seconds": 61
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/negative_cache_seconds"
+      ]
+    },
+    {
+      "id": "intro_max_cache_entries_min",
+      "what": "max_cache_entries at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_cache_entries": 100
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_max_cache_entries_max",
+      "what": "max_cache_entries at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_cache_entries": 100000
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_max_cache_entries_below",
+      "what": "max_cache_entries below its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_cache_entries": 99
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/max_cache_entries"
+      ]
+    },
+    {
+      "id": "intro_max_cache_entries_above",
+      "what": "max_cache_entries above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_cache_entries": 100001
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/max_cache_entries"
+      ]
+    },
+    {
+      "id": "intro_max_in_flight_min",
+      "what": "max_in_flight at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_in_flight": 1
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_max_in_flight_max",
+      "what": "max_in_flight at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_in_flight": 256
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_max_in_flight_below",
+      "what": "max_in_flight below its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_in_flight": 0
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/max_in_flight"
+      ]
+    },
+    {
+      "id": "intro_max_in_flight_above",
+      "what": "max_in_flight above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "max_in_flight": 257
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/max_in_flight"
+      ]
+    },
+    {
+      "id": "intro_miss_limit_per_ip_min",
+      "what": "miss_limit_per_ip at its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "miss_limit_per_ip": 1
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_miss_limit_per_ip_max",
+      "what": "miss_limit_per_ip at its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "miss_limit_per_ip": 1000
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_miss_limit_per_ip_below",
+      "what": "miss_limit_per_ip below its minimum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "miss_limit_per_ip": 0
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/miss_limit_per_ip"
+      ]
+    },
+    {
+      "id": "intro_miss_limit_per_ip_above",
+      "what": "miss_limit_per_ip above its maximum",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "miss_limit_per_ip": 1001
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/miss_limit_per_ip"
+      ]
+    },
+    {
+      "id": "intro_timeout_float",
+      "what": "a float is not an integer",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": 1500.5
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/timeout_ms"
+      ]
+    },
+    {
+      "id": "intro_timeout_string",
+      "what": "a string is not an integer",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": "1500"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/timeout_ms"
+      ]
+    },
+    {
+      "id": "intro_timeout_negative",
+      "what": "a negative number",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "timeout_ms": -1
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/timeout_ms"
+      ]
+    },
+    {
+      "id": "intro_ca_file_empty",
+      "what": "an empty ca_file",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "ca_file": ""
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/ca_file"
+      ]
+    },
+    {
+      "id": "intro_ca_file_512",
+      "what": "512 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "ca_file": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_ca_file_513",
+      "what": "513 characters",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "ca_file": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/ca_file"
+      ]
+    },
+    {
+      "id": "intro_issuer_empty",
+      "what": "an empty issuer",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/issuer"
+      ]
+    },
+    {
+      "id": "intro_audience_empty",
+      "what": "an empty audience",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/audience"
+      ]
+    },
+    {
+      "id": "intro_auth_unknown_type",
+      "what": "an unknown client_auth type",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "private_key_jwt",
+              "token_ref": "idp-token"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/client_auth/type"
+      ]
+    },
+    {
+      "id": "intro_auth_basic_without_id",
+      "what": "client_secret_basic without client_id",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/client_auth/client_id"
+      ]
+    },
+    {
+      "id": "intro_auth_basic_without_secret",
+      "what": "client_secret_basic without a secret reference",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/client_auth/client_secret_ref"
+      ]
+    },
+    {
+      "id": "intro_auth_bearer_without_ref",
+      "what": "bearer without token_ref",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "MISSING_FIELD",
+        "/spec/policies/0/client_auth/token_ref"
+      ]
+    },
+    {
+      "id": "intro_auth_secret_ref_uppercase",
+      "what": "a secret reference is a lowercase slug",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "IDP-Secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/client_auth/client_secret_ref"
+      ]
+    },
+    {
+      "id": "intro_auth_secret_value_inline",
+      "what": "a literal secret under the reference name is still only an identifier: a value with a space is refused",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "hunter2 hunter2"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/client_auth/client_secret_ref"
+      ]
+    },
+    {
+      "id": "intro_auth_literal_secret",
+      "what": "a literal client secret is an unknown field, never an alternative to the reference",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret": "a-literal-secret-value"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/client_auth"
+      ]
+    },
+    {
+      "id": "intro_auth_literal_token",
+      "what": "a literal token is an unknown field, never an alternative to the reference",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer",
+              "token": "a-literal-token-value"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/client_auth"
+      ]
+    },
+    {
+      "id": "intro_auth_both_secret_and_token",
+      "what": "a bearer credential with a client_id is an unknown field",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer",
+              "token_ref": "idp-token",
+              "client_id": "gateway"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/client_auth"
+      ]
+    },
+    {
+      "id": "intro_auth_client_id_empty",
+      "what": "an empty client_id",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/client_auth/client_id"
+      ]
+    },
+    {
+      "id": "intro_auth_client_id_space",
+      "what": "a client_id with a space",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "my client",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/client_auth/client_id"
+      ]
+    },
+    {
+      "id": "intro_auth_token_ref_uppercase",
+      "what": "a token reference is a lowercase slug",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "bearer",
+              "token_ref": "IDP"
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/client_auth/token_ref"
+      ]
+    },
+    {
+      "id": "intro_allow_any_string",
+      "what": "allow_any_authenticated is a boolean",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": "yes"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/allow_any_authenticated"
+      ]
+    },
+    {
+      "id": "intro_forward_credential_string",
+      "what": "forward_credential is a boolean",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "forward_credential": "no"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/forward_credential"
+      ]
+    },
+    {
+      "id": "intro_identity_unknown_field",
+      "what": "an unknown identity field",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": {
+              "scope_claim": [
+                "scope"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/identity/scope_claim"
+      ]
+    },
+    {
+      "id": "intro_identity_role_path_5",
+      "what": "a role path of five names",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": {
+              "role_claim": [
+                "a",
+                "b",
+                "c",
+                "d",
+                "e"
+              ]
+            }
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/identity/role_claim"
+      ]
+    },
+    {
+      "id": "intro_identity_null",
+      "what": "an explicit null identity",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": null
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "serde reads an explicit null as an absent optional; the schema refuses null"
+    },
+    {
+      "id": "bind_intro_with_authorization",
+      "what": "an introspection policy and an authorization policy on one route",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": {}
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "scopes_any": [
+                "orders:read"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "bind_intro_allow_any",
+      "what": "an introspection policy that allows any authenticated caller",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "bind_intro_alone",
+      "what": "an introspection policy with neither an authorization policy nor allow_any_authenticated",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids"
+    },
+    {
+      "id": "bind_intro_allow_any_false",
+      "what": "allow_any_authenticated false is the same as absent",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": false
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids"
+    },
+    {
+      "id": "bind_intro_and_jwt",
+      "what": "a jwt and an introspection policy on one route",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30
+          },
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "jwt",
+              "intro"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "CONFLICTING_POLICIES",
+      "compile_pointer": "/spec/routes/0/policy_ids"
+    },
+    {
+      "id": "bind_two_intro",
+      "what": "two introspection policies on one route",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          },
+          {
+            "id": "intro2",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "intro2"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "CONFLICTING_POLICIES",
+      "compile_pointer": "/spec/routes/0/policy_ids"
+    },
+    {
+      "id": "bind_authz_alone",
+      "what": "an authorization policy with no authenticator",
+      "spec": {
+        "policies": [
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "scopes_any": [
+                "orders:read"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/0"
+    },
+    {
+      "id": "bind_authz_scope_without_identity",
+      "what": "a scope rule on a policy with no identity block can never match",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "scopes_any": [
+                "orders:read"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/1"
+    },
+    {
+      "id": "bind_authz_consumer_introspection",
+      "what": "a deny entry of the introspection method",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "consumers_any": [
+                "introspection:mallory"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "bind_authz_consumer_jwt_method",
+      "what": "a deny entry of the jwt method on a route that authenticates by introspection is dead",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "deny": {
+              "consumers_any": [
+                "jwt:mallory"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/1"
+    },
+    {
+      "id": "bind_authz_roles_without_role_claim",
+      "what": "a role rule needs identity.role_claim on the introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            }
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "roles_any": [
+                "ops"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/1"
+    },
+    {
+      "id": "bind_authz_roles_with_role_claim",
+      "what": "a role rule with identity.role_claim",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "identity": {
+              "role_claim": [
+                "roles"
+              ]
+            }
+          },
+          {
+            "id": "authz",
+            "kind": "authorization",
+            "require": {
+              "roles_any": [
+                "ops"
+              ]
+            }
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "authz"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "bind_rate_consumer_with_intro",
+      "what": "a consumer rate limit on a route that authenticates by introspection",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          },
+          {
+            "id": "rl",
+            "kind": "local_rate_limit",
+            "rate_per_second": 5,
+            "burst": 5,
+            "key": "consumer"
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "rl"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "accept"
+    },
+    {
+      "id": "bind_rate_subject_with_intro",
+      "what": "a jwt_subject rate limit needs a jwt policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "allow_any_authenticated": true
+          },
+          {
+            "id": "rl",
+            "kind": "local_rate_limit",
+            "rate_per_second": 5,
+            "burst": 5,
+            "key": "jwt_subject"
+          }
+        ],
+        "routes": [
+          {
+            "id": "echo-route",
+            "listener_id": "http",
+            "hostnames": [
+              "api.localhost"
+            ],
+            "matches": [
+              {
+                "path": {
+                  "type": "PathPrefix",
+                  "value": "/api"
+                },
+                "methods": [
+                  "GET",
+                  "POST"
+                ]
+              }
+            ],
+            "action": {
+              "type": "forward",
+              "backend_refs": [
+                {
+                  "backend_id": "echo",
+                  "weight": 1
+                }
+              ]
+            },
+            "policy_ids": [
+              "intro",
+              "rl"
+            ],
+            "plugin_ids": []
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept",
+      "compile": "refuse",
+      "compile_code": "MISSING_DEPENDENCY",
+      "compile_pointer": "/spec/routes/0/policy_ids/1"
+    },
+    {
+      "id": "jwt_profile_generic",
+      "what": "token_profile generic",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "token_profile": "generic"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "jwt_profile_rfc9068",
+      "what": "token_profile rfc9068",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "token_profile": "rfc9068"
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "jwt_profile_unknown",
+      "what": "an unknown token_profile",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "token_profile": "rfc9068-strict"
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "INVALID_VALUE",
+        "/spec/policies/0/token_profile"
+      ]
+    },
+    {
+      "id": "jwt_profile_null",
+      "what": "an explicit null token_profile",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "token_profile": null
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "accept",
+      "divergence": "serde reads an explicit null as an absent optional; the schema refuses null"
+    },
+    {
+      "id": "jwt_required_claims_one",
+      "what": "one required claim",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "token_use",
+                "one_of": [
+                  "access"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "jwt_required_claims_8",
+      "what": "eight required claims",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c0",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c1",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c2",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c3",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c4",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c5",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c6",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c7",
+                "one_of": [
+                  "v"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "jwt_required_claims_9",
+      "what": "nine required claims",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c0",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c1",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c2",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c3",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c4",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c5",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c6",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c7",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c8",
+                "one_of": [
+                  "v"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims"
+      ]
+    },
+    {
+      "id": "jwt_required_claims_empty",
+      "what": "an empty list",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": []
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims"
+      ]
+    },
+    {
+      "id": "jwt_required_one_of_16",
+      "what": "sixteen values",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "v0",
+                  "v1",
+                  "v2",
+                  "v3",
+                  "v4",
+                  "v5",
+                  "v6",
+                  "v7",
+                  "v8",
+                  "v9",
+                  "v10",
+                  "v11",
+                  "v12",
+                  "v13",
+                  "v14",
+                  "v15"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "jwt_required_one_of_17",
+      "what": "seventeen values",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "v0",
+                  "v1",
+                  "v2",
+                  "v3",
+                  "v4",
+                  "v5",
+                  "v6",
+                  "v7",
+                  "v8",
+                  "v9",
+                  "v10",
+                  "v11",
+                  "v12",
+                  "v13",
+                  "v14",
+                  "v15",
+                  "v16"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/one_of"
+      ]
+    },
+    {
+      "id": "jwt_required_one_of_empty",
+      "what": "no values",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": []
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/one_of"
+      ]
+    },
+    {
+      "id": "jwt_required_one_of_duplicate",
+      "what": "a duplicate value",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "a",
+                  "a"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/one_of/1"
+      ]
+    },
+    {
+      "id": "jwt_required_name_empty",
+      "what": "an empty claim name",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "",
+                "one_of": [
+                  "a"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/name"
+      ]
+    },
+    {
+      "id": "jwt_required_unknown_field",
+      "what": "an unknown field in an entry",
+      "spec": {
+        "policies": [
+          {
+            "id": "jwt",
+            "kind": "jwt",
+            "algorithm": "RS256",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "jwks_url": "https://idp.example.test/jwks",
+            "refresh_seconds": 300,
+            "max_stale_seconds": 900,
+            "clock_skew_seconds": 30,
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "a"
+                ],
+                "op": "eq"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/required_claims/0/op"
+      ]
+    },
+    {
+      "id": "intro_required_claims_one",
+      "what": "one required claim on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "token_use",
+                "one_of": [
+                  "access"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_required_claims_8",
+      "what": "eight required claims on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c0",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c1",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c2",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c3",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c4",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c5",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c6",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c7",
+                "one_of": [
+                  "v"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_required_claims_9",
+      "what": "nine required claims on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c0",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c1",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c2",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c3",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c4",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c5",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c6",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c7",
+                "one_of": [
+                  "v"
+                ]
+              },
+              {
+                "name": "c8",
+                "one_of": [
+                  "v"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims"
+      ]
+    },
+    {
+      "id": "intro_required_claims_empty",
+      "what": "an empty list on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": []
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims"
+      ]
+    },
+    {
+      "id": "intro_required_one_of_16",
+      "what": "sixteen values on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "v0",
+                  "v1",
+                  "v2",
+                  "v3",
+                  "v4",
+                  "v5",
+                  "v6",
+                  "v7",
+                  "v8",
+                  "v9",
+                  "v10",
+                  "v11",
+                  "v12",
+                  "v13",
+                  "v14",
+                  "v15"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "accept",
+      "rust": "accept"
+    },
+    {
+      "id": "intro_required_one_of_17",
+      "what": "seventeen values on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "v0",
+                  "v1",
+                  "v2",
+                  "v3",
+                  "v4",
+                  "v5",
+                  "v6",
+                  "v7",
+                  "v8",
+                  "v9",
+                  "v10",
+                  "v11",
+                  "v12",
+                  "v13",
+                  "v14",
+                  "v15",
+                  "v16"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/one_of"
+      ]
+    },
+    {
+      "id": "intro_required_one_of_empty",
+      "what": "no values on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": []
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/one_of"
+      ]
+    },
+    {
+      "id": "intro_required_name_empty",
+      "what": "an empty claim name on an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "",
+                "one_of": [
+                  "a"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "SCHEMA_VIOLATION",
+        "/spec/policies/0/required_claims/0/name"
+      ]
+    },
+    {
+      "id": "intro_required_unknown_field",
+      "what": "an unknown field in an entry of an introspection policy",
+      "spec": {
+        "policies": [
+          {
+            "id": "intro",
+            "kind": "introspection",
+            "endpoint": "https://idp.example.test/oauth2/introspect",
+            "issuer": "https://idp.example.test",
+            "audience": "orders",
+            "client_auth": {
+              "type": "client_secret_basic",
+              "client_id": "gateway",
+              "client_secret_ref": "idp-client-secret"
+            },
+            "required_claims": [
+              {
+                "name": "c",
+                "one_of": [
+                  "a"
+                ],
+                "op": "eq"
+              }
+            ]
+          }
+        ]
+      },
+      "schema": "refuse",
+      "rust": "refuse",
+      "rust_problem": [
+        "UNKNOWN_FIELD",
+        "/spec/policies/0/required_claims/0/op"
+      ]
+    }
+  ]
+}

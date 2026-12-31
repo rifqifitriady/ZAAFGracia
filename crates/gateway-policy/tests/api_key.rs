@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gateway_config::{
-    ApiKeyPolicy, AuthorizationPolicy, CredentialSetDecl, CredentialSetKind, JwtAlgorithm,
-    JwtPolicy, Policy, WhenStale,
+    ApiKeyPolicy, AuthorizationPolicy, CredentialSetDecl, CredentialSetKind, IntrospectionPolicy,
+    JwtAlgorithm, JwtPolicy, Policy, WhenStale,
 };
 use gateway_policy::api_key::{format_key, mac};
 use gateway_policy::credential_set::{
@@ -16,8 +16,8 @@ use gateway_policy::credential_set::{
 };
 use gateway_policy::registry::{CredentialRegistry, Fence};
 use gateway_policy::{
-    AuthMethod, Evaluation, KeyHeader, KeyReason, KeySet, Now, PolicySet, Rejection, RequestFacts,
-    UNREADABLE_BEARER, authorization_text,
+    AuthMethod, Bearer, Evaluation, IdentityRules, KeyHeader, KeyReason, KeySet, Now, PolicySet,
+    Rejection, RequestFacts, UNREADABLE_BEARER, Verdict, authorization_text,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -53,6 +53,8 @@ fn jwt_policy() -> Policy {
         identity: None,
         allow_any_authenticated: Some(true),
         forward_credential: None,
+        token_profile: None,
+        required_claims: None,
     })
 }
 
@@ -829,4 +831,252 @@ fn only_an_accepted_key_counts_as_a_stale_accept() {
             .is_none()
     );
     assert_eq!(stale_accepts(), 1);
+}
+
+// A route that binds an `api_key` policy and an `introspection` policy.
+
+fn introspection_policy(forward_credential: Option<bool>) -> Policy {
+    let mut base = serde_json::json!({
+        "id": "intro", "endpoint": "https://idp.example.test/introspect",
+        "issuer": "https://idp.example.test", "audience": "orders",
+        "client_auth": {"type": "bearer", "token_ref": "idp-token"},
+        "allow_any_authenticated": true
+    });
+    if let Some(forward) = forward_credential {
+        base["forward_credential"] = serde_json::json!(forward);
+    }
+    Policy::Introspection(serde_json::from_value::<IntrospectionPolicy>(base).unwrap())
+}
+
+fn verified_bearer() -> Bearer {
+    let identity = IdentityRules::for_introspection(None)
+        .extract("intro", "alice".into(), &serde_json::Map::new())
+        .unwrap();
+    Bearer::Verified(Box::new(identity))
+}
+
+/// What the policy itself makes of an active answer, so the identity carries
+/// the policy's `forward_credential`.
+fn bearer_read_by(set: &PolicySet) -> Bearer {
+    let policy = set.introspection_for(&ids(&["intro"])).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "active": true, "iss": "https://idp.example.test", "aud": "orders",
+        "sub": "alice", "exp": NOW + 300
+    }))
+    .unwrap();
+    match policy
+        .read(&body, UNIX_EPOCH + Duration::from_secs(NOW))
+        .unwrap()
+    {
+        Verdict::Active { identity, .. } => Bearer::Verified(Box::new(identity)),
+        other => panic!("an active answer was expected: {other:?}"),
+    }
+}
+
+fn decide_with_answered_bearer(
+    set: &PolicySet,
+    bound: &[&str],
+    keys: &[&str],
+    authorization: &[&str],
+    bearer: Option<&Bearer>,
+    now: Now,
+) -> Evaluation {
+    let header = KeyHeader {
+        name: "x-api-key",
+        values: keys,
+    };
+    set.decide_with_keys_and_bearer(
+        &ids(bound),
+        RequestFacts {
+            authorization,
+            client_ip: None,
+            client_cert: None,
+        },
+        &[header],
+        bearer,
+        now,
+    )
+}
+
+const BOTH_ORDERS: [[&str; 2]; 2] = [["key", "intro"], ["intro", "key"]];
+
+fn key_and_introspection(forward_credential: Option<bool>) -> (PolicySet, Instant) {
+    let registry = CredentialRegistry::new();
+    let t = Instant::now();
+    install(&registry, NOW as i64 + 600, t);
+    let policies = [policy("key"), introspection_policy(forward_credential)];
+    (set(&registry, &policies, None), t)
+}
+
+#[test]
+fn a_refused_bearer_refuses_the_request_beside_a_valid_key_in_either_order() {
+    let (set, t) = key_and_introspection(None);
+    let key = key_text();
+    let refusals = [
+        Rejection::InactiveToken,
+        Rejection::MalformedToken,
+        Rejection::IntrospectionUnavailable,
+        Rejection::IntrospectionLimited {
+            retry_after_secs: 3,
+        },
+    ];
+    for order in BOTH_ORDERS {
+        for refusal in refusals {
+            let eval = decide_with_answered_bearer(
+                &set,
+                &order,
+                &[&key],
+                &["Bearer abc"],
+                Some(&Bearer::Failed(refusal)),
+                at(t, 0),
+            );
+            assert_eq!(eval.rejection, Some(refusal), "{order:?}");
+            assert!(eval.identity.is_none(), "{order:?}");
+            assert_eq!(
+                eval.attempt.unwrap().method,
+                AuthMethod::Introspection,
+                "{order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bearer_the_runtime_did_not_answer_for_refuses_the_request_beside_a_valid_key() {
+    let (set, t) = key_and_introspection(None);
+    let key = key_text();
+    for order in BOTH_ORDERS {
+        // A well-formed and a malformed Bearer credential were presented.
+        for header in ["Bearer abc", "Bearer a b"] {
+            let eval =
+                decide_with_answered_bearer(&set, &order, &[&key], &[header], None, at(t, 0));
+            assert_eq!(
+                eval.rejection,
+                Some(Rejection::IntrospectionUnavailable),
+                "{order:?} {header}"
+            );
+            assert!(eval.identity.is_none());
+        }
+        // No Bearer credential at all: the key is enough.
+        let eval =
+            decide_with_answered_bearer(&set, &order, &[&key], &["Basic YTpi"], None, at(t, 0));
+        assert_eq!(eval.rejection, None, "{order:?}");
+        assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
+    }
+}
+
+#[test]
+fn a_bearer_reported_absent_is_checked_against_the_headers() {
+    let (set, t) = key_and_introspection(None);
+    let key = key_text();
+    for order in BOTH_ORDERS {
+        let eval = decide_with_answered_bearer(
+            &set,
+            &order,
+            &[&key],
+            &[],
+            Some(&Bearer::Absent),
+            at(t, 0),
+        );
+        assert_eq!(eval.rejection, None, "{order:?}");
+        assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
+        // The headers do present a Bearer credential, whatever the runtime
+        // says: a valid key beside it does not admit the request.
+        for header in ["Bearer abc", "Bearer a b", UNREADABLE_BEARER] {
+            let eval = decide_with_answered_bearer(
+                &set,
+                &order,
+                &[&key],
+                &[header],
+                Some(&Bearer::Absent),
+                at(t, 0),
+            );
+            assert_eq!(
+                eval.rejection,
+                Some(Rejection::IntrospectionUnavailable),
+                "{order:?} {header}"
+            );
+            assert!(eval.identity.is_none(), "{order:?} {header}");
+        }
+        // Another scheme is not a Bearer credential.
+        let eval = decide_with_answered_bearer(
+            &set,
+            &order,
+            &[&key],
+            &["Basic YTpi"],
+            Some(&Bearer::Absent),
+            at(t, 0),
+        );
+        assert_eq!(eval.rejection, None, "{order:?}");
+    }
+}
+
+#[test]
+fn a_wrong_key_refuses_the_request_beside_a_verified_bearer() {
+    let (set, t) = key_and_introspection(None);
+    let wrong = format_key(&ID, &[6; 32]);
+    for order in BOTH_ORDERS {
+        let eval = decide_with_answered_bearer(
+            &set,
+            &order,
+            &[&wrong],
+            &["Bearer abc"],
+            Some(&verified_bearer()),
+            at(t, 0),
+        );
+        assert!(
+            matches!(eval.rejection, Some(Rejection::InvalidKey(_))),
+            "{order:?}: {:?}",
+            eval.rejection
+        );
+        assert!(eval.identity.is_none());
+    }
+}
+
+#[test]
+fn nothing_presented_on_a_route_with_a_key_and_a_bearer_policy_is_one_missing_credential() {
+    let (set, t) = key_and_introspection(None);
+    for order in BOTH_ORDERS {
+        let eval = decide_with_answered_bearer(&set, &order, &[], &[], None, at(t, 0));
+        assert_eq!(eval.rejection, Some(Rejection::MissingToken), "{order:?}");
+        let eval =
+            decide_with_answered_bearer(&set, &order, &[], &[], Some(&Bearer::Absent), at(t, 0));
+        assert_eq!(eval.rejection, Some(Rejection::MissingToken), "{order:?}");
+        let challenges = set.response_headers(&ids(&order), Rejection::MissingToken);
+        assert_eq!(challenges.len(), 2, "{challenges:?}");
+        assert!(challenges.contains(&("www-authenticate", "Bearer".to_string())));
+        assert!(challenges.contains(&(
+            "www-authenticate",
+            "ApiKey header=\"x-api-key\"".to_string()
+        )));
+    }
+}
+
+#[test]
+fn the_identity_is_the_first_verified_policy_and_the_header_goes_by_the_bearer_policy() {
+    let (set, t) = key_and_introspection(Some(false));
+    let key = key_text();
+    let eval = decide_with_answered_bearer(
+        &set,
+        &["key", "intro"],
+        &[&key],
+        &["Bearer abc"],
+        Some(&bearer_read_by(&set)),
+        at(t, 0),
+    );
+    assert_eq!(eval.rejection, None);
+    assert_eq!(eval.identity.unwrap().method, AuthMethod::ApiKey);
+    assert!(
+        eval.drop_authorization,
+        "the introspection policy does not forward its credential"
+    );
+    let eval = decide_with_answered_bearer(
+        &set,
+        &["intro", "key"],
+        &[&key],
+        &["Bearer abc"],
+        Some(&bearer_read_by(&set)),
+        at(t, 0),
+    );
+    assert_eq!(eval.identity.unwrap().method, AuthMethod::Introspection);
 }

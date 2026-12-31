@@ -24,10 +24,15 @@ NAMES = (
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
     "credential_sets", "api_key",  # the credential channel, and the `api_key` policy kind
     "client_cert_sets",  # a `client_cert` policy that names a key set; listed by a managed gatewayd only.
+    "jwt_profile",  # `token_profile` and `required_claims` of a `jwt` policy.
+    "introspection",  # the `introspection` policy kind. Listed by a managed gatewayd only.
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
 JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
+# The `jwt` policy fields a node without `jwt_profile` rejects at parse time. `jwt_identity` is not enough: a node
+# that lists it but not `jwt_profile` still denies these two fields.
+JWT_PROFILE_FIELDS = ("token_profile", "required_claims")
 
 
 def _objects(value: Any) -> list[dict[str, Any]]:
@@ -111,5 +116,10 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         policy.get("kind") == "client_cert" and "credential_set" in policy for policy in _objects(spec.get("policies"))
     ) or any(declared.get("kind") == "client_cert" for declared in _objects(spec.get("credential_sets"))):
         required.append("client_cert_sets")
+    # Two more `jwt` fields, and the `introspection` kind, are unknown to an older node, which would NACK the document.
+    if any(policy.get("kind") == "jwt" and any(field in policy for field in JWT_PROFILE_FIELDS) for policy in _objects(spec.get("policies"))):
+        required.append("jwt_profile")
+    if "introspection" in kinds:
+        required.append("introspection")
     # The names come back in `NAMES` order, whatever the order of the checks above.
     return [name for name in NAMES if name in required]

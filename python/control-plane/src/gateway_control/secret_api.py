@@ -25,7 +25,9 @@ from gateway_control.store.pool import utc_iso
 SECRET_ID_PATTERN = r"^[a-z][a-z0-9-]{0,62}$"
 SECRET_ID_RE = re.compile(SECRET_ID_PATTERN)
 MAX_VALUE_BYTES = 1_048_576  # the same limit the node enforces per secret (SECRET_TOO_LARGE)
-MIN_CLIENT_SECRET_BYTES = 16  # the digest of a value is stored and sent as a plain SHA-256 (the node's contract), so a short, guessable `client_secret` is refused until E2c decides how such a digest is protected
+# The minimum is 16 bytes and the digest is a plain SHA-256 (the node's contract; it is not secret by design). A `client_secret`
+# must be a generated value of high entropy (the identity provider's own), never a chosen one: documented in OPERATIONS.
+MIN_CLIENT_SECRET_BYTES = 16
 MEDIA_TYPES = ("application/x-pem-file", "application/octet-stream")
 
 router = APIRouter(prefix="/api/v1")
@@ -106,8 +108,13 @@ def check_form(kind: str, value: bytes) -> None:
                 raise invalid
             if not x509.load_pem_x509_certificates(value):
                 raise invalid
-        elif kind == "client_secret" and len(value) < MIN_CLIENT_SECRET_BYTES:
-            raise invalid
+        elif kind == "client_secret":
+            if len(value) < MIN_CLIENT_SECRET_BYTES:
+                raise invalid
+            if any(byte < 0x20 or byte > 0x7E for byte in value):
+                # RFC 6749 appendix A.2: client-secret = *VSCHAR, %x20-7E. A trailing newline from a copy would
+                # otherwise be stored, rolled out, and refused by the identity provider on every call.
+                raise Problem(422, "secret_invalid", "A client secret may only hold printable ASCII characters (0x20-0x7E; no control character, no newline).")
     except Problem:
         raise
     except Exception:  # cryptography raises ValueError, TypeError and UnsupportedAlgorithm

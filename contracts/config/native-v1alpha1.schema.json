@@ -998,6 +998,21 @@
             "forward_credential": {
               "type": "boolean",
               "default": true
+            },
+            "token_profile": {
+              "enum": [
+                "generic",
+                "rfc9068"
+              ],
+              "default": "generic"
+            },
+            "required_claims": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/claimMatch"
+              },
+              "minItems": 1,
+              "maxItems": 8
             }
           },
           "required": [
@@ -1693,6 +1708,182 @@
           "required": [
             "id",
             "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
+            "kind": {
+              "const": "introspection"
+            },
+            "endpoint": {
+              "type": "string",
+              "pattern": "^https://",
+              "maxLength": 2048
+            },
+            "ca_file": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "issuer": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "audience": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "client_auth": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "client_secret_basic"
+                    },
+                    "client_id": {
+                      "$ref": "#/$defs/claimName"
+                    },
+                    "client_secret_ref": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "client_id",
+                    "client_secret_ref"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "bearer"
+                    },
+                    "token_ref": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "token_ref"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 5000,
+              "default": 1500
+            },
+            "cache_ttl_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 300,
+              "default": 30
+            },
+            "negative_cache_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60,
+              "default": 5
+            },
+            "max_cache_entries": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 100000,
+              "default": 10000
+            },
+            "max_in_flight": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256,
+              "default": 32
+            },
+            "miss_limit_per_ip": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 60
+            },
+            "identity": {
+              "type": "object",
+              "properties": {
+                "scope_claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 4,
+                  "uniqueItems": true,
+                  "default": [
+                    "scope"
+                  ]
+                },
+                "role_claim": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "minItems": 1,
+                  "maxItems": 4
+                },
+                "tenant_claim": {
+                  "$ref": "#/$defs/claimName"
+                },
+                "claims": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/claimName"
+                  },
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "default": []
+                },
+                "forward": {
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "allow_any_authenticated": {
+              "type": "boolean",
+              "default": false
+            },
+            "forward_credential": {
+              "type": "boolean",
+              "default": true
+            },
+            "required_claims": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/claimMatch"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "endpoint",
+            "issuer",
+            "audience",
+            "client_auth"
           ],
           "additionalProperties": false
         }

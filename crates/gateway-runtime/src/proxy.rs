@@ -10,7 +10,7 @@ use gateway_config::{
     BackendProtocol, PreflightDecision, RequestMeta, has_dot_segment, select_preflight,
     select_route_match, single_origin,
 };
-use gateway_policy::{AuthMethod, Identity, Rejection};
+use gateway_policy::{AuthMethod, Bearer, Identity, Now, Rejection};
 use gateway_telemetry::{
     CorsOutcome, Observation, PluginError, PluginOutcome, PolicyOutcome, PythonCall,
     RewriteObservation, StreamGuard, access_line,
@@ -392,18 +392,44 @@ impl ProxyHttp for GatewayProxy {
         // original one (§5.6). Nothing below changes the downstream request.
         ctx.rewrite = rewrite::compute(route, match_index, session.req_header());
 
-        // 9. Authentication, authorization, then rate limits; the `client_ip`
-        // key is the resolved client. The certificate is the one the
-        // handshake of this connection verified, read by the listener's
-        // callback; none on a plaintext connection or when the client sent
-        // no certificate.
+        // 9. Authentication (the introspection call is the one async part),
+        // authorization, then rate limits; the `client_ip` key is the resolved
+        // client. The certificate is the one the handshake of this connection
+        // verified, read by the listener's callback; none on a plaintext
+        // connection or when the client sent no certificate.
         ctx.policy_outcome = (!route.policy_ids.is_empty()).then_some(PolicyOutcome::Allowed);
+        // The step only asks; the policy set decides with its answer. A
+        // credential that was presented and not verified is refused there, and
+        // one that was not presented is left to the route's other
+        // authenticators (spec 7.2).
+        //
+        // The wait ends with the request's total deadline, as a plugin's does:
+        // only this request stops waiting. The call to the endpoint is a task
+        // of its own, so it is not cancelled: it ends within its own
+        // `timeout_ms`, caches its answer and hands it to the requests that
+        // share it and to later ones.
+        let Some(bearer) = ctx
+            .deadline
+            .bound(introspection_step(
+                &snapshot,
+                route,
+                session.req_header(),
+                client,
+                &*self.telemetry,
+            ))
+            .await
+        else {
+            // The request was never authenticated: it is not "allowed".
+            ctx.policy_outcome = None;
+            return respond(session, ctx, 504, DEADLINE_EXCEEDED).await;
+        };
         let evaluation = policy_step::enforce(
             &snapshot,
             route,
             session.req_header(),
             client,
             client_cert_of(session),
+            bearer.as_ref(),
         );
         // The identity is kept for a request refused after authentication,
         // so the access log says who was refused.
@@ -961,6 +987,49 @@ fn jwt_policy_id(identity: Option<&Identity>) -> Option<&str> {
         .map(|i| i.policy_id.as_str())
 }
 
+/// The introspection step of a request: `None` when the route binds no
+/// `introspection` policy. Otherwise what the policy made of the request's
+/// credential: absent, verified by the endpoint (cached or fresh) or refused.
+/// A route whose policy has no bound client (a snapshot that was never given
+/// its secrets) is refused as unavailable, never let through.
+async fn introspection_step(
+    snapshot: &Snapshot,
+    route: &gateway_config::CompiledRoute,
+    request: &RequestHeader,
+    client: Option<IpAddr>,
+    telemetry: &dyn Telemetry,
+) -> Option<Bearer> {
+    let core = snapshot.policies().introspection_for(&route.policy_ids)?;
+    let Some(client_set) = snapshot
+        .introspection()
+        .and_then(|set| set.for_route(snapshot.policies(), &route.policy_ids))
+    else {
+        // Counted and reported like an endpoint that cannot answer, so a fault in the
+        // binding shows in the metrics and the event stream and not only in the access log.
+        telemetry.introspection(
+            core.policy_id(),
+            crate::introspection::outcome::UNAVAILABLE,
+            None,
+            0,
+        );
+        crate::introspection::report_unbound(core.policy_id());
+        return Some(Bearer::Failed(
+            gateway_policy::Rejection::IntrospectionUnavailable,
+        ));
+    };
+    let authorization = policy_step::authorization_values(request);
+    let answer = client_set
+        .authenticate(&authorization, client, Now::current())
+        .await;
+    telemetry.introspection(
+        core.policy_id(),
+        answer.outcome,
+        answer.call,
+        answer.cache_entries as u64,
+    );
+    Some(answer.bearer())
+}
+
 /// Closed-set metric label for a V4 rejection.
 fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
     match rejection {
@@ -982,6 +1051,17 @@ fn policy_outcome(rejection: &Rejection) -> PolicyOutcome {
         Rejection::ClientCert(reason) => PolicyOutcome::AuthRejected {
             reason: reason.as_str(),
         },
+        Rejection::MalformedToken => PolicyOutcome::AuthRejected {
+            reason: "malformed",
+        },
+        Rejection::InactiveToken => PolicyOutcome::AuthRejected { reason: "inactive" },
+        // An endpoint that cannot answer is counted like a key set that cannot.
+        Rejection::IntrospectionUnavailable => PolicyOutcome::CredentialsUnavailable {
+            reason: "unavailable",
+        },
+        // The miss limiter of an introspection policy: a 429 like a route limit, logged as
+        // an authentication refusal of its own so the two never share a counter.
+        Rejection::IntrospectionLimited { .. } => PolicyOutcome::AuthRejected { reason: "limited" },
     }
 }
 
@@ -1330,6 +1410,26 @@ async fn respond(
     respond_with(session, ctx, status, code, &[]).await
 }
 
+/// The head of a gateway error response. The extra headers are appended, not
+/// inserted: a refusal on a route with several authenticators carries one
+/// `WWW-Authenticate` line per bound method, and each must reach the client.
+fn error_head(
+    status: u16,
+    body_len: usize,
+    request_id: &str,
+    headers: &[(&'static str, String)],
+) -> Result<ResponseHeader> {
+    let mut response = ResponseHeader::build(status, Some(4))?;
+    response.insert_header("content-type", "application/json")?;
+    response.insert_header("content-length", body_len.to_string())?;
+    response.insert_header("cache-control", "no-store")?;
+    response.insert_header("x-request-id", request_id)?;
+    for (name, value) in headers {
+        response.append_header(*name, value.as_str())?;
+    }
+    Ok(response)
+}
+
 /// `respond` with extra response headers (`WWW-Authenticate`, `Retry-After`).
 async fn respond_with(
     session: &mut Session,
@@ -1341,14 +1441,7 @@ async fn respond_with(
     ctx.error = Some(code);
     let body = Bytes::from(json!({ "code": code, "request_id": ctx.request_id }).to_string());
     let head_only = session.req_header().method == "HEAD";
-    let mut response = ResponseHeader::build(status, Some(4))?;
-    response.insert_header("content-type", "application/json")?;
-    response.insert_header("content-length", body.len().to_string())?;
-    response.insert_header("cache-control", "no-store")?;
-    response.insert_header("x-request-id", ctx.request_id.as_str())?;
-    for (name, value) in headers {
-        response.insert_header(*name, value.as_str())?;
-    }
+    let mut response = error_head(status, body.len(), ctx.request_id.as_str(), headers)?;
     // Every gateway error after route match carries the route's CORS
     // headers (E1 spec §3.4).
     if let Some(state) = &ctx.cors {
@@ -1559,7 +1652,7 @@ fn next_request_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body,
+        H1_HEAD_READ_CONTEXT, RequestCtx, RetryFacts, admit, classify, declares_body, error_head,
         failure_outcome, forward_headers, head_outcome, is_stream_request, no_response_head_bytes,
         passive_failure, replayable_request, sanitize_forwarding_headers, stale_reuse_retry,
         stale_signal, tls_sni_is_valid, upload_unfinished,
@@ -1568,6 +1661,7 @@ mod tests {
     use crate::limits::InFlight;
     use crate::snapshot::Snapshot;
     use gateway_config::{CompileContext, compile_config, parse_config};
+    use gateway_policy::Rejection;
     use pingora::http::RequestHeader;
     use pingora::{Error, ErrorType, RetryType};
     use serde_json::{Value, json};
@@ -1618,6 +1712,71 @@ mod tests {
         drop((first, second, third));
         assert_eq!(in_flight.current(), 0);
         assert!(admit(&strict, &in_flight).is_some());
+    }
+
+    /// A snapshot whose one route binds an API key policy and an
+    /// introspection policy.
+    fn key_and_bearer_snapshot() -> Arc<Snapshot> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        doc["spec"]["credential_sets"] = json!([{"id": "partners", "kind": "api_key"}]);
+        doc["spec"]["policies"] = json!([
+            {
+                "id": "partners-key", "kind": "api_key", "credential_set": "partners",
+                "allow_any_authenticated": true
+            },
+            {
+                "id": "idp", "kind": "introspection",
+                "endpoint": "https://idp.example.test/introspect",
+                "issuer": "https://idp.example.test", "audience": "orders",
+                "client_auth": {"type": "bearer", "token_ref": "idp-token"},
+                "allow_any_authenticated": true
+            }
+        ]);
+        doc["spec"]["routes"][0]["policy_ids"] = json!(["partners-key", "idp"]);
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Arc::new(Snapshot::prepare(config, 1).unwrap())
+    }
+
+    #[test]
+    fn a_refusal_sends_one_challenge_line_per_bound_method() {
+        let snapshot = key_and_bearer_snapshot();
+        let route = &snapshot.config().routes[0];
+        let headers = snapshot
+            .policies()
+            .response_headers(&route.policy_ids, Rejection::MissingToken);
+        let head = error_head(401, 2, "req-1", &headers).unwrap();
+        let challenges: Vec<&str> = head
+            .headers
+            .get_all("www-authenticate")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(challenges, ["Bearer", "ApiKey header=\"x-api-key\""]);
+    }
+
+    #[test]
+    fn single_valued_error_headers_are_written_once() {
+        let head = error_head(503, 2, "req-1", &[("retry-after", "5".to_string())]).unwrap();
+        for (name, expected) in [
+            ("content-type", "application/json"),
+            ("content-length", "2"),
+            ("cache-control", "no-store"),
+            ("x-request-id", "req-1"),
+            ("retry-after", "5"),
+        ] {
+            let values: Vec<&str> = head
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(values, [expected], "{name}");
+        }
     }
 
     fn request(headers: &[(&str, &str)]) -> RequestHeader {
@@ -2453,6 +2612,37 @@ mod tests {
     }
 
     #[test]
+    fn introspection_refusals_have_closed_reasons_of_their_own() {
+        use super::policy_outcome;
+        use gateway_policy::Rejection;
+        use gateway_telemetry::PolicyOutcome;
+        for (rejection, reason) in [
+            (Rejection::MalformedToken, "malformed"),
+            (Rejection::InactiveToken, "inactive"),
+            (
+                Rejection::IntrospectionLimited {
+                    retry_after_secs: 3,
+                },
+                "limited",
+            ),
+        ] {
+            assert_eq!(
+                policy_outcome(&rejection),
+                PolicyOutcome::AuthRejected { reason },
+                "{rejection:?}"
+            );
+        }
+        // An endpoint that cannot answer counts like a key set that cannot: the credential
+        // was not judged, so it is not an authentication failure.
+        assert_eq!(
+            policy_outcome(&Rejection::IntrospectionUnavailable),
+            PolicyOutcome::CredentialsUnavailable {
+                reason: "unavailable"
+            }
+        );
+    }
+
+    #[test]
     fn a_client_can_never_pass_an_owned_header_through() {
         let snapshot = python_snapshot(None, true);
         // The plugin never ran or was bypassed: nothing to apply.
@@ -2592,5 +2782,238 @@ mod tests {
             ["https://app.example.com"]
         );
         assert_eq!(head_values(&head, "vary"), ["Origin"]);
+    }
+
+    // --- the introspection step ------------------------------------------
+
+    /// What the fake endpoint says, and how many times it was asked.
+    #[derive(Debug)]
+    struct Endpoint {
+        calls: std::sync::atomic::AtomicUsize,
+        answer: Result<Vec<u8>, crate::introspection::CallError>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::introspection::Transport for Endpoint {
+        async fn introspect(
+            &self,
+            _token: &str,
+        ) -> Result<Vec<u8>, crate::introspection::CallError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    /// Collects the `introspection` hook calls.
+    #[derive(Default)]
+    struct Seen(std::sync::Mutex<Vec<(String, &'static str, bool, u64)>>);
+
+    impl crate::events::Telemetry for Seen {
+        fn introspection(
+            &self,
+            policy: &str,
+            outcome: &'static str,
+            call: Option<Duration>,
+            cache_entries: u64,
+        ) {
+            self.0.lock().unwrap().push((
+                policy.to_string(),
+                outcome,
+                call.is_some(),
+                cache_entries,
+            ));
+        }
+    }
+
+    /// A snapshot whose route is behind the introspection policy `idp`
+    /// (unbound), or behind no introspection policy at all.
+    fn introspection_snapshot(bound: bool) -> Snapshot {
+        use gateway_config::{CompileContext, compile_config, parse_config};
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/standalone/gateway-minimal.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        if bound {
+            doc["spec"]["policies"] = serde_json::json!([{
+                "id": "idp", "kind": "introspection",
+                "endpoint": "https://idp.example.test/introspect",
+                "issuer": "https://idp.example.test", "audience": "orders",
+                "client_auth": {"type": "bearer", "token_ref": "idp-token"},
+                "allow_any_authenticated": true
+            }]);
+            doc["spec"]["routes"][0]["policy_ids"] = serde_json::json!(["idp"]);
+        }
+        let native = parse_config(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let config = compile_config(native, &CompileContext::standalone()).unwrap();
+        Snapshot::prepare(config, 1).unwrap()
+    }
+
+    /// Installs a client for `idp` that asks `endpoint`.
+    fn bind_fake(snapshot: &Snapshot, endpoint: Arc<Endpoint>) {
+        let core = snapshot.policies().introspections().remove(0);
+        let client = crate::introspection::Client::new(core, endpoint);
+        snapshot.install_introspection(crate::introspection::IntrospectionSet::new(vec![client]));
+    }
+
+    fn endpoint(answer: Result<Vec<u8>, crate::introspection::CallError>) -> Arc<Endpoint> {
+        Arc::new(Endpoint {
+            calls: Default::default(),
+            answer,
+        })
+    }
+
+    fn active_answer() -> Vec<u8> {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        serde_json::to_vec(&serde_json::json!({
+            "active": true, "iss": "https://idp.example.test", "aud": "orders",
+            "sub": "alice", "exp": exp
+        }))
+        .unwrap()
+    }
+
+    fn with_authorization(value: Option<&str>) -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/api/orders", None).unwrap();
+        if let Some(value) = value {
+            request
+                .append_header("authorization", value.as_bytes().to_vec())
+                .unwrap();
+        }
+        request
+    }
+
+    async fn step(
+        snapshot: &Snapshot,
+        request: &RequestHeader,
+        telemetry: &Seen,
+    ) -> Option<gateway_policy::Bearer> {
+        let route = &snapshot.config().routes[0];
+        super::introspection_step(
+            snapshot,
+            route,
+            request,
+            Some("192.0.2.7".parse().unwrap()),
+            telemetry,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_route_without_an_introspection_policy_has_no_step() {
+        let snapshot = introspection_snapshot(false);
+        let seen = Seen::default();
+        let request = with_authorization(Some("Bearer abc.def"));
+        assert_eq!(step(&snapshot, &request, &seen).await, None);
+        assert!(seen.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_route_whose_policy_was_never_bound_refuses_the_credential_it_was_shown() {
+        use gateway_policy::Bearer;
+        let snapshot = introspection_snapshot(true);
+        assert!(snapshot.introspection().is_none());
+        let seen = Seen::default();
+        let request = with_authorization(Some("Bearer abc.def"));
+        assert_eq!(
+            step(&snapshot, &request, &seen).await,
+            Some(Bearer::Failed(
+                gateway_policy::Rejection::IntrospectionUnavailable
+            ))
+        );
+        // A request without a credential is refused too (never admitted).
+        let request = with_authorization(None);
+        assert_eq!(
+            step(&snapshot, &request, &seen).await,
+            Some(Bearer::Failed(
+                gateway_policy::Rejection::IntrospectionUnavailable
+            ))
+        );
+        // Each refusal is counted as `unavailable`, so a binding fault is seen in the metrics.
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            [
+                ("idp".to_string(), "unavailable", false, 0),
+                ("idp".to_string(), "unavailable", false, 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_step_reports_what_the_endpoint_said_and_counts_it() {
+        use gateway_policy::{AuthMethod, Bearer};
+        let snapshot = introspection_snapshot(true);
+        let fake = endpoint(Ok(active_answer()));
+        bind_fake(&snapshot, fake.clone());
+        let seen = Seen::default();
+
+        // No credential: nothing to say, and no call.
+        assert_eq!(
+            step(&snapshot, &with_authorization(None), &seen).await,
+            Some(Bearer::Absent)
+        );
+        // A token the endpoint vouches for, then the cached answer.
+        let request = with_authorization(Some("Bearer abc.def"));
+        for _ in 0..2 {
+            let Some(Bearer::Verified(identity)) = step(&snapshot, &request, &seen).await else {
+                panic!("an active token verifies")
+            };
+            assert_eq!(identity.method, AuthMethod::Introspection);
+            assert_eq!(identity.policy_id, "idp");
+        }
+        assert_eq!(fake.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let seen = seen.0.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|(p, o, c, _)| (p.as_str(), *o, *c))
+                .collect::<Vec<_>>(),
+            [
+                ("idp", "missing", false),
+                ("idp", "active", true),
+                ("idp", "hit", false)
+            ]
+        );
+        assert_eq!(
+            seen.last().unwrap().3,
+            1,
+            "the cache gauge follows the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_cannot_answer_and_a_token_that_is_not_one_refuse_the_credential() {
+        use gateway_policy::Bearer;
+        let snapshot = introspection_snapshot(true);
+        bind_fake(
+            &snapshot,
+            endpoint(Err(crate::introspection::CallError::Connect)),
+        );
+        let seen = Seen::default();
+        assert_eq!(
+            step(
+                &snapshot,
+                &with_authorization(Some("Bearer abc.def")),
+                &seen
+            )
+            .await,
+            Some(Bearer::Failed(
+                gateway_policy::Rejection::IntrospectionUnavailable
+            ))
+        );
+        // A header that cannot be read is a presented credential, and refused as malformed.
+        let mut request = RequestHeader::build("GET", b"/api/orders", None).unwrap();
+        request
+            .append_header("authorization", b"Bearer \xff\xfe".to_vec())
+            .unwrap();
+        assert_eq!(
+            step(&snapshot, &request, &seen).await,
+            Some(Bearer::Failed(gateway_policy::Rejection::MalformedToken))
+        );
+        let outcomes: Vec<_> = seen.0.lock().unwrap().iter().map(|e| e.1).collect();
+        assert_eq!(outcomes, ["unavailable", "malformed"]);
     }
 }

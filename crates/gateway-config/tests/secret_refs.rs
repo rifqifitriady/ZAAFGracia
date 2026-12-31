@@ -167,3 +167,96 @@ fn a_client_ca_file_references_nothing_so_a_pinned_ca_secret_is_unreferenced() {
         [(SECRET_UNREFERENCED, "/secrets/client-ca")]
     );
 }
+
+fn compiled_with_introspection(client_auth: serde_json::Value) -> gateway_config::CompiledConfig {
+    let mut doc = common::minimal();
+    doc["spec"]["policies"] = json!([{
+        "id": "intro",
+        "kind": "introspection",
+        "endpoint": "https://idp.example.test/oauth2/introspect",
+        "issuer": "https://idp.example.test",
+        "audience": "orders",
+        "client_auth": client_auth,
+        "allow_any_authenticated": true
+    }]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["intro"]);
+    let native = parse_config(&common::bytes(&doc)).unwrap();
+    compile_config(native, &CompileContext::standalone()).unwrap()
+}
+
+#[test]
+fn the_client_secret_of_an_introspection_policy_is_found_and_its_secret_is_used() {
+    let config = compiled_with_introspection(json!({
+        "type": "client_secret_basic",
+        "client_id": "gateway",
+        "client_secret_ref": "idp-client-secret"
+    }));
+    let ok = SecretBundle::from_entries(vec![entry("idp-client-secret")]).unwrap();
+    assert!(check_refs(&config, &ok).is_empty());
+
+    assert_eq!(
+        seen(&check_refs(&config, &SecretBundle::empty())),
+        [(
+            SECRET_MISSING,
+            "/spec/policies/0/client_auth/client_secret_ref"
+        )]
+    );
+
+    let extra =
+        SecretBundle::from_entries(vec![entry("idp-client-secret"), entry("stray")]).unwrap();
+    assert_eq!(
+        seen(&check_refs(&config, &extra)),
+        [(SECRET_UNREFERENCED, "/secrets/stray")]
+    );
+}
+
+#[test]
+fn the_token_of_an_introspection_policy_is_found_and_its_secret_is_used() {
+    let config = compiled_with_introspection(json!({ "type": "bearer", "token_ref": "idp-token" }));
+    let ok = SecretBundle::from_entries(vec![entry("idp-token")]).unwrap();
+    assert!(check_refs(&config, &ok).is_empty());
+    assert_eq!(
+        seen(&check_refs(&config, &SecretBundle::empty())),
+        [(SECRET_MISSING, "/spec/policies/0/client_auth/token_ref")]
+    );
+}
+
+#[test]
+fn introspection_references_and_listener_references_are_checked_together() {
+    let mut doc = common::minimal();
+    doc["spec"]["listeners"][0]["protocol"] = json!("HTTPS");
+    doc["spec"]["listeners"][0]["tls"] =
+        json!({ "certificate_ref": "edge-cert", "private_key_ref": "edge-key" });
+    doc["spec"]["listeners"][0]["client_auth"] = json!({ "ca_ref": "client-ca" });
+    doc["spec"]["policies"] = json!([{
+        "id": "intro",
+        "kind": "introspection",
+        "endpoint": "https://idp.example.test/oauth2/introspect",
+        "issuer": "https://idp.example.test",
+        "audience": "orders",
+        "client_auth": { "type": "bearer", "token_ref": "idp-token" },
+        "allow_any_authenticated": true
+    }]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["intro"]);
+    let native = parse_config(&common::bytes(&doc)).unwrap();
+    let config = compile_config(native, &CompileContext::standalone()).unwrap();
+
+    let all = SecretBundle::from_entries(vec![
+        entry("edge-cert"),
+        entry("edge-key"),
+        entry("client-ca"),
+        entry("idp-token"),
+    ])
+    .unwrap();
+    assert!(check_refs(&config, &all).is_empty());
+
+    assert_eq!(
+        seen(&check_refs(&config, &SecretBundle::empty())),
+        [
+            (SECRET_MISSING, "/spec/listeners/0/tls/certificate_ref"),
+            (SECRET_MISSING, "/spec/listeners/0/tls/private_key_ref"),
+            (SECRET_MISSING, "/spec/listeners/0/client_auth/ca_ref"),
+            (SECRET_MISSING, "/spec/policies/0/client_auth/token_ref"),
+        ]
+    );
+}

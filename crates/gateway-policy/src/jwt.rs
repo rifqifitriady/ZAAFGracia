@@ -13,6 +13,8 @@ use openssl::hash::MessageDigest;
 use openssl::sign::Verifier;
 use serde_json::{Map, Value};
 
+use gateway_config::{ClaimMatch, TokenProfile};
+
 use crate::jwks::KeySet;
 
 /// Longest token accepted, in bytes.
@@ -24,6 +26,28 @@ pub struct JwtRules {
     pub issuer: String,
     pub audience: String,
     pub clock_skew: Duration,
+    /// `generic` is the original rule; `rfc9068` is the access-token profile.
+    pub profile: TokenProfile,
+    /// Top-level claims that must hold one of the listed values. Empty:
+    /// nothing extra is required.
+    pub required_claims: Vec<ClaimMatch>,
+}
+
+impl JwtRules {
+    /// The original rules: the generic profile and no required claim.
+    pub fn new(
+        issuer: impl Into<String>,
+        audience: impl Into<String>,
+        clock_skew: Duration,
+    ) -> Self {
+        Self {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            clock_skew,
+            profile: TokenProfile::Generic,
+            required_claims: Vec::new(),
+        }
+    }
 }
 
 /// Why a token was refused. Every variant means 401 to the client.
@@ -43,6 +67,10 @@ pub enum JwtError {
     NotYetValid,
     IssuedInFuture,
     MissingSubject,
+    /// `rfc9068`: `client_id` or `jti` is missing or not a non-empty string.
+    ProfileClaimMissing,
+    /// `required_claims`: a claim is absent, of another type, or holds none of the values.
+    RequiredClaimMismatch,
 }
 
 /// The claims a later step may use.
@@ -117,17 +145,30 @@ pub fn validate_verified(
     if header.contains_key("crit") {
         return Err(JwtError::CriticalHeader);
     }
-    if let Some(typ) = header.get("typ") {
-        let typ = typ.as_str().ok_or(JwtError::UnsupportedType)?;
-        // Media types are case-insensitive (RFC 7515 section 4.1.9).
-        const PREFIX: &str = "application/";
-        let typ = match typ.get(..PREFIX.len()) {
-            Some(prefix) if prefix.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
-            _ => typ,
-        };
-        if !(typ.eq_ignore_ascii_case("jwt") || typ.eq_ignore_ascii_case("at+jwt")) {
-            return Err(JwtError::UnsupportedType);
+    match header.get("typ") {
+        Some(typ) => {
+            let typ = typ.as_str().ok_or(JwtError::UnsupportedType)?;
+            // Media types are case-insensitive (RFC 7515 section 4.1.9).
+            const PREFIX: &str = "application/";
+            let typ = match typ.get(..PREFIX.len()) {
+                Some(prefix) if prefix.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
+                _ => typ,
+            };
+            let access_token = typ.eq_ignore_ascii_case("at+jwt");
+            let generic = typ.eq_ignore_ascii_case("jwt") || access_token;
+            // The profile of RFC 9068 section 2.1: only `at+jwt` is an access token.
+            let accepted = match rules.profile {
+                TokenProfile::Generic => generic,
+                TokenProfile::Rfc9068 => access_token,
+            };
+            if !accepted {
+                return Err(JwtError::UnsupportedType);
+            }
         }
+        // RFC 9068 section 4: the type is required, so a token without one is an ID or refresh
+        // token (or a generic JWT), never an access token.
+        None if rules.profile == TokenProfile::Rfc9068 => return Err(JwtError::UnsupportedType),
+        None => {}
     }
     let kid = header
         .get("kid")
@@ -161,6 +202,22 @@ pub fn validate_verified(
     if !audience_ok {
         return Err(JwtError::WrongAudience);
     }
+    if rules.profile == TokenProfile::Rfc9068 {
+        for name in ["client_id", "jti"] {
+            if !claims
+                .get(name)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+            {
+                return Err(JwtError::ProfileClaimMissing);
+            }
+        }
+    }
+    for required in &rules.required_claims {
+        if !claim_has_one_of(&claims, required) {
+            return Err(JwtError::RequiredClaimMismatch);
+        }
+    }
     let now = now
         .duration_since(UNIX_EPOCH)
         .map_err(|_| JwtError::Expired)?
@@ -186,6 +243,21 @@ pub fn validate_verified(
         .ok_or(JwtError::MissingSubject)?
         .to_string();
     Ok(Verified { subject, claims })
+}
+
+/// Whether the top-level claim `required.name` is a string equal to one of
+/// `required.one_of`, or an array of strings that holds one. Any other shape
+/// (a number, an object, an array with a non-string) is not a match.
+pub(crate) fn claim_has_one_of(claims: &Map<String, Value>, required: &ClaimMatch) -> bool {
+    let wanted = |value: &str| required.one_of.iter().any(|v| v == value);
+    match claims.get(&required.name) {
+        Some(Value::String(value)) => wanted(value),
+        Some(Value::Array(values)) => {
+            values.iter().all(Value::is_string)
+                && values.iter().filter_map(Value::as_str).any(wanted)
+        }
+        _ => false,
+    }
 }
 
 /// A base64url JSON object. A member name that appears twice resolves to

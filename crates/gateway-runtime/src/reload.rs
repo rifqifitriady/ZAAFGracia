@@ -457,6 +457,12 @@ impl Reloader {
             }
             Err(PrepareError::Panicked) => return ReloadOutcome::Internal,
         };
+        // The introspection clients take their credentials from the bundle of
+        // this reload. A CA file or a secret that cannot be used refuses the
+        // reload, like a listener certificate does; nothing is published.
+        if let Err(problem) = prepared.generation.snapshot.bind_introspection(secrets) {
+            return ReloadOutcome::Invalid(vec![problem]);
+        }
         self.jwks
             .add(prepared.generation.snapshot.policies().jwks_sources());
         wait_for_jwks(&prepared.generation, JWKS_PREFETCH);
@@ -674,6 +680,167 @@ mod tests {
         );
         let last = reloader.last().unwrap();
         assert_eq!((last.trigger.as_str(), last.result), ("managed", "ok"));
+    }
+
+    /// `MINIMAL` with its route behind an introspection policy named `idp`,
+    /// whose client secret is the bundle entry `idp-client-secret`.
+    fn introspection_doc(ca_file: Option<&str>) -> Value {
+        let mut doc = doc();
+        let mut policy = json!({
+            "id": "idp", "kind": "introspection", "endpoint": "https://idp.example.test/introspect",
+            "issuer": "https://idp.example.test", "audience": "orders",
+            "client_auth": {"type": "client_secret_basic", "client_id": "gateway",
+                            "client_secret_ref": "idp-client-secret"},
+            "allow_any_authenticated": true
+        });
+        if let Some(ca_file) = ca_file {
+            policy["ca_file"] = json!(ca_file);
+        }
+        doc["spec"]["policies"] = json!([policy]);
+        doc["spec"]["routes"][0]["policy_ids"] = json!(["idp"]);
+        doc
+    }
+
+    fn idp_bundle() -> SecretBundle {
+        SecretBundle::from_entries(vec![secret(
+            "idp-client-secret",
+            b"a-long-client-secret".to_vec(),
+        )])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_snapshot_with_an_introspection_policy_gets_its_client_before_it_is_published() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let outcome = reloader.apply_snapshot(
+            Trigger::Managed,
+            &bytes(&introspection_doc(None)),
+            &idp_bundle(),
+        );
+        assert!(
+            matches!(outcome, ReloadOutcome::Applied { generation: 2, .. }),
+            "{outcome:?}"
+        );
+        let active = reloader.store.load();
+        assert_eq!(active.introspection().map(|set| set.len()), Some(1));
+    }
+
+    fn idp_bundle_with(value: &[u8]) -> SecretBundle {
+        SecretBundle::from_entries(vec![secret("idp-client-secret", value.to_vec())]).unwrap()
+    }
+
+    /// The `Authorization` value the active generation's client for `idp` sends.
+    fn idp_credential(reloader: &Reloader) -> Vec<u8> {
+        reloader
+            .store
+            .load()
+            .introspection()
+            .and_then(|set| set.client("idp"))
+            .and_then(|client| client.authorization_header())
+            .expect("the active generation has a bound client for idp")
+    }
+
+    fn basic(secret: &[u8]) -> Vec<u8> {
+        let mut pair = b"gateway:".to_vec();
+        pair.extend_from_slice(secret);
+        format!("Basic {}", openssl::base64::encode_block(&pair)).into_bytes()
+    }
+
+    #[test]
+    fn a_reload_with_a_rotated_client_secret_builds_a_client_that_sends_the_new_secret() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let document = bytes(&introspection_doc(None));
+        let first = reloader.apply_snapshot(
+            Trigger::Managed,
+            &document,
+            &idp_bundle_with(b"the-first-client-secret"),
+        );
+        assert!(
+            matches!(first, ReloadOutcome::Applied { generation: 2, .. }),
+            "{first:?}"
+        );
+        assert_eq!(idp_credential(&reloader), basic(b"the-first-client-secret"));
+        let before = Arc::clone(reloader.store.load().introspection().unwrap());
+
+        // The same document, a bundle that differs only in the secret: a new generation with
+        // a new set of clients, never the old one carried over with the revoked secret.
+        let second = reloader.apply_snapshot(
+            Trigger::Managed,
+            &document,
+            &idp_bundle_with(b"the-rotated-client-secret"),
+        );
+        assert!(
+            matches!(second, ReloadOutcome::Applied { generation: 3, .. }),
+            "{second:?}"
+        );
+        assert!(!Arc::ptr_eq(
+            &before,
+            reloader.store.load().introspection().unwrap()
+        ));
+        assert_eq!(
+            idp_credential(&reloader),
+            basic(b"the-rotated-client-secret")
+        );
+
+        // A bundle without the secret refuses the reload; the rotated client keeps serving.
+        let third = reloader.apply_snapshot(Trigger::Managed, &document, &SecretBundle::empty());
+        match third {
+            ReloadOutcome::Invalid(problems) => assert_eq!(
+                problems
+                    .iter()
+                    .map(|p| (p.code, p.pointer.clone()))
+                    .collect::<Vec<_>>(),
+                [(
+                    gateway_config::SECRET_MISSING,
+                    "/spec/policies/0/client_auth/client_secret_ref".to_string()
+                )]
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reloader.active().generation, 3);
+        assert_eq!(
+            idp_credential(&reloader),
+            basic(b"the-rotated-client-secret")
+        );
+    }
+
+    #[test]
+    fn a_snapshot_whose_introspection_ca_file_cannot_be_used_is_refused_and_the_generation_stays() {
+        let reloader = Reloader::new_managed(parts(), Box::new(compile));
+        let dir = std::env::temp_dir().join(format!("zaaf-reload-idp-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = |outcome: ReloadOutcome| match outcome {
+            ReloadOutcome::Invalid(problems) => problems
+                .iter()
+                .map(|p| (p.code, p.pointer.clone()))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        // A file that is not there: never a silent fall back to the system store.
+        let missing = dir.join("missing.pem");
+        let doc = introspection_doc(Some(missing.to_str().unwrap()));
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &idp_bundle())),
+            [(
+                crate::tls::TLS_UNAVAILABLE,
+                "/spec/policies/0/ca_file".to_string()
+            )]
+        );
+        // A file that is not a certificate bundle.
+        let junk = dir.join("junk.pem");
+        std::fs::write(&junk, b"junk").unwrap();
+        let doc = introspection_doc(Some(junk.to_str().unwrap()));
+        assert_eq!(
+            seen(reloader.apply_snapshot(Trigger::Managed, &bytes(&doc), &idp_bundle())),
+            [(
+                crate::tls::TLS_INVALID,
+                "/spec/policies/0/ca_file".to_string()
+            )]
+        );
+        assert_eq!(reloader.active().generation, 1);
+        let last = reloader.last().unwrap();
+        assert_eq!((last.trigger.as_str(), last.result), ("managed", "invalid"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

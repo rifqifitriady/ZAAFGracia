@@ -587,6 +587,8 @@ pub enum Policy {
     ApiKey(ApiKeyPolicy),
     #[serde(rename = "client_cert")]
     ClientCert(ClientCertPolicy),
+    #[serde(rename = "introspection")]
+    Introspection(IntrospectionPolicy),
 }
 
 /// Reads `kind` first, then deserializes the matching struct on its own so the
@@ -606,6 +608,7 @@ impl<'de> Deserialize<'de> for Policy {
             "response_cache",
             "api_key",
             "client_cert",
+            "introspection",
         ];
 
         let Value::Object(mut object) = Value::deserialize(deserializer)? else {
@@ -631,6 +634,7 @@ impl<'de> Deserialize<'de> for Policy {
             "response_cache" => from_value(value).map(Policy::ResponseCache),
             "api_key" => from_value(value).map(Policy::ApiKey),
             "client_cert" => from_value(value).map(Policy::ClientCert),
+            "introspection" => from_value(value).map(Policy::Introspection),
             other => Err(nested(
                 "/kind",
                 &D::Error::unknown_variant(other, KINDS).to_string(),
@@ -659,6 +663,7 @@ impl Policy {
             Policy::ResponseCache(p) => &p.id,
             Policy::ApiKey(p) => &p.id,
             Policy::ClientCert(p) => &p.id,
+            Policy::Introspection(p) => &p.id,
         }
     }
 }
@@ -847,11 +852,152 @@ pub struct JwtPolicy {
     /// header changes are applied and before the upstream sees the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_credential: Option<bool>,
+    /// Which token kind the policy accepts (spec 6.2). Absent: `generic`, the
+    /// rule that applied before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_profile: Option<TokenProfile>,
+    /// Top-level claims that must have one of the listed values (spec 6.2):
+    /// how an operator refuses the ID and refresh tokens that the same issuer
+    /// signs with the same keys. Absent: no extra claim is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_claims: Option<Vec<ClaimMatch>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum JwtAlgorithm {
     RS256,
+}
+
+/// `jwt.token_profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenProfile {
+    /// The original rule: `typ` absent, `JWT` or `at+jwt`.
+    Generic,
+    /// RFC 9068: `typ` is `at+jwt`, and `client_id` and `jti` are
+    /// non-empty strings.
+    Rfc9068,
+}
+
+/// What an `introspection` policy uses when a field is absent (spec 6.3).
+pub const INTROSPECTION_TIMEOUT_MS: u64 = 1500;
+pub const INTROSPECTION_CACHE_TTL_SECONDS: u64 = 30;
+pub const INTROSPECTION_NEGATIVE_CACHE_SECONDS: u64 = 5;
+pub const INTROSPECTION_MAX_CACHE_ENTRIES: u64 = 10_000;
+pub const INTROSPECTION_MAX_IN_FLIGHT: u64 = 32;
+pub const INTROSPECTION_MISS_LIMIT_PER_IP: u64 = 60;
+/// The claims an introspection response is read for scopes when
+/// `identity.scope_claims` is absent: RFC 7662 has `scope`, not `scp`.
+pub const DEFAULT_INTROSPECTION_SCOPE_CLAIMS: [&str; 1] = ["scope"];
+
+/// `kind: introspection` (spec 6.3): the opaque bearer token is sent to one
+/// configured RFC 7662 endpoint over HTTPS and only an `active` answer that
+/// names this policy's issuer and audience is trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntrospectionPolicy {
+    pub id: String,
+    /// `https://host[:port]/path`, a DNS host (the rules of `jwks_url`).
+    pub endpoint: String,
+    /// A PEM bundle that replaces the system trust store for this endpoint.
+    /// A path under `files.allowed_roots` on a managed node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// The response must carry this `iss` and an `aud` containing `audience`.
+    pub issuer: String,
+    pub audience: String,
+    pub client_auth: IntrospectionClientAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_cache_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_entries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_in_flight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_limit_per_ip: Option<u64>,
+    /// Read from the introspection response, as `jwt.identity` is read from
+    /// the claims. `scope_claims` defaults to `["scope"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<JwtIdentity>,
+    /// Says that a route may bind this policy without an `authorization`
+    /// policy: any active token passes. Absent or false: such a route is
+    /// refused (`MISSING_DEPENDENCY`), as for every other authenticator that
+    /// takes the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_any_authenticated: Option<bool>,
+    /// Whether the `Authorization` header reaches the upstream. Absent or
+    /// true: it does, as for `jwt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_credential: Option<bool>,
+    /// Top-level members of an active answer that must have one of the listed
+    /// values, the match of `jwt.required_claims`: how an operator refuses the
+    /// ID and refresh tokens of an identity provider that marks the kind of a
+    /// token in a member other than `token_type` (Keycloak `typ`, Cognito
+    /// `token_use`). Absent: nothing more is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_claims: Option<Vec<ClaimMatch>>,
+}
+
+impl IntrospectionPolicy {
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(INTROSPECTION_TIMEOUT_MS)
+    }
+
+    pub fn cache_ttl_seconds(&self) -> u64 {
+        self.cache_ttl_seconds
+            .unwrap_or(INTROSPECTION_CACHE_TTL_SECONDS)
+    }
+
+    pub fn negative_cache_seconds(&self) -> u64 {
+        self.negative_cache_seconds
+            .unwrap_or(INTROSPECTION_NEGATIVE_CACHE_SECONDS)
+    }
+
+    pub fn max_cache_entries(&self) -> u64 {
+        self.max_cache_entries
+            .unwrap_or(INTROSPECTION_MAX_CACHE_ENTRIES)
+    }
+
+    pub fn max_in_flight(&self) -> u64 {
+        self.max_in_flight.unwrap_or(INTROSPECTION_MAX_IN_FLIGHT)
+    }
+
+    pub fn miss_limit_per_ip(&self) -> u64 {
+        self.miss_limit_per_ip
+            .unwrap_or(INTROSPECTION_MISS_LIMIT_PER_IP)
+    }
+
+    /// The secret ids the policy names, with the field each one is in.
+    pub fn secret_refs(&self) -> Vec<(&'static str, &str)> {
+        match &self.client_auth {
+            IntrospectionClientAuth::ClientSecretBasic {
+                client_secret_ref, ..
+            } => vec![("client_secret_ref", client_secret_ref.as_str())],
+            IntrospectionClientAuth::Bearer { token_ref } => {
+                vec![("token_ref", token_ref.as_str())]
+            }
+        }
+    }
+}
+
+/// How the gateway authenticates itself to the introspection endpoint
+/// (spec 6.3): always a secret reference, never a literal.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum IntrospectionClientAuth {
+    /// RFC 6749 section 2.3.1: HTTP Basic with the client id and secret.
+    #[serde(rename = "client_secret_basic")]
+    ClientSecretBasic {
+        client_id: String,
+        client_secret_ref: String,
+    },
+    /// A static bearer token for the endpoint.
+    #[serde(rename = "bearer")]
+    Bearer { token_ref: String },
 }
 
 /// `jwt.identity` (E2b1): where scopes, roles, the tenant and a few claims

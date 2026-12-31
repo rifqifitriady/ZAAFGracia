@@ -949,4 +949,78 @@ mod dynamic {
             );
         }
     }
+
+    /// The dynamic policies and an `introspection` policy, as one route's state.
+    fn with_introspection(registry: &CredentialRegistry) -> PolicySet {
+        let mut policies = dynamic_policies();
+        policies.push(
+            serde_json::from_value(json!({
+                "id": "intro", "kind": "introspection",
+                "endpoint": "https://idp.example.test/introspect",
+                "issuer": "https://idp.example.test", "audience": "orders",
+                "client_auth": {"type": "bearer", "token_ref": "idp-token"}
+            }))
+            .expect("introspection policy"),
+        );
+        PolicySet::carry_over_in(&policies, None, registry)
+            .0
+            .with_credential_sets(
+                &[
+                    decl("partner-certs", CredentialSetKind::ClientCert, false),
+                    decl("partner-keys", CredentialSetKind::ApiKey, false),
+                ],
+                registry,
+            )
+    }
+
+    #[test]
+    fn an_introspection_policy_beside_a_certificate_set_that_cannot_answer_keeps_the_bearer_401() {
+        use gateway_policy::{Bearer, IdentityRules};
+        let t = Instant::now();
+        for stale in [false, true] {
+            let registry = CredentialRegistry::new();
+            // Pending: the certificate set never arrives. Stale: it arrived
+            // long before the request.
+            if stale {
+                install(&registry, set_data(NOW as i64 + 600), t);
+            }
+            let set = with_introspection(&registry);
+            let now = at(t, if stale { 500 } else { 0 });
+            let facts = |authorization: &'static [&'static str]| RequestFacts {
+                authorization,
+                client_ip: None,
+                client_cert: None,
+            };
+            for order in [["intro", "mtls"], ["mtls", "intro"]] {
+                let ids: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+                // Nothing presented: the Bearer challenge, not a 503.
+                let refused = set
+                    .decide_with_keys_and_bearer(&ids, facts(&[]), &[], Some(&Bearer::Absent), now)
+                    .rejection
+                    .expect("refused");
+                assert_eq!(refused, Rejection::MissingToken, "{order:?} stale={stale}");
+                assert_eq!(refused.status(), 401);
+                assert_eq!(
+                    set.response_headers(&ids, refused),
+                    vec![("www-authenticate", "Bearer".to_string())],
+                    "{order:?} stale={stale}"
+                );
+                // An active token is served, whatever the certificate set.
+                let alice = IdentityRules::for_introspection(None)
+                    .extract("intro", "alice".into(), &serde_json::Map::new())
+                    .unwrap();
+                let served = set.decide_with_keys_and_bearer(
+                    &ids,
+                    facts(&["Bearer opaque"]),
+                    &[],
+                    Some(&Bearer::Verified(Box::new(alice))),
+                    now,
+                );
+                assert_eq!(served.rejection, None, "{order:?} stale={stale}");
+                let identity = served.identity.expect("identity");
+                assert_eq!(identity.method, AuthMethod::Introspection);
+                assert_eq!(identity.consumer.as_deref(), Some("introspection:alice"));
+            }
+        }
+    }
 }

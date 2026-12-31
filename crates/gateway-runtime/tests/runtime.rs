@@ -585,6 +585,48 @@ fn a_partition_is_refused_and_unreachable_cache_settings_warn() {
     assert!(pointers(&warned).contains(&"/spec/routes/0"));
 }
 
+/// `gateway-jwt.json` with its first policy replaced by an introspection policy
+/// named `idp` (a route that binds it needs `allow_any_authenticated`).
+fn introspection_document() -> Value {
+    let mut doc = example("gateway-jwt.json");
+    doc["spec"]["policies"][0] = json!({
+        "id": "idp", "kind": "introspection", "endpoint": "https://idp.example.test/introspect",
+        "issuer": "https://idp.example.test", "audience": "orders",
+        "client_auth": {"type": "client_secret_basic", "client_id": "gateway",
+                        "client_secret_ref": "idp-client-secret"},
+        "allow_any_authenticated": true
+    });
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["idp", "ip-limit"]);
+    doc
+}
+
+#[test]
+fn an_introspection_route_warns_that_credentials_bypass_its_cache_like_a_jwt_route() {
+    let mut doc = introspection_document();
+    doc["spec"]["response_cache_store"] = json!({});
+    doc["spec"]["policies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "cache", "kind": "response_cache", "partition": "none"}));
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["idp", "ip-limit", "cache"]);
+    let warned = startup_warnings(&compile(&doc));
+    assert!(pointers(&warned).contains(&"/spec/policies/2/partition"));
+}
+
+#[test]
+fn a_standalone_gateway_refuses_an_introspection_policy_and_a_managed_one_serves_it() {
+    let config = compile(&introspection_document());
+    let refused = unavailable_capabilities(&config);
+    assert_eq!(
+        codes_and_pointers(&refused),
+        [("CAPABILITY_UNAVAILABLE", "/spec/policies/0")]
+    );
+    assert!(
+        gateway_runtime::unavailable_capabilities_in(&config, gateway_runtime::Mode::Managed)
+            .is_empty()
+    );
+}
+
 fn cached_snapshot() -> Snapshot {
     Snapshot::prepare(compile(&example("gateway-cache.json")), 1).unwrap()
 }

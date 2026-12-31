@@ -15,10 +15,22 @@ const countBy = <T,>(items: T[], key: (item: T) => string) => {
   for (const item of items) counts.set(key(item), (counts.get(key(item)) ?? 0) + 1);
   return counts;
 };
-const inRange = (n: number) => n >= 20 && n <= 35;
+const inRange = (n: number, max = 35) => n >= 20 && n <= max;
 
 /** The kinds the contract lists, read from the schema so a new kind makes this test fail until the demo shows it. */
 const defs = schema.$defs as unknown as Record<string, { oneOf: Array<{ properties: Record<string, { const?: string }> }> }>;
+/** The pattern the schema gives the property `name`, found wherever the property is declared. */
+function patternOf(node: unknown, name: string): string | undefined {
+  if (node === null || typeof node !== 'object') return undefined;
+  const record = node as Record<string, unknown>;
+  const own = (record['properties'] as Record<string, { pattern?: string }> | undefined)?.[name]?.pattern;
+  if (own !== undefined) return own;
+  for (const child of Object.values(record)) {
+    const found = patternOf(child, name);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
 const kindsOf = (def: string, field: string) => defs[def]!.oneOf.map((branch) => branch.properties[field]!.const!);
 
 describe('the demonstration configuration of example mode', () => {
@@ -26,11 +38,12 @@ describe('the demonstration configuration of example mode', () => {
     expect(checkSchema(demo)).toEqual([]);
   });
 
-  it('has 20 to 35 listeners, routes, upstreams and policies, and a few plugins', () => {
+  it('has 20 to 35 listeners, routes and upstreams, 20 to 37 policies, and a few plugins', () => {
     expect(inRange(spec.listeners.length)).toBe(true);
     expect(inRange(spec.routes.length)).toBe(true);
     expect(inRange(spec.backends.length)).toBe(true);
-    expect(inRange(spec.policies.length)).toBe(true);
+    // Room for the two token introspection policies on top of the 35 the other kinds need.
+    expect(inRange(spec.policies.length, 37)).toBe(true);
     expect(spec.plugins.length).toBeGreaterThanOrEqual(6);
   });
 
@@ -64,7 +77,7 @@ describe('the demonstration configuration of example mode', () => {
 
   it('shows every policy kind and every plugin kind the contract has', () => {
     const policyKinds = kindsOf('policy', 'kind');
-    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'api_key', 'client_cert']);
+    expect(policyKinds).toEqual(['local_rate_limit', 'jwt', 'ip_access', 'cors', 'authorization', 'response_cache', 'api_key', 'client_cert', 'introspection']);
     const used = countBy(spec.policies, (p) => p.kind);
     for (const kind of policyKinds) expect(used.get(kind) ?? 0, kind).toBeGreaterThanOrEqual(2);
 
@@ -142,7 +155,18 @@ describe('the demonstration configuration of example mode', () => {
         expect(listener.tls.private_key_file).toMatch(/^\/etc\/zaaf\/tls\/[a-z-]+\.key$/);
       }
     }
-    expect(text).not.toMatch(/BEGIN [A-Z ]*(KEY|CERTIFICATE)|password|passwd|secret|api[_-]?key=|bearer /i);
+    // The introspection policies name a secret reference (`client_secret_ref`, `token_ref`), never a value; only the
+    // names of those fields and of the `client_secret_basic` method contain the word.
+    // Every reference value matches the schema's own pattern for a reference name, so it is a name, never a secret.
+    const refs = JSON.stringify(spec.policies).match(/"(?:client_secret_ref|token_ref)":"[^"]*"/g) ?? [];
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+    for (const field of ['client_secret_ref', 'token_ref']) {
+      const pattern = patternOf(schema, field);
+      expect(pattern, `${field} has a pattern in the schema`).toBeDefined();
+      for (const ref of refs.filter((r) => r.startsWith(`"${field}"`))) expect(JSON.parse(`{${ref}}`)[field]).toMatch(new RegExp(pattern!));
+    }
+    const withoutFieldNames = text.replace(/client_secret_(basic|ref)/g, '');
+    expect(withoutFieldNames).not.toMatch(/BEGIN [A-Z ]*(KEY|CERTIFICATE)|password|passwd|secret|api[_-]?key=|bearer /i);
   });
 
   it('is a separate document from the small example, which stays as it was', () => {

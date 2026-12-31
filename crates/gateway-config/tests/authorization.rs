@@ -860,3 +860,195 @@ fn a_consumer_rate_limit_needs_an_authenticator_and_a_client_cert_policy_is_one(
         )]
     );
 }
+
+fn introspection(id: &str, issuer: &str, identity: Option<Value>) -> Value {
+    let mut policy = json!({
+        "id": id, "kind": "introspection", "endpoint": "https://idp.example.test/introspect",
+        "issuer": issuer, "audience": "orders",
+        "client_auth": {"type": "bearer", "token_ref": "introspection-token"}
+    });
+    if let Some(identity) = identity {
+        policy["identity"] = identity;
+    }
+    policy
+}
+
+#[test]
+fn a_route_binds_at_most_one_bearer_type_policy() {
+    let issuer = "https://issuer.example.test";
+    let mut opaque = introspection("opaque", issuer, None);
+    opaque["allow_any_authenticated"] = json!(true);
+    let mut signed = jwt("signed", issuer, None);
+    signed["allow_any_authenticated"] = json!(true);
+    let conflict = (
+        codes::CONFLICTING_POLICIES,
+        "/spec/routes/0/policy_ids".to_string(),
+    );
+    for bound in [["opaque", "signed"], ["signed", "opaque"]] {
+        assert_eq!(
+            problems(&doc(json!([opaque.clone(), signed.clone()]), &bound)),
+            std::slice::from_ref(&conflict),
+            "{bound:?}"
+        );
+    }
+    let mut second = opaque.clone();
+    second["id"] = json!("second");
+    assert_eq!(
+        problems(&doc(json!([opaque, second]), &["opaque", "second"])),
+        [conflict]
+    );
+}
+
+#[test]
+fn an_introspection_route_needs_an_authorization_policy_or_the_explicit_flag() {
+    let issuer = "https://issuer.example.test";
+    let at = (
+        codes::MISSING_DEPENDENCY,
+        "/spec/routes/0/policy_ids".to_string(),
+    );
+    let bare = introspection("opaque", issuer, None);
+    assert_eq!(
+        problems(&doc(json!([bare.clone()]), &["opaque"])),
+        std::slice::from_ref(&at)
+    );
+    let mut open = bare.clone();
+    open["allow_any_authenticated"] = json!(true);
+    assert_eq!(problems(&doc(json!([open]), &["opaque"])), []);
+    let mut explicitly_off = bare.clone();
+    explicitly_off["allow_any_authenticated"] = json!(false);
+    assert_eq!(
+        problems(&doc(json!([explicitly_off]), &["opaque"])),
+        std::slice::from_ref(&at)
+    );
+    let guarded = json!([
+        bare,
+        authz(
+            "authz",
+            json!({"require": {"consumers_any": ["introspection:alice"]}})
+        )
+    ]);
+    assert_eq!(problems(&doc(guarded, &["opaque", "authz"])), []);
+}
+
+#[test]
+fn an_authorization_rule_reads_the_identity_block_of_the_introspection_policy() {
+    let issuer = "https://issuer.example.test";
+    let rule = authz(
+        "authz",
+        json!({"require": {"scopes_any": ["orders:read"], "roles_any": ["ops"]}}),
+    );
+    let missing_block = problems(&doc(
+        json!([introspection("opaque", issuer, None), rule.clone()]),
+        &["opaque", "authz"],
+    ));
+    assert_eq!(
+        missing_block,
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+    let fed = introspection("opaque", issuer, Some(json!({"role_claim": ["roles"]})));
+    assert_eq!(problems(&doc(json!([fed, rule]), &["opaque", "authz"])), []);
+}
+
+#[test]
+fn a_consumer_rule_names_the_method_of_the_bearer_policy_the_route_binds() {
+    let issuer = "https://issuer.example.test";
+    let by_introspection = authz(
+        "authz",
+        json!({"deny": {"consumers_any": ["introspection:mallory"]}}),
+    );
+    let by_jwt = authz("authz", json!({"deny": {"consumers_any": ["jwt:mallory"]}}));
+    assert_eq!(
+        problems(&doc(
+            json!([
+                introspection("opaque", issuer, None),
+                by_introspection.clone()
+            ]),
+            &["opaque", "authz"]
+        )),
+        []
+    );
+    assert_eq!(
+        problems(&doc(
+            json!([introspection("opaque", issuer, None), by_jwt.clone()]),
+            &["opaque", "authz"]
+        )),
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+    assert_eq!(
+        problems(&doc(
+            json!([jwt("signed", issuer, None), by_introspection]),
+            &["signed", "authz"]
+        )),
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+    assert_eq!(
+        problems(&doc(
+            json!([jwt("signed", issuer, None), by_jwt]),
+            &["signed", "authz"]
+        )),
+        []
+    );
+}
+
+#[test]
+fn an_authorization_policy_is_bound_only_where_the_bearer_issuers_agree_across_both_kinds() {
+    let mut document = doc(
+        json!([
+            jwt("signed", "https://a.example.test", Some(json!({}))),
+            introspection("opaque", "https://b.example.test", Some(json!({}))),
+            authz("authz", json!({"deny": {"scopes_any": ["x"]}}))
+        ]),
+        &["signed", "authz"],
+    );
+    let mut second = document["spec"]["routes"][0].clone();
+    second["id"] = json!("second");
+    second["hostnames"] = json!(["other.localhost"]);
+    second["policy_ids"] = json!(["opaque", "authz"]);
+    document["spec"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    assert_eq!(
+        problems(&document),
+        [(
+            codes::CONFLICTING_POLICIES,
+            "/spec/routes/1/policy_ids/1".to_string()
+        )]
+    );
+    // The same issuer under the two kinds is fine.
+    document["spec"]["policies"][1]["issuer"] = json!("https://a.example.test");
+    assert_eq!(problems(&document), []);
+}
+
+#[test]
+fn a_consumer_rate_limit_is_served_by_an_introspection_policy() {
+    let mut opaque = introspection("opaque", "https://issuer.example.test", None);
+    opaque["allow_any_authenticated"] = json!(true);
+    assert_eq!(
+        problems(&doc(
+            json!([opaque.clone(), limit("per-consumer", "consumer")]),
+            &["opaque", "per-consumer"]
+        )),
+        []
+    );
+    // A subject key still needs a JWT policy.
+    assert_eq!(
+        problems(&doc(
+            json!([opaque, limit("by-subject", "jwt_subject")]),
+            &["opaque", "by-subject"]
+        )),
+        [(
+            codes::MISSING_DEPENDENCY,
+            "/spec/routes/0/policy_ids/1".to_string()
+        )]
+    );
+}

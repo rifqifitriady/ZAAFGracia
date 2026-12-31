@@ -148,6 +148,25 @@ def test_an_invalid_value_is_refused_without_echo(
     assert short.status_code == 422 and short.json()["code"] == "secret_invalid"
 
 
+def test_a_client_secret_holds_visible_ascii_only(
+    secret_client: TestClient, token_for: Callable[..., dict[str, str]]
+) -> None:
+    headers = admin(token_for)
+    set_id = create_set(secret_client, headers)
+    for number, value in enumerate(("a" * 16 + "\n", "a" * 16 + "\r\n", "a" * 16 + "\t", "a" * 15 + "\x7f", "a" * 15 + "\u00e9")):
+        refused = create(secret_client, headers, set_id, id=f"bad-{number}", kind="client_secret", value=value)
+        assert refused.status_code == 422 and refused.json()["code"] == "secret_invalid", (number, refused.text)
+    every_allowed = "".join(chr(code) for code in range(0x20, 0x7F))
+    accepted = create(secret_client, headers, set_id, id="every-char", kind="client_secret", value=every_allowed)
+    assert accepted.status_code == 201, accepted.text
+    version = secret_client.post(
+        f"/api/v1/deployment-sets/{set_id}/secrets/every-char/versions",
+        json={"media_type": "application/octet-stream", "value": "b" * 16 + "\n"},
+        headers=headers,
+    )
+    assert version.status_code == 422 and version.json()["code"] == "secret_invalid"
+
+
 def test_a_client_secret_shows_no_digest_prefix(
     secret_client: TestClient, token_for: Callable[..., dict[str, str]]
 ) -> None:

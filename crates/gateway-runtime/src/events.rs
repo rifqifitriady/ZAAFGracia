@@ -164,6 +164,18 @@ pub trait Telemetry: Send + Sync {
     /// One active probe of `backend` ended (E3): `result` is `success`,
     /// `failure` or `skipped`; `duration` is `None` for a skipped round.
     fn upstream_probe(&self, _backend: &str, _result: &'static str, _duration: Option<Duration>) {}
+    /// One request asked an `introspection` policy about its token. `outcome`
+    /// is a closed set (`introspection::outcome`); `call` is how long the
+    /// endpoint call took, for the requests that made one; `cache_entries` is
+    /// the size of the policy's answer cache after the request.
+    fn introspection(
+        &self,
+        _policy: &str,
+        _outcome: &'static str,
+        _call: Option<Duration>,
+        _cache_entries: u64,
+    ) {
+    }
 }
 
 /// The `Telemetry` used when nothing is wired in.
