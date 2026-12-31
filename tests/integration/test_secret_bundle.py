@@ -1,5 +1,4 @@
-"""E2a end to end: a real `gatewayd --managed` takes listener certificates from the secret bundle (E2 spec
-9.3 to 9.7). Against the real Admin API and distributor: the certificate is served, a new version
+"""E2a end to end: a real `gatewayd --managed` takes listener certificates from the secret bundle. Against the real Admin API and distributor: the certificate is served, a new version
 replaces it without a restart, a revoked version holds the node back, and no private key reaches a
 cache, a log, a status or an audit row. Against the fake control plane: what the node checks in a bundle."""
 

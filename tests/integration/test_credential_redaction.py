@@ -1,4 +1,4 @@
-"""End to end: the secret half of an API key reaches nothing but the one response that shows it (E2 spec 14).
+"""End to end: the secret half of an API key reaches nothing but the one response that shows it.
 A key is created, used, refused when altered, rotated and revoked against a real control plane and a real
 `gatewayd --managed`; every output either side produces is then searched for the secret half in each form it
 could take. The same search finds a key planted in an output, so a clean result means something."""

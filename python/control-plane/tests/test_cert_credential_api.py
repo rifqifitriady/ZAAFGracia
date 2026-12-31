@@ -1,4 +1,4 @@
-"""Client certificate key sets, certificate matches and revocations (E2 spec 8.3 and 10.1): one transaction per change, the
+"""Client certificate key sets, certificate matches and revocations: one transaction per change, the
 grammar the node applies, the audit trail that never holds a full hash."""
 
 from __future__ import annotations

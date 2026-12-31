@@ -1,4 +1,4 @@
-"""The credential channel end to end on one stream: a real distributor, real PostgreSQL 17 and a fake node (E2 spec 5.2)."""
+"""The credential channel end to end on one stream: a real distributor, real PostgreSQL 17 and a fake node."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Where the distributor gets the secret values a revision pins (E2 spec 9.3).
+"""Where the distributor gets the secret values a revision pins.
 
 `SecretProvider` is the seam. `ManagedSecrets` reads the PostgreSQL tables of the control plane and
 opens values with the configured key-encryption key. The plan cache keeps ciphertext only; a value

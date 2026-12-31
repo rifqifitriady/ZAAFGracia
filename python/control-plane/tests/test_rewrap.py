@@ -1,4 +1,4 @@
-"""Key rotation (E2 spec 9.8): `gateway-control rewrap-secrets` moves stored versions to the active key."""
+"""Key rotation: `gateway-control rewrap-secrets` moves stored versions to the active key."""
 
 from __future__ import annotations
 

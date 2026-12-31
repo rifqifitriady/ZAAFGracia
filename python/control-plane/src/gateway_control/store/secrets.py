@@ -1,4 +1,4 @@
-"""`secrets`, `secret_versions` and `revision_secrets` (E2 spec 9.2). Values are envelope ciphertext; this
+"""`secrets`, `secret_versions` and `revision_secrets`. Values are envelope ciphertext; this
 module never sees plaintext. Call inside a transaction."""
 
 from __future__ import annotations

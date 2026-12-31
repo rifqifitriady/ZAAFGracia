@@ -1,4 +1,4 @@
-"""A revision pins the secret versions it uses (E2 spec 9.3): publish, a secret-only change, rollback."""
+"""A revision pins the secret versions it uses: publish, a secret-only change, rollback."""
 
 from __future__ import annotations
 

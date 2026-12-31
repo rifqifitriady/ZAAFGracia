@@ -139,7 +139,7 @@ def unchanged(
     """True when a new revision would repeat the newest one: the same content, the same staleness limit
     AND the same secret pins. The limit and the pins are stored with the revision outside
     `content_sha256`, so a policy change alone, or a secret-only change, is a change a publish or
-    rollback may apply (C3 §7.2, E2 spec 9.3)."""
+    rollback may apply (C3 §7.2)."""
     return (
         latest is not None
         and latest.content_sha256 == sha
@@ -216,7 +216,7 @@ async def write_pins(conn: Connection, entry: AuditEntry, set_id: UUID, generati
 
 
 def refuse_admin_audience_reuse(services: Services, document: bytes) -> None:
-    """422 `admin_audience_reuse` (E2 spec 6.1): one error per `jwt` or `introspection` policy that has the issuer
+    """422 `admin_audience_reuse`: one error per `jwt` or `introspection` policy that has the issuer
     and audience of the control plane's own sign-in, each with the pointer of the policy."""
     errors = reuse_errors(json.loads(document), services.settings.oidc)
     if errors:

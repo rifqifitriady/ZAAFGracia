@@ -719,7 +719,7 @@ def test_cancelling_the_monitor_task_is_not_swallowed(harness: Harness, monkeypa
 def test_a_soak_does_not_promote_a_revision_whose_secret_was_revoked(
     harness: Harness, database: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """E2 spec 9.6: the nodes of the cohort run the target, but a pinned version was revoked meanwhile:
+    """The nodes of the cohort run the target, but a pinned version was revoked meanwhile:
     the rollout stays in canary until a person acts, and the log names the version."""
     set_id = insert_set(database, "pinned")
     register_node(database, "edge-a", set_id)

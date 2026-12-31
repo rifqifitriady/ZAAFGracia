@@ -1,4 +1,4 @@
-"""Secret endpoints (E2 spec 9.2): write-only values, admin only, every action audited, nothing echoed."""
+"""Secret endpoints: write-only values, admin only, every action audited, nothing echoed."""
 
 from __future__ import annotations
 

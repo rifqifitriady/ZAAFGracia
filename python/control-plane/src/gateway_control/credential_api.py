@@ -1,4 +1,4 @@
-"""Key set, consumer and credential endpoints (E2 spec 10.1). A key is generated here, returned once with
+"""Key set, consumer and credential endpoints. A key is generated here, returned once with
 `Cache-Control: no-store` and never stored: the database holds its verifier only. Every change runs in one
 transaction that also bumps the key set generation, writes the changelog, the audit row and the outbox row.
 
