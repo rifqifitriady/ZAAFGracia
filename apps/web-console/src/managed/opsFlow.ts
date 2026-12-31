@@ -44,10 +44,10 @@ export interface Ctx {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Raised before anything is forwarded to the control plane: a busy lock or a busy validator, or the identity provider being
+ * Raised before anything is forwarded to the control plane or written by it: a busy lock, a busy validator or a referenced secret that is being changed, or the identity provider being
  * down when the console server renews the access token (mutations are never retried there).
  */
-const BEFORE_THE_WRITE = ['set_busy', 'validator_busy', 'idp_unavailable'];
+const BEFORE_THE_WRITE = ['set_busy', 'validator_busy', 'secret_busy', 'idp_unavailable'];
 const READ_AGAIN = ['version_conflict', 'generation_conflict', 'rollout_not_open', 'precondition_required', 'if_match_invalid'];
 
 /**

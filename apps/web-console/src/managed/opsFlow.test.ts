@@ -19,6 +19,7 @@ describe('classifyWriteFailure', () => {
     [problem(403, 'forbidden'), 'refused'],
     [problem(422, 'revision_invalid'), 'refused'],
     [problem(503, 'set_busy'), 'not_done'],
+    [problem(503, 'secret_busy'), 'not_done'],
     [problem(503, 'validator_busy'), 'not_done'],
     [problem(503, 'idp_unavailable'), 'not_done'],
     [problem(503, 'database_unavailable'), 'unknown'],
@@ -336,7 +337,7 @@ describe.each(flowCases)('$name', (flow) => {
     expect(api[flow.readName]).not.toHaveBeenCalled();
   });
 
-  it.each(['set_busy', 'validator_busy', 'idp_unavailable'])('says not done for %s, reads nothing and sends the write once', async (code) => {
+  it.each(['set_busy', 'validator_busy', 'idp_unavailable', 'secret_busy'])('says not done for %s, reads nothing and sends the write once', async (code) => {
     const api = apiFor(flow, problem(503, code));
     expect((await flow.run(ctx(api))).kind).toBe('not_done');
     expect(api[flow.write]).toHaveBeenCalledTimes(1);

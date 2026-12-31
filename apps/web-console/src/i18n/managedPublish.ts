@@ -29,6 +29,15 @@ export const writeProblems: Record<string, string> = {
   deployment_set_exists: 'A deployment set with that name already exists.',
   step_up_required: 'This needs a recent sign-in. Sign in again, then repeat the action.',
   rollout_not_open: 'The rollout is not open any more. Another person may have changed it.',
+  admin_audience_reuse:
+    "A policy in this configuration accepts the same issuer and audience as the control plane's own sign-in, so a token made for the console would also be accepted by the API. Give that policy the API's own audience, then validate and publish again.",
+  secret_unavailable:
+    'A secret this configuration refers to cannot be used: it does not exist, or every version of it is retired or revoked. Add a new version of the secret or point the reference at another secret, then try again.',
+  secret_kind_mismatch:
+    'A reference in this configuration names a secret of another kind than the reference needs, for example a private key where a certificate is expected. Point it at a secret of the right kind, then try again.',
+  secrets_too_large:
+    'The secrets this configuration refers to are more than one snapshot can carry (64 secrets or 3 MiB in all). Remove references to secrets that are not needed, or use smaller secrets.',
+  secret_busy: 'A secret this configuration refers to is being changed right now. Nothing was written; try again in a moment.',
 };
 
 export const publishStrings = {

@@ -21,13 +21,17 @@ describe('classifyPublishFailure', () => {
     [413, 'payload_too_large'],
     [415, 'unsupported_media_type'],
     [422, 'request_invalid'],
+    [422, 'admin_audience_reuse'],
+    [422, 'secret_unavailable'],
+    [422, 'secret_kind_mismatch'],
+    [422, 'secrets_too_large'],
     [428, 'precondition_required'],
     [429, 'console_busy'],
   ])('%i %s was refused: nothing was published', (status, code) => {
     expect(classifyPublishFailure(api(status, code)).kind).toBe('refused');
   });
 
-  it.each(['set_busy', 'validator_busy', 'idp_unavailable'])('503 %s is raised before the control plane writes anything', (code) => {
+  it.each(['set_busy', 'validator_busy', 'idp_unavailable', 'secret_busy'])('503 %s is raised before the control plane writes anything', (code) => {
     expect(classifyPublishFailure(api(503, code, { request_id: 'r' })).kind).toBe('not_published');
   });
 

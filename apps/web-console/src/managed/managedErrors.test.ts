@@ -152,6 +152,11 @@ describe('write problem copy', () => {
     'deployment_set_exists',
     'step_up_required',
     'rollout_not_open',
+    'admin_audience_reuse',
+    'secret_unavailable',
+    'secret_kind_mismatch',
+    'secrets_too_large',
+    'secret_busy',
   ];
 
   it.each(WRITE_CODES)('has a sentence for %s that is not the neutral unknown one', (code) => {
@@ -159,6 +164,17 @@ describe('write problem copy', () => {
     expect(text).not.toContain('The request failed (code');
     expect(text.length).toBeGreaterThan(20);
     expect(text).not.toMatch(/[A-Z]{3,}_[A-Z]/);
+  });
+
+  it('says what to change for each code the publish and the rollback answer because of a secret or an audience', () => {
+    expect(problemText('admin_audience_reuse')).toMatch(/issuer and audience/);
+    expect(problemText('admin_audience_reuse')).toMatch(/own audience/);
+    expect(problemText('secret_unavailable')).toMatch(/revoked|does not exist/);
+    expect(problemText('secret_unavailable')).toMatch(/new version/);
+    expect(problemText('secret_kind_mismatch')).toMatch(/another kind/);
+    expect(problemText('secrets_too_large')).toMatch(/64 secrets/);
+    expect(problemText('secrets_too_large')).toMatch(/3 MiB/);
+    expect(problemText('secret_busy')).toMatch(/try again/i);
   });
 
   it('has no entry for the codes the console server never lets through: it answers request_invalid for them', () => {
