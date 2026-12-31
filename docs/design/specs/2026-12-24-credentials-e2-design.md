@@ -271,7 +271,7 @@ New policy kind `introspection` (slice E2c). The gateway sends the presented bea
 | `timeout_ms` | 100–5000 | 1500 | Whole call: connect, TLS, request, body; enforced as one deadline per call. |
 | `cache_ttl_seconds` | 0–300 | 30 | Upper bound on how long an `active` result is trusted; the effective TTL is the lesser of this and the token's `exp - now`. |
 | `negative_cache_seconds` | 0–60 | 5 | How long an inactive result is remembered. It blunts repeats of the same bad token only; it does nothing against distinct random tokens (see the miss limiter below). |
-| `max_cache_entries` | 100–100000 | 10000 | Sharded and bounded like `RateLimiter`; when full, only expired entries are evicted and a new token is verified without being cached. |
+| `max_cache_entries` | 100–100000 | 10000 | Bounded, per policy: one lock guards the whole cache of a policy (it is not sharded, and the cost of that lock is not measured); when full, only expired entries are evicted and a new token is verified without being cached. |
 | `max_in_flight` | 1–256 | 32 | Concurrent calls to the endpoint. |
 | `miss_limit_per_ip` | 1–1000 per minute | 60 | Calls to the endpoint that one client IP may cause per minute through cache misses (§ below). |
 | `identity.*` | as §6.2 | `scope_claims` default `["scope"]` | Read from the response. |
@@ -647,7 +647,7 @@ Budgets for the new steps, to be measured on the NFR lab profile (4 vCPU, 4 GiB)
 | Client certificate per-request check | ≤ 5 µs (fingerprint lookup, `not_after`, trust-bundle generation) |
 | Header strip with normalisation | ≤ 2 µs p99 on a request with 30 headers |
 | Throughput | With all of the above enabled on one route, 1,000 req/s for 15 minutes with no increase in error rate over the baseline run, p99 stage reported separately |
-| Node memory | ≤ 8 MiB for a set at the caps of §4.3 (10,000 credentials and tombstones, 1,000 consumers); ≤ 8 MiB for 10,000 introspection cache entries of typical identities (an entry whose scopes and roles are at their bounds holds about 16 KiB, so the bound of the cache is about 160 MB; `docs/OPERATIONS.md` says to size `max_cache_entries`); bundle ≤ 3 MiB; total within NFR-03 (512 MiB RSS) |
+| Node memory | ≤ 8 MiB for a set at the caps of §4.3 (10,000 credentials and tombstones, 1,000 consumers); ≤ 8 MiB for the 10,000 default introspection cache entries of one policy when every identity is typical (a subject of at most 32 bytes and up to 8 scopes of at most 24 bytes, no roles or extra claims: about 0.8 KiB an entry); the bound is per policy, and an entry whose scopes, roles and claims are at their bounds holds about 22 KiB, so one policy can hold about 220 MB at the default and about 2.2 GB at the allowed 100,000 entries (worked out from the limits, not measured; `docs/OPERATIONS.md` says to size `max_cache_entries`); bundle ≤ 3 MiB; the total is within NFR-03 (512 MiB RSS) only for typical identities and the default entry count, not for every allowed setting |
 | Credential set build and swap on a node | Full set at the caps ≤ 100 ms and delta ≤ 5 ms, not on a worker thread that serves requests |
 | Control plane | Create ≤ 50 ms p99; building a full set at the caps ≤ 200 ms; building a coalesced delta ≤ 20 ms |
 | **Fan-out** | A one-credential change at the caps reaches 1,000 simulated streams (about 150 KB in total as deltas, not 1.35 GB as full sets) with the revocation bound of §5.3: the measured p99 is recorded; the test also reports distributor CPU and memory during the fan-out |
