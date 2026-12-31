@@ -71,6 +71,44 @@ describe('buildTopology', () => {
     ]);
   });
 
+  it('draws a step for the API key, introspection and client certificate policies, after JWT and before the rate limits', () => {
+    const config = trafficFixture();
+    config.spec.policies.push(
+      { id: 'partner-key', kind: 'api_key', credential_set: 'partner-keys' },
+      { id: 'mtls', kind: 'client_cert', mappings: [{ san_dns: 'client.example.org', consumer: 'acme' }] },
+      {
+        id: 'opaque',
+        kind: 'introspection',
+        endpoint: 'https://idp.example.org/introspect',
+        issuer: 'https://idp.example.org/',
+        audience: 'orders',
+        client_auth: { type: 'bearer', token_ref: 'introspection-token' },
+      },
+    );
+    const orders = config.spec.routes.find((r) => r.id === 'orders')!;
+    // Listed in an order other than the pipeline's: the map still draws them in one fixed order.
+    orders.policy_ids = ['per-user', 'mtls', 'partner-key', 'opaque', 'login'];
+    expect(buildTopology(config).routes.find((r) => r.id === 'orders')!.pipeline).toEqual([
+      { kind: 'jwt', ids: ['login'] },
+      { kind: 'introspection', ids: ['opaque'] },
+      { kind: 'apiKey', ids: ['partner-key'] },
+      { kind: 'clientCert', ids: ['mtls'] },
+      { kind: 'rateLimit', ids: ['per-user'] },
+      { kind: 'lua', ids: ['add-header'] },
+    ]);
+  });
+
+  it('collects the policies of one authentication kind into one step, in the order the route lists them', () => {
+    const config = trafficFixture();
+    config.spec.policies.push(
+      { id: 'key-a', kind: 'api_key', credential_set: 'a' },
+      { id: 'key-b', kind: 'api_key', credential_set: 'b' },
+    );
+    const orders = config.spec.routes.find((r) => r.id === 'orders')!;
+    orders.policy_ids = ['key-b', 'key-a'];
+    expect(buildTopology(config).routes.find((r) => r.id === 'orders')!.pipeline[0]).toEqual({ kind: 'apiKey', ids: ['key-b', 'key-a'] });
+  });
+
   it('puts a Python plugin in its own pipeline step, keeping the order the route lists its plugins in', () => {
     const config = trafficFixture();
     config.spec.plugins.push(

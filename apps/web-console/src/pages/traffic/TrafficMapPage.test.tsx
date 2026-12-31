@@ -107,11 +107,39 @@ describe('Traffic map', () => {
     renderWithDraft(<TrafficMapPage />, draft);
     const list = screen.getByRole('region', { name: 'Topology' });
     expect(within(list).getByTitle('Python: py-tier')).toBeInTheDocument();
-    // Four steps: three chips and "+1", whose tooltip names the fourth.
-    expect(within(list).getByTitle('Python: py-partner-tier')).toHaveTextContent('+1');
+    // Five steps (JWT, client certificate, rate limit, Lua, Python): three chips and "+2", whose tooltip names the rest.
+    expect(within(list).getByTitle('Lua: lua-partner-tag; Python: py-partner-tier')).toHaveTextContent('+2');
     const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
-    expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(3);
-    expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(3);
+    expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(2);
+    // A route node holds few chips; the authentication steps now take their room and a long pipeline folds into "+N".
+    expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it.each([
+    ['api_key', 'API key'],
+    ['introspection', 'Introspection'],
+    ['client_cert', 'Client certificate'],
+  ] as const)('draws a chip in the diagram for a %s policy', (kind, label) => {
+    const draft = trafficFixture();
+    draft.spec.policies.push(
+      kind === 'api_key'
+        ? { id: 'auth', kind, credential_set: 'partner-keys' }
+        : kind === 'client_cert'
+          ? { id: 'auth', kind, mappings: [{ san_dns: 'client.example.org', consumer: 'acme' }] }
+          : {
+              id: 'auth',
+              kind,
+              endpoint: 'https://idp.example.org/introspect',
+              issuer: 'https://idp.example.org/',
+              audience: 'orders',
+              client_auth: { type: 'bearer', token_ref: 'introspection-token' },
+            },
+    );
+    draft.spec.routes.find((r) => r.id === 'site')!.policy_ids = ['auth'];
+    renderWithDraft(<TrafficMapPage />, draft);
+    const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
+    expect(within(diagram).getByText(label)).toBeInTheDocument();
+    expect(within(screen.getByRole('region', { name: 'Topology' })).getByTitle(`${label}: auth`)).toBeInTheDocument();
   });
 
   it('draws the demonstration configuration: every route and upstream with a link, every listener in the list', () => {
