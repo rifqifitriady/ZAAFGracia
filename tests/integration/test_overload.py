@@ -1,4 +1,4 @@
-"""Resource protection and the best-effort total deadline (V7)."""
+"""Resource protection and the best-effort total deadline."""
 
 from __future__ import annotations
 

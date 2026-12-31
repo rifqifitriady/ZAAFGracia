@@ -1,4 +1,4 @@
-"""Metrics endpoint, access-log fields, log levels and redaction (V7)."""
+"""Metrics endpoint, access-log fields, log levels and redaction."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def test_access_log_lines_have_schema_1_fields(start_gateway, echo, port):
     assert line["protocol"] == "http/1.1"
     assert line["tls"] is False
     assert line["client_ip"] == "127.0.0.1"
-    # E1a: the TCP peer is always logged; the E1 fields appear only when due.
+    # The TCP peer is always logged; the client IP fields appear only when due.
     assert line["peer_ip"] == "127.0.0.1"
     assert "client_ip_fallback" not in line and "cors" not in line
     assert line["bytes_in"] == len(body)

@@ -1,5 +1,5 @@
 """Policy `ip_access`: IPv4 and IPv6, deny precedence, empty allow, and
-several policies as an intersection (E1a, spec sections 2.6 and 11.1, FR-34)."""
+several policies as an intersection (FR-34)."""
 
 from __future__ import annotations
 

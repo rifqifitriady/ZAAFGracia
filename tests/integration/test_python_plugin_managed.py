@@ -1,4 +1,4 @@
-"""Python plugin servers on a managed node (C4 spec sections 12 and 15, "Managed (C4d)").
+"""Python plugin servers on a managed node.
 
 Node-side behaviour runs a real `gatewayd --managed` against the fake control plane of
 `fake_control_plane.py` and a plugin server (the fake of `plugin_servers.py`, or the real server of
@@ -300,7 +300,7 @@ def test_a_stale_node_calls_no_plugin(
 def test_an_offline_restart_waits_for_the_plugin_server_and_serves_from_the_cache_once_it_is_back(
     ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any, fake: Callable[..., FakePlugin]
 ) -> None:
-    """C3b's cache path runs the same handshake as any snapshot. A server that is down at that moment is
+    """The cache path runs the same handshake as any snapshot. A server that is down at that moment is
     not an exit: the node logs `cache_apply_failed`, keeps waiting and applies the cache on SIGHUP."""
     plugin = fake()
     plugin.command(f"mutate {SET_TIER}")

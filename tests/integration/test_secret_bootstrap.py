@@ -1,4 +1,4 @@
-"""C3 plan checkbox 3 (spec §16.3): a managed node restarted while the control plane is down
+"""A managed node restarted while the control plane is down
 serves its disk cache, with and without the mounted TLS files, and keeps its fencing state; the
 paths a snapshot names stay inside `files.allowed_roots`; the first prepare has a deadline. A real
 `gatewayd --managed` against the fake control plane, which is stopped and started again on the

@@ -1,4 +1,4 @@
-"""Lua header plugins through the real gateway (spec V5, section 4.4)."""
+"""Lua header plugins through the real gateway."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import pytest
 
 from conftest import REPO, backend, gatewayd_bin, make_config
 
-# The JWKS fixtures and helpers of the V4 policy tests (spec V4, section 3).
+# The JWKS fixtures and helpers of the policy tests.
 from test_policy import get, jwks, jwt_policy, signing_key, trust, wait_for  # noqa: F401
 
 HOST = {"host": "api.localhost"}
@@ -103,7 +103,7 @@ def test_relative_plugin_root_is_resolved_against_the_config_file(start_gateway,
     assert ["x-tag", "relative"] in upstream_headers(r)
 
 
-# Echoes what the plugin sees into upstream headers (E1b spec section 7).
+# Echoes what the plugin sees into upstream headers.
 SEEN = """return { before_upstream = function(ctx, config)
   local version = ctx.headers['api-version']
   return { request_header_mutations = {
@@ -239,7 +239,7 @@ def test_unusable_bundles_stop_serve_before_binding(echo, port, tmp_path, case, 
 
 def test_policies_run_before_plugins(start_gateway, echo, port, tmp_path, jwks, trust, signing_key):
     """A route that binds a JWT policy and plugins: a refused request never
-    runs a plugin, an accepted one does (spec V5 section 2: route, policies,
+    runs a plugin, an accepted one does (the order is route, policies,
     plugins, upstream)."""
     root = tmp_path / "bundles"
     write_bundle(root, "tag", set_header("x-plugin-ran", "yes"))
@@ -294,7 +294,7 @@ def lua_pool_resets(gw) -> list[dict]:
 
 
 def test_a_reload_shares_the_lua_executor_until_a_bundle_changes(start_gateway, echo, port, tmp_path):
-    """V6b: an unchanged reload keeps the executor (no `lua_pool` reset); a
+    """An unchanged reload keeps the executor (no `lua_pool` reset); a
     changed bundle script starts a new one that runs the new code, and the
     reload reports one `lua_pool` reset."""
     root = tmp_path / "bundles"

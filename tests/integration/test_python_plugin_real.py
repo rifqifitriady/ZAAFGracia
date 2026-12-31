@@ -1,4 +1,4 @@
-"""The C4b end-to-end scenarios again, with the real plugin server instead of the fake (C4 spec section 15).
+"""The end-to-end scenarios again, with the real plugin server instead of the fake.
 
 The gateway is the real `gatewayd`; the plugin server is `python/plugin-server` in a subprocess
 (`real_plugin_server.RealPlugin`). The scripted behaviour comes from the test-only `chaos` plugin, steered by a

@@ -1,5 +1,5 @@
 """Starts the managed-console real stack (playwright.managed.config.ts): PostgreSQL 17 (a throwaway cluster),
-the real control plane (`gateway_control`, C1/C2 code, with `payments` created and two generations published
+the real control plane (`gateway_control`, with `payments` created and two generations published
 through its API and the real `gatewayd` validator), a fake OIDC identity provider and the real console server
 (`zaaf-console-managed`) on port 8095 serving the built console.
 
@@ -21,7 +21,7 @@ A small stack-control server on 8197 changes who the browser signs in as, and se
 
 Needs PostgreSQL 17 (PG_BIN, the bin directory of a local install, for a throwaway cluster; or GATEWAY_CONTROL_TEST_DSN, a
 server to create databases on, as in CI) and ZAAF_GATEWAYD (or target/release/gatewayd). Runs until
-SIGTERM or SIGINT. Needs the control plane with C3a (rollouts, policy, nodes) and C2 (the distributor).
+SIGTERM or SIGINT. Needs the control plane with rollouts, the set policy, nodes and the distributor.
 """
 
 from __future__ import annotations

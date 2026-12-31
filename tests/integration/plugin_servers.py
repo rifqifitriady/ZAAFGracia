@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake Python plugin server for the C4b tests (stdlib + grpcio, no protobuf).
+"""Fake Python plugin server for the plugin tests (stdlib + grpcio, no protobuf).
 
 CLI:  plugin_servers.py --socket PATH [--plugin NAME[=SCHEMA_JSON]]...
                         [--chmod OCTAL] [--max-concurrent N]

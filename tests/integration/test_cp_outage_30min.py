@@ -1,4 +1,4 @@
-"""C3 nightly (spec §16.2, NFR-13 C3 part): a real 30-minute control-plane outage. Node A (no
+"""Nightly (NFR-13): a real 30-minute control-plane outage. Node A (no
 limit, a JWT route whose JWKS server stays up) and node B (limit 1800 s) each serve a set of the
 real control plane; the distributor and the Admin API stop for 30 min 30 s while every route is
 sampled every 5 s. A: no gateway error and ready throughout, the JWT route keeps working. B: no
@@ -122,7 +122,7 @@ def run_outage(
     started: list[ManagedNode], timeline: list[dict[str, Any]],
 ) -> None:
     set_a, set_b = cp.create_set("outage-a"), cp.create_set("outage-b")
-    # C3a's set policy (spec §7.1): both fields are required; the limit is stored on the next revision.
+    # The set policy: both fields are required; the limit is stored on the next revision.
     policy_path = f"/deployment-sets/{set_b}/policy"
     got = cp.call("GET", policy_path)
     if got.status_code != 200:

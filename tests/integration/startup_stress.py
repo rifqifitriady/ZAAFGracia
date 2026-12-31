@@ -151,7 +151,7 @@ def build(name: str, port: int, shared: Shared) -> dict:
         ]
         return route_plugins(config, ["p"])
     if name == "cache":
-        # The response cache of the E4a branch: a route bound to a `response_cache` policy.
+        # The response cache: a route bound to a `response_cache` policy.
         config = make_config(port, [upstream])
         config["spec"]["policies"] = [{"id": "cache", "kind": "response_cache"}]
         config["spec"]["routes"][0]["policy_ids"] = ["cache"]

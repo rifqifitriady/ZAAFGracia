@@ -1,4 +1,4 @@
-"""End-to-end authorization (E2b1): identity extraction from a validated JWT, the `authorization` policy, the
+"""End-to-end authorization: identity extraction from a validated JWT, the `authorization` policy, the
 403 `forbidden` answer, the order against rate limits, and the access-log fields."""
 
 from __future__ import annotations
@@ -194,7 +194,7 @@ def test_the_access_log_says_who_was_refused(start_gateway, echo, port, jwks, tr
 
 def test_every_jwt_route_logs_the_method_and_the_consumer(start_gateway, echo, port, jwks, trust, signing_key):  # noqa: F811
     # The two fields are written for every request a `jwt` policy authenticated,
-    # also on a route with no `identity` block and no authorization policy (a configuration older than E2b1).
+    # also on a route with no `identity` block and no authorization policy (a configuration from before identity extraction).
     gw = start(start_gateway, echo, port, jwks, trust, [], ["jwt"], identity=None)
     ready(gw, signing_key)
     assert call(gw, token(signing_key, "alice", scope="orders:read")).status_code == 200

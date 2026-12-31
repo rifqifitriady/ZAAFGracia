@@ -1,5 +1,5 @@
 """Listener `client_ip`: the client a trusted proxy reports, fallbacks, and
-spoofing (E1a, spec sections 2.5 and 11.1, FR-34).
+spoofing (FR-34).
 
 On loopback the test client is the TCP peer 127.0.0.1. A listener that trusts
 127.0.0.0/8 makes the test client a trusted proxy whose X-Forwarded-For (or

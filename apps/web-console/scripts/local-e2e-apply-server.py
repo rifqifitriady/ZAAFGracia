@@ -1,5 +1,5 @@
 """Starts the Apply E2E stack (playwright.apply.config.ts): a real upstream, a real gatewayd with an admin
-socket (V6), and zaaf-console in apply mode on port 8093 serving the built console. The gateway's
+socket, and zaaf-console in apply mode on port 8093 serving the built console. The gateway's
 configuration is the console's base and the live file Apply writes.
 
 gatewayd rejects listener port 0, so the listener port is chosen at random and the start is retried with a

@@ -1,4 +1,4 @@
-"""Python plugin servers through the real gateway (C4 spec, section 15).
+"""Python plugin servers through the real gateway.
 
 Every scenario starts its own fake plugin server (`plugin_servers.py`) and its
 own gateway, and waits on events the fake or the gateway reports instead of

@@ -1,4 +1,4 @@
-"""C2 end to end (spec §11): a real `gatewayd --managed`, the real Admin API and the real
+"""End to end: a real `gatewayd --managed`, the real Admin API and the real
 distributor against PostgreSQL 17 from `initdb`, with the test CA. Enroll, publish, ACK, NACK,
 restart, reconnect, capabilities, rotation and the no-secrets proof."""
 
@@ -162,7 +162,7 @@ def test_nacks_keep_the_old_config_and_show_their_pointer(
 def test_a_managed_snapshot_naming_a_plugin_socket_outside_the_allowed_roots_is_refused(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], echo: Any
 ) -> None:
-    """C4d: a managed node accepts plugin servers, but only a socket inside `files.allowed_roots`
+    """A managed node accepts plugin servers, but only a socket inside `files.allowed_roots`
     (the default root is the bootstrap file's directory, which does not hold `/run/gateway-plugin`).
     The node lists `python_plugins`, so the control plane distributes the document, and the node
     answers with a permanent NACK at the socket's pointer without calling the socket."""

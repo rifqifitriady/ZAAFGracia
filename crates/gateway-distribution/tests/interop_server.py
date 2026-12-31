@@ -1,4 +1,4 @@
-"""grpc.aio mTLS server for `tests/interop.rs` (C2 spec §4 proof).
+"""grpc.aio mTLS server for `tests/interop.rs` (the transport proof).
 
 Usage: interop_server.py DIRECTORY [keepalive]. Writes a CA, a server certificate for 127.0.0.1, a node
 certificate with URI SAN zaaf://node/interop-1 and a node certificate from an untrusted CA into

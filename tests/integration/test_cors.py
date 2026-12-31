@@ -1,5 +1,5 @@
 """Policy `cors`: preflights answered by the gateway, CORS headers on actual
-responses and gateway errors, `Vary` (E1a, spec sections 3.4 and 11.1, FR-28)."""
+responses and gateway errors, `Vary` (FR-28)."""
 
 from __future__ import annotations
 

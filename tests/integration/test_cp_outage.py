@@ -1,4 +1,4 @@
-"""C3 plan checkbox 2 (spec §16.2): a control-plane outage, routes and credentials separately. A
+"""A control-plane outage, routes and credentials separately. A
 node with no staleness limit keeps serving; a node whose revision has a limit turns stale exactly
 when the limit passes after its last control-plane message (crafted cache timestamps stand in for
 a 30-minute wait; the real-time run is `test_cp_outage_30min.py`, nightly). JWKS freshness and
@@ -128,7 +128,7 @@ def test_without_a_limit_the_node_keeps_serving_through_an_outage(
 
 
 def set_limit(cp: ControlPlane, set_id: str, limit: int | None) -> None:
-    """The set policy's staleness limit (None: no limit); it is stored on the next revision (C3 spec §7.1)."""
+    """The set policy's staleness limit (None: no limit); it is stored on the next revision."""
     path = f"/deployment-sets/{set_id}/policy"
     policy = cp.call("GET", path).json()
     updated = cp.call(
@@ -212,7 +212,7 @@ def test_a_limit_counts_from_the_last_contact_across_a_restart(
 def test_a_stale_node_refuses_ip_access_and_cors_preflights_with_config_stale(
     ca: TestCa, plane: Plane, nodes: list[ManagedNode], echo: Any
 ) -> None:
-    """E1 spec §7 row 1a: the staleness gate sits right after client IP resolution, before route
+    """The staleness gate sits right after client IP resolution, before route
     match, `ip_access` and the CORS preflight answer. While fresh, the node answers 403 `ip_denied`,
     a 204 preflight and a 404; once stale every one of them is 503 `config_stale`, with no CORS
     headers on it."""
@@ -361,7 +361,7 @@ def test_an_identity_expiring_during_the_outage_does_not_stop_traffic(
 def test_a_node_without_managed_staleness_is_incompatible_for_a_limit(
     cp: ControlPlane, ca: TestCa, echo: Any
 ) -> None:
-    """Spec §16.2: a C2 node (no `managed_staleness`) would ignore the limit, so the control plane
+    """A node without `managed_staleness` would ignore the limit, so the control plane
     shows it `incompatible` and sends it nothing."""
     set_id = cp.create_set("limited")
     policy = cp.call("GET", f"/deployment-sets/{set_id}/policy").json()
@@ -376,7 +376,7 @@ def test_a_node_without_managed_staleness_is_incompatible_for_a_limit(
     cert = ca.issue_client(f"edge-1-{time.monotonic_ns()}", ["zaaf://node/edge-1"])
     fake = FakeNode(cp.port, ca.ca_file, cert.cert_file, cert.key_file, hello("edge-1", capabilities=c2))
     try:
-        wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 1, 15, "the C2 node connected")
+        wait_for(lambda: cp.nodes(set_id)["summary"]["connected"] == 1, 15, "the node without managed_staleness connected")
         cp.publish(set_id, document(free_port(), "/run/gateway/admin.sock", [backend("echo-a", echo("echo-a").address)]))
         fake.no_snapshot(3.0)
         node = cp.node(set_id, "edge-1")

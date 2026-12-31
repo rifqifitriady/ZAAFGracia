@@ -1,4 +1,4 @@
-"""Admin socket: endpoints, file safety, reload rejections, SIGHUP (V6a, spec section 3.1)."""
+"""Admin socket: endpoints, file safety, reload rejections, SIGHUP (spec section 3.1)."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def test_concurrent_admin_reload_is_409(start_gateway, echo, port):
         assert status == 409 and problem["code"] == "reload_in_progress"
         assert results["first"][0] == 200
         # Published anyway; the JWT route fails closed (401 without a token or
-        # 503 jwks_unavailable, depending on V4's check order), never 200.
+        # 503 jwks_unavailable, depending on the order of the checks), never 200.
         assert httpx.get(f"{gw.url}/api/x", headers=HOST).status_code in (401, 503)
     finally:
         for conn in held:

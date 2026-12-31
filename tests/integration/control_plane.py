@@ -1,4 +1,4 @@
-"""End-to-end harness for C2 (spec §11): the real control plane and real managed nodes.
+"""End-to-end harness: the real control plane and real managed nodes.
 
 - PostgreSQL 17 from `initdb` (or `GATEWAY_CONTROL_TEST_DSN`) and the fake OIDC issuer, reused
   from `python/control-plane/tests` (`pgcluster.py`, `oidc_issuer.py`, `fake_node.py`).
@@ -279,7 +279,7 @@ class ManagedNode:
         env: dict[str, str] | None = None,
         start: bool = True,
     ) -> None:
-        """C3 defaults (spec §16): a private 0700 cache directory, `startup_wait_seconds: 2`
+        """Defaults: a private 0700 cache directory, `startup_wait_seconds: 2`
         (`None`: the default 15 s), a readiness endpoint on a free loopback port, and the node and
         test-CA directories and the repository's `plugins/` as allowed roots. `bootstrap` entries replace
         whole top-level sections (an overridden `files` or `health` loses the defaults; `cache` must keep
@@ -352,7 +352,7 @@ class ManagedNode:
         return self.status().get("managed") or {}
 
     def ready(self) -> tuple[int, dict[str, Any]]:
-        """`GET /health/ready` on the plain-HTTP readiness endpoint (C3 spec §10.7)."""
+        """`GET /health/ready` on the plain-HTTP readiness endpoint."""
         try:
             response = httpx.get(f"http://{self.health_address}/health/ready", timeout=5)
         except httpx.HTTPError:

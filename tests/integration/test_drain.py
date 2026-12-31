@@ -1,4 +1,4 @@
-"""Drain of retired generations and readiness during shutdown (V6a)."""
+"""Drain of retired generations and readiness during shutdown."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from conftest import backend, make_config
 from test_streams import ws_connect
 
 # 30 s upstream_header_ms: the default 3 s cuts gaps between upstream body
-# chunks of non-stream requests (existing V3 behaviour).
+# chunks of non-stream requests (existing behaviour).
 LONG_STREAMS = {"upstream_header_ms": 30000, "stream_idle_ms": 120000}
 HOST = {"host": "api.localhost"}
 EVENT_GAP_MS = 40000  # SSE events at about 0, 40 and 80 s; the drain cuts the third
@@ -192,7 +192,7 @@ def config_with_old_route(port: int, api_address: str, old_address: str) -> dict
 
 
 def test_removed_route_series_are_pruned_after_the_drain_not_at_publish(start_gateway, echo, port):
-    """V6 × V7 wiring: a reload that removes a route keeps its series while a
+    """A reload that removes a route keeps its series while a
     request still pins the old generation, prunes them once the janitor drops
     that generation, and `gatewayd_retained_generations` follows the tracker."""
     from test_telemetry import sample, scrape_until

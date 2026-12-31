@@ -1,4 +1,4 @@
-"""The reserved `x-zaaf-auth` request headers (E2b1): a client can never send one to an upstream, in any
+"""The reserved `x-zaaf-auth` request headers: a client can never send one to an upstream, in any
 spelling, on any kind of route; the gateway sets the hyphen spelling itself, only on request."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Helpers for the C3 offline tests. Reads and crafts a managed node's disk cache (spec §10.2):
+"""Helpers for the offline tests. Reads and crafts a managed node's disk cache (spec §10.2):
 each file is one header line `zaaf-managed-cache 1 sha256=<hex>` (the SHA-256 of the body) and a
 JSON body; tests move the persisted last contact into the past, as `gatewayd` has no test-clock
 hook. Also the fake control plane on a fixed port (`Plane`), so it can go down and come back where

@@ -1,4 +1,4 @@
-"""Upstream health, ejection and circuit breaker (E3) end to end: passive
+"""Upstream health, ejection and circuit breaker end to end: passive
 outlier detection, active probes, half-open admission, max_ejected_percent,
 failover across a route's backends, 503 no_healthy_upstream, reloads, and
 that no request is ever replayed (README "Upstream health")."""
