@@ -172,6 +172,27 @@ fn policy_invalid_enum_value_points_at_field() {
 }
 
 #[test]
+fn a_jwks_url_that_is_not_https_is_an_invalid_value() {
+    for bad in [
+        "http://issuer.example.test/jwks",
+        "issuer.example.test/jwks",
+        "",
+    ] {
+        let mut doc = jwt_example();
+        let index = doc["spec"]["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|policy| policy["kind"] == "jwt")
+            .unwrap();
+        doc["spec"]["policies"][index]["jwks_url"] = json!(bad);
+        let (code, pointer, _) = policy_problem(&doc);
+        assert_eq!(code, codes::INVALID_VALUE, "{bad:?}");
+        assert_eq!(pointer, format!("/spec/policies/{index}/jwks_url"));
+    }
+}
+
+#[test]
 fn policy_missing_field_points_at_field() {
     let mut doc = jwt_example();
     doc["spec"]["policies"][1]
