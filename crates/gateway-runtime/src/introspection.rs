@@ -284,10 +284,10 @@ impl Client {
         if let Some(sender) = flights.get(&hash) {
             return Ok(Joined::Follower(sender.subscribe()));
         }
-        if let Some((client_ip, at)) = pay {
-            if let Admission::Limited { retry_after_secs } = self.core.charge_miss(client_ip, at) {
-                return Err(retry_after_secs);
-            }
+        if let Some((client_ip, at)) = pay
+            && let Admission::Limited { retry_after_secs } = self.core.charge_miss(client_ip, at)
+        {
+            return Err(retry_after_secs);
         }
         let (sender, receiver) = watch::channel(None);
         flights.insert(hash, sender);
