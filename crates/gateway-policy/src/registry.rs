@@ -737,7 +737,7 @@ pub struct CredentialRegistry {
     sets: Mutex<HashMap<String, Arc<KeySetHandle>>>,
     /// The `persist_gate` of every handle.
     persist_gate: Arc<Mutex<()>>,
-    /// Set by `report_full`, cleared when `try_channel` gives a new id a place.
+    /// Set by `take_full_report`, cleared when `try_channel` gives a new id a place.
     full_reported: AtomicBool,
 }
 
@@ -801,10 +801,11 @@ impl CredentialRegistry {
         Ok(handle)
     }
 
-    /// True the first time it is called after the registry last gave a new id
-    /// a place: a caller that refused an id for want of a place reports it
-    /// when this says so, so a loop of refused messages reports it once.
-    pub fn report_full(&self) -> bool {
+    /// Takes the right to report a full registry: true the first time it is
+    /// called after the registry last gave a new id a place. A caller that
+    /// refused an id for want of a place reports it only when this says so,
+    /// so a loop of refused messages reports it once.
+    pub fn take_full_report(&self) -> bool {
         !self.full_reported.swap(true, Ordering::AcqRel)
     }
 

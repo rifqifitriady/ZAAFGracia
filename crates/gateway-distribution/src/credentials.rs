@@ -403,7 +403,7 @@ impl Lane<'_> {
             json!({ "code": nack.code() })
         };
         (self.events)(EventLevel::Warn, "credential_set_rejected", fields);
-        if nack == Nack::SetInvalid(TOO_MANY_KEY_SETS) && self.registry.report_full() {
+        if nack == Nack::SetInvalid(TOO_MANY_KEY_SETS) && self.registry.take_full_report() {
             // Every place is taken by a set in use or one whose tombstones
             // still protect a revoked key. The count is all it says, and it
             // says it once until a new id has found a place again.
@@ -1378,5 +1378,14 @@ mod tests {
             assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
         }
         assert_eq!(warnings(), 2, "a new occurrence warns again, once");
+        // A message for an id that already holds a place is not a new id
+        // finding a place, even when it is refused: it re-arms nothing.
+        let mut bad = full_set(2);
+        bad.content_sha256[0] ^= 1;
+        let answer = lane.on_set(&bad, Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Nack as i32);
+        let answer = lane.on_set(&other, Instant::now());
+        assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
+        assert_eq!(warnings(), 2, "a refused retry does not re-arm the warning");
     }
 }
