@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gateway_config::{IntrospectionClientAuth, IntrospectionPolicy, JwksUrl, Problem, Secret};
 use gateway_policy::MAX_RESPONSE_BYTES;
+use http::HeaderValue;
 use pingora::connectors::http::Connector;
 use pingora::http::RequestHeader;
 use pingora::protocols::ALPN;
@@ -32,14 +33,25 @@ pub struct HttpsTransport {
     url: JwksUrl,
     ca: Option<CaBundle>,
     /// The whole value of the `Authorization` header (`Basic ...` or
-    /// `Bearer ...`), built once. It is a `Secret`: wiped when dropped, never
-    /// printed.
-    authorization: Secret,
+    /// `Bearer ...`), built once and marked sensitive. A call clones it (a
+    /// reference-counted buffer, no new copy of the secret); the buffer is a
+    /// `Secret`, wiped when the last clone is dropped, and never printed.
+    authorization: HeaderValue,
     socket_timeout: Duration,
     /// One slot per call that may be inside a blocking name lookup. A lookup
     /// cannot be cancelled: the slot is returned only when it ends, so
     /// stalled lookups cannot take more than `max_in_flight` blocking threads.
     lookups: Arc<Semaphore>,
+}
+
+/// The buffer behind the `Authorization` value: a `Secret`, so it is wiped when
+/// the last clone of the header value is dropped.
+struct Wiped(Secret);
+
+impl AsRef<[u8]> for Wiped {
+    fn as_ref(&self) -> &[u8] {
+        self.0.expose()
+    }
 }
 
 impl std::fmt::Debug for HttpsTransport {
@@ -62,14 +74,17 @@ impl HttpsTransport {
         credential: &[u8],
         pointer: &str,
     ) -> Result<Self, Problem> {
-        let authorization =
-            authorization_value(&policy.client_auth, credential).ok_or_else(|| {
-                Problem::new(
-                    gateway_config::codes::INVALID_VALUE,
-                    format!("{pointer}/client_auth"),
-                    "the credential is not usable in an Authorization header",
-                )
-            })?;
+        let unusable = || {
+            Problem::new(
+                gateway_config::codes::INVALID_VALUE,
+                format!("{pointer}/client_auth"),
+                "the credential is not usable in an Authorization header",
+            )
+        };
+        let value = authorization_value(&policy.client_auth, credential).ok_or_else(unusable)?;
+        let mut authorization = HeaderValue::from_maybe_shared(Bytes::from_owner(Wiped(value)))
+            .map_err(|_| unusable())?;
+        authorization.set_sensitive(true);
         Ok(Self {
             connector: Connector::new(None),
             url,
@@ -142,10 +157,7 @@ impl HttpsTransport {
             .insert_header("user-agent", "zaaf-gracia-gatewayd")
             .map_err(io)?;
         request
-            .insert_header(
-                "authorization",
-                String::from_utf8_lossy(self.authorization.expose()).into_owned(),
-            )
+            .insert_header("authorization", self.authorization.clone())
             .map_err(io)?;
         session
             .write_request_header(Box::new(request))
@@ -210,7 +222,7 @@ impl Transport for HttpsTransport {
 
     #[cfg(test)]
     fn authorization_header(&self) -> Option<Vec<u8>> {
-        Some(self.authorization.expose().to_vec())
+        Some(self.authorization.as_bytes().to_vec())
     }
 }
 
@@ -368,6 +380,11 @@ mod tests {
             HttpsTransport::new(&policy, url, None, b"super-secret-token", "/p").unwrap();
         let printed = format!("{transport:?}");
         assert!(!printed.contains("super-secret-token") && !printed.contains("Bearer"));
+        // The value every call sends is sensitive: a `Debug` of a request would not print it either.
+        assert!(transport.authorization.is_sensitive());
+        let call = transport.authorization.clone();
+        assert!(!format!("{call:?}").contains("super-secret-token"));
+        assert_eq!(call.as_bytes(), b"Bearer super-secret-token");
     }
 
     /// No worker thread may be blocked during a 5 s endpoint stall. The runtime

@@ -402,14 +402,23 @@ impl ProxyHttp for GatewayProxy {
         // credential that was presented and not verified is refused there, and
         // one that was not presented is left to the route's other
         // authenticators (spec 7.2).
-        let bearer = introspection_step(
-            &snapshot,
-            route,
-            session.req_header(),
-            client,
-            &*self.telemetry,
-        )
-        .await;
+        //
+        // The wait ends with the request's total deadline, as a plugin's does:
+        // only this request stops waiting. A call that other requests share
+        // goes on for them (a leader that is dropped hands its call over).
+        let Some(bearer) = ctx
+            .deadline
+            .bound(introspection_step(
+                &snapshot,
+                route,
+                session.req_header(),
+                client,
+                &*self.telemetry,
+            ))
+            .await
+        else {
+            return respond(session, ctx, 504, DEADLINE_EXCEEDED).await;
+        };
         let evaluation = policy_step::enforce(
             &snapshot,
             route,

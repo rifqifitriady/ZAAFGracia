@@ -15,6 +15,7 @@ gateway-config.workspace = true
 gateway-lua.workspace = true
 gateway-policy.workspace = true
 gateway-telemetry.workspace = true
+http = "1"
 httpdate = "1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 log.workspace = true

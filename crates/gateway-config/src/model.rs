@@ -874,8 +874,8 @@ pub enum JwtAlgorithm {
 pub enum TokenProfile {
     /// The original rule: `typ` absent, `JWT` or `at+jwt`.
     Generic,
-    /// RFC 9068: `typ` is `at+jwt`, and `client_id` and `jti` are present
-    /// strings.
+    /// RFC 9068: `typ` is `at+jwt`, and `client_id` and `jti` are
+    /// non-empty strings.
     Rfc9068,
 }
 

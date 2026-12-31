@@ -57,6 +57,17 @@ impl Deadline {
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
+    /// Waits for `work`, but not past the deadline: `None` when the deadline
+    /// came first (the work is dropped, which is all the caller owes anyone
+    /// sharing it), and the work's own result when it finished in time. With
+    /// no deadline it simply waits.
+    pub async fn bound<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
+        match self.remaining() {
+            Some(left) => tokio::time::timeout(left, work).await.ok(),
+            None => Some(work.await),
+        }
+    }
+
     /// Called before the response head and before each body chunk.
     pub fn check(&self) -> Result<()> {
         if self.expired() {
@@ -95,6 +106,22 @@ mod tests {
         let e = d.check().unwrap_err();
         assert_eq!(e.etype(), &ErrorType::Custom(DEADLINE_EXCEEDED));
         assert_eq!(d.cap(Duration::from_secs(5)), Duration::from_millis(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bound_gives_up_at_the_deadline_and_waits_without_one() {
+        let slow = || tokio::time::sleep(Duration::from_secs(5));
+        let d = Deadline::start(Instant::now(), 1000);
+        let before = tokio::time::Instant::now();
+        assert!(d.bound(slow()).await.is_none());
+        assert!(before.elapsed() < Duration::from_secs(2));
+        let quick = Deadline::start(Instant::now(), 60_000);
+        assert_eq!(quick.bound(async { 7 }).await, Some(7));
+        let before = tokio::time::Instant::now();
+        assert!(Deadline::none().bound(slow()).await.is_some());
+        assert!(before.elapsed() >= Duration::from_secs(5));
+        let past = Instant::now() - Duration::from_secs(5);
+        assert!(Deadline::start(past, 1000).bound(slow()).await.is_none());
     }
 
     #[test]
