@@ -1,4 +1,4 @@
-"""E2c in the control plane: the secret references of an `introspection` policy, the `jwt_profile` and
+"""Token introspection in the control plane: the secret references of an `introspection` policy, the `jwt_profile` and
 `introspection` capabilities, and the `ADMIN_AUDIENCE_REUSE` refusal at publish (E2 spec 6.1, 6.3, 9.1, 11.3)."""
 
 from __future__ import annotations
@@ -86,7 +86,14 @@ def test_the_new_capabilities_follow_the_document() -> None:
 def test_a_policy_with_the_issuer_and_audience_of_the_control_plane_sign_in_is_reported(issuer: FakeIssuer) -> None:
     oidc = oidc_settings(issuer)
     own = {"issuer": issuer.issuer, "audience": AUDIENCE}
-    document = with_policies(jwt(**own), introspection(**own), jwt(id="other"), introspection(id="same-issuer", issuer=issuer.issuer))
+    document = with_policies(
+        jwt(**own),
+        introspection(**own),
+        jwt(id="other"),
+        introspection(id="same-issuer", issuer=issuer.issuer),
+        jwt(id="same-audience", audience=AUDIENCE),
+        introspection(id="same-audience-intro", audience=AUDIENCE),
+    )
     assert reuse_errors(document, oidc) == [
         {"code": CODE, "pointer": "/spec/policies/0", "message": reuse_errors(document, oidc)[0]["message"]},
         {"code": CODE, "pointer": "/spec/policies/1", "message": reuse_errors(document, oidc)[1]["message"]},

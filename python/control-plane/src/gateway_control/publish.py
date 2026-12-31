@@ -162,7 +162,8 @@ async def resolve_pins(conn: Connection, set_id: UUID, document: bytes) -> list[
     id has no version that is neither retired nor revoked: `SECRET_REVOKED` when it has a revoked version,
     `SECRET_MISSING` when it does not exist or only has retired ones. 422 `secret_kind_mismatch` (one error per
     reference) when a secret is not of the kind its reference field needs: a certificate chain for
-    `certificate_ref`, a private key for `private_key_ref`. 422 `secrets_too_large` when the pins
+    `certificate_ref`, a private key for `private_key_ref`, a bundle of authorities for `ca_ref`, a client
+    secret for `client_secret_ref` and `token_ref`. 422 `secrets_too_large` when the pins
     would not fit one snapshot (the node would refuse it with SECRETS_TOO_LARGE)."""
     refs = references(json.loads(document))
     ids = sorted({secret_id for secret_id, _ in refs})

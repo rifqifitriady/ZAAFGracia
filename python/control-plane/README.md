@@ -370,7 +370,7 @@ you do that, restrict the port as described under [Exposing the distributor](#ex
     `forward_credential` (even with its default value), or when a `local_rate_limit` policy has the
     key `consumer`. A node without it would reject those fields or that key as unknown.
   - `authorization` when a policy has the kind `authorization`.
-  - `jwt_profile` when a `jwt` policy sets `token_profile` or `required_claims` (a node of E2b1 lists `jwt_identity` and still rejects both fields).
+  - `jwt_profile` when a `jwt` policy sets `token_profile` or `required_claims` (a node that lists `jwt_identity` but not `jwt_profile` still rejects both fields).
   - `introspection` when a policy has the kind `introspection`. Only a managed `gatewayd` lists it; a standalone one refuses such a policy with `CAPABILITY_UNAVAILABLE`.
 
   The names are emitted in the order of `NAMES` in `distributor/capabilities.py`.

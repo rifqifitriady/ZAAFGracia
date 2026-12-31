@@ -30,8 +30,8 @@ NAMES = (
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
 JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
-# The `jwt` policy fields a node without E2c rejects at parse time. `jwt_identity` is not enough: a node of E2b1
-# lists it and still denies these two fields.
+# The `jwt` policy fields a node without `jwt_profile` rejects at parse time. `jwt_identity` is not enough: a node
+# that lists it but not `jwt_profile` still denies these two fields.
 JWT_PROFILE_FIELDS = ("token_profile", "required_claims")
 
 
