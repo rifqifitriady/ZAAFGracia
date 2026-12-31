@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gateway_policy::{
-    Admission, Bearer, Cached, Identity, Introspection, Now, PolicySet, Rejection, TokenRefusal,
-    Verdict, opaque_bearer,
+    Admission, Bearer, Cached, Identity, Introspection, Now, Permit, PolicySet, Rejection,
+    TokenRefusal, Verdict, opaque_bearer,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -131,12 +131,24 @@ impl Answer {
 
 type Shared = Result<Identity, Rejection>;
 
+/// What the one call of a token came to, as every request waiting for it sees it.
+#[derive(Debug, Clone)]
+struct Settled {
+    result: Shared,
+    /// A value of `outcome`, as the request that made the call reports it.
+    outcome: &'static str,
+    /// How long the call took, when one was made and ended.
+    call: Option<Duration>,
+}
+
+type Flights = HashMap<gateway_policy::TokenHash, watch::Sender<Option<Settled>>>;
+
 /// One policy's introspection client: the shared pure state, the transport and
 /// the calls in progress.
 pub struct Client {
     core: Arc<Introspection>,
     transport: Arc<dyn Transport>,
-    flights: Mutex<HashMap<gateway_policy::TokenHash, watch::Sender<Option<Shared>>>>,
+    flights: Mutex<Flights>,
     /// When `introspection_unavailable` was last written: one line per 10 s.
     last_event: Mutex<Option<Instant>>,
 }
@@ -150,36 +162,70 @@ impl fmt::Debug for Client {
     }
 }
 
-/// Removes the call of its token from `flights` when it ends, answered or
-/// not. A leader that is dropped before it answers (the client went away)
-/// removes it too, which wakes its followers; each retries as a new leader.
-struct Leader<'a> {
-    client: &'a Client,
+/// The call of one token while it is in progress. It lives in the task that
+/// makes the call, not in a request, so a request that stops waiting never
+/// ends it. It removes the call from `flights` when it ends:
+///
+/// - `finish` hands every waiter the answer;
+/// - `abandon` hands them none, and each of them asks again (a call that was
+///   never made);
+/// - dropped before either (the task panicked or was torn down with its
+///   runtime), it gives the miss charge back and hands every waiter the
+///   failure answer, so nobody waits for a call that will never end.
+struct Flight {
+    client: Arc<Client>,
     hash: gateway_policy::TokenHash,
+    /// The miss charge to give back if the call does not end properly.
+    charged: Option<(Option<IpAddr>, Instant)>,
     done: bool,
 }
 
-impl Leader<'_> {
-    fn finish(mut self, answer: Shared) {
+impl Flight {
+    fn finish(mut self, settled: Settled) {
         self.done = true;
         let sender = self.client.flights().remove(&self.hash);
         if let Some(sender) = sender {
-            sender.send_replace(Some(answer));
+            sender.send_replace(Some(settled));
         }
+    }
+
+    fn abandon(mut self) {
+        self.done = true;
+        self.client.flights().remove(&self.hash);
     }
 }
 
-impl Drop for Leader<'_> {
+impl Drop for Flight {
     fn drop(&mut self) {
-        if !self.done {
-            self.client.flights().remove(&self.hash);
+        if self.done {
+            return;
+        }
+        if let Some((client_ip, at)) = self.charged {
+            self.client.core.refund_miss(client_ip, at);
+        }
+        let sender = self.client.flights().remove(&self.hash);
+        if let Some(sender) = sender {
+            sender.send_replace(Some(Settled {
+                result: Err(Rejection::IntrospectionUnavailable),
+                outcome: outcome::UNAVAILABLE,
+                call: None,
+            }));
         }
     }
 }
 
-enum Joined<'a> {
-    Leader(Leader<'a>),
-    Follower(watch::Receiver<Option<Shared>>),
+enum Joined {
+    Leader(Flight, watch::Receiver<Option<Settled>>),
+    Follower(watch::Receiver<Option<Settled>>),
+}
+
+/// The answer of the call, or `None` when its flight ended without one.
+async fn settled(mut receiver: watch::Receiver<Option<Settled>>) -> Option<Settled> {
+    receiver
+        .wait_for(|settled| settled.is_some())
+        .await
+        .ok()
+        .map(|settled| settled.clone().expect("waited for an answer"))
 }
 
 impl Client {
@@ -202,25 +248,26 @@ impl Client {
         self.transport.authorization_header()
     }
 
-    fn flights(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<gateway_policy::TokenHash, watch::Sender<Option<Shared>>>>
-    {
+    fn flights(&self) -> std::sync::MutexGuard<'_, Flights> {
         self.flights.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn join(&self, hash: gateway_policy::TokenHash) -> Joined<'_> {
+    fn join(self: &Arc<Self>, hash: gateway_policy::TokenHash) -> Joined {
         let mut flights = self.flights();
         if let Some(sender) = flights.get(&hash) {
             return Joined::Follower(sender.subscribe());
         }
-        let (sender, _) = watch::channel(None);
+        let (sender, receiver) = watch::channel(None);
         flights.insert(hash, sender);
-        Joined::Leader(Leader {
-            client: self,
-            hash,
-            done: false,
-        })
+        Joined::Leader(
+            Flight {
+                client: Arc::clone(self),
+                hash,
+                charged: None,
+                done: false,
+            },
+            receiver,
+        )
     }
 
     fn answer(&self, result: Shared, outcome: &'static str, call: Option<Duration>) -> Answer {
@@ -234,8 +281,13 @@ impl Client {
 
     /// The identity of the caller whose `Authorization` header values are
     /// `authorization`, or why the request is refused.
+    ///
+    /// The call to the endpoint runs as a task of its own, so a request that
+    /// stops waiting for it (its total deadline passes, or its client goes
+    /// away) does not cancel it: the call ends within its own `timeout_ms`,
+    /// caches its answer and hands it to every request waiting for it.
     pub async fn authenticate(
-        &self,
+        self: &Arc<Self>,
         authorization: &[&str],
         client_ip: Option<IpAddr>,
         now: Now,
@@ -261,64 +313,103 @@ impl Client {
                 None => {}
             }
             match self.join(hash) {
-                Joined::Follower(mut receiver) => {
-                    match receiver.wait_for(|answer| answer.is_some()).await {
-                        Ok(answer) => {
-                            let result = answer.clone().expect("waited for an answer");
-                            return self.answer(result, outcome::COALESCED, None);
-                        }
-                        // The leader went away without an answer: ask again.
-                        Err(_) => continue,
+                Joined::Follower(receiver) => match settled(receiver).await {
+                    Some(settled) => {
+                        return self.answer(settled.result, outcome::COALESCED, None);
                     }
-                }
-                Joined::Leader(leader) => {
-                    return self.lead(leader, hash, token, client_ip, now).await;
+                    // The call was never made (its leader was over budget): ask again.
+                    None => continue,
+                },
+                Joined::Leader(flight, receiver) => {
+                    if let Err(refusal) = self.start(flight, hash, token, client_ip, now) {
+                        return *refusal;
+                    }
+                    return match settled(receiver).await {
+                        Some(settled) => self.answer(settled.result, settled.outcome, settled.call),
+                        None => self.answer(
+                            Err(Rejection::IntrospectionUnavailable),
+                            outcome::UNAVAILABLE,
+                            None,
+                        ),
+                    };
                 }
             }
         }
     }
 
-    async fn lead(
-        &self,
-        leader: Leader<'_>,
+    /// Charges the call to the client's miss bucket, takes a place for it and
+    /// starts it as a task of its own. Only the request that leads a call is
+    /// charged: a request that shares a call in progress costs the endpoint
+    /// nothing. The refusal is the answer of the request, when no call is made.
+    fn start(
+        self: &Arc<Self>,
+        mut flight: Flight,
         hash: gateway_policy::TokenHash,
         token: &str,
         client_ip: Option<IpAddr>,
         now: Now,
-    ) -> Answer {
-        // Only the request that leads a call is charged to the client's miss
-        // bucket: a request that shares a call in progress costs the endpoint
-        // nothing. A leader over budget drops its flight without an answer; its
-        // followers (other clients, asking about the same token) wake and one of
-        // them leads a call of its own, charged to its own address.
+    ) -> Result<(), Box<Answer>> {
+        // A leader over budget drops its flight without an answer; its followers
+        // (other clients, asking about the same token) wake and one of them leads a
+        // call of its own, charged to its own address.
         if let Admission::Limited { retry_after_secs } =
             self.core.charge_miss(client_ip, now.monotonic)
         {
-            drop(leader);
-            return self.answer(
+            flight.abandon();
+            return Err(Box::new(self.answer(
                 Err(Rejection::IntrospectionLimited { retry_after_secs }),
                 outcome::RATE_LIMITED,
                 None,
-            );
+            )));
         }
+        flight.charged = Some((client_ip, now.monotonic));
         // A place for the call. There is no queue: beyond `max_in_flight` the
         // request is refused at once, and the charge is given back because no
         // call was made. The permit lives until the call ends.
         let Some(permit) = self.core.acquire() else {
             self.core.refund_miss(client_ip, now.monotonic);
             let result = Err(Rejection::IntrospectionUnavailable);
-            leader.finish(result.clone());
+            flight.finish(Settled {
+                result: result.clone(),
+                outcome: outcome::OVERLOADED,
+                call: None,
+            });
             self.unavailable("overloaded");
-            return self.answer(result, outcome::OVERLOADED, None);
+            return Err(Box::new(self.answer(result, outcome::OVERLOADED, None)));
         };
+        // The call outlives the request that started it. It stays bounded: one
+        // task per token at a time, at most `max_in_flight` of them, each ended by
+        // `timeout_ms`.
+        let client = Arc::clone(self);
+        let token = token.to_owned();
+        tokio::spawn(async move {
+            client
+                .call(flight, permit, hash, token, client_ip, now)
+                .await;
+        });
+        Ok(())
+    }
+
+    /// The call itself: runs to its end whatever happens to the requests
+    /// waiting for it, stores what it learned and hands it to them.
+    async fn call(
+        self: Arc<Self>,
+        flight: Flight,
+        permit: Permit,
+        hash: gateway_policy::TokenHash,
+        token: String,
+        client_ip: Option<IpAddr>,
+        now: Now,
+    ) {
         let started = Instant::now();
         let deadline = self.core.settings().timeout;
         // One deadline for the whole call: DNS, connect, TLS, request, response.
-        let body = match tokio::time::timeout(deadline, self.transport.introspect(token)).await {
+        let body = match tokio::time::timeout(deadline, self.transport.introspect(&token)).await {
             Ok(Ok(body)) => Ok(body),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(CallError::Timeout),
         };
+        drop(token);
         drop(permit);
         let call = started.elapsed();
         let verdict = body
@@ -328,9 +419,7 @@ impl Client {
             Err(reason) => {
                 // The endpoint did not answer, or answered with something that is not an
                 // answer: the charge is given back, so that an outage moves the clients
-                // behind one address to 503 and never to 429. (A call that is abandoned
-                // because its client went away is not given back: it may have reached the
-                // endpoint.)
+                // behind one address to 503 and never to 429.
                 self.core.refund_miss(client_ip, now.monotonic);
                 self.unavailable(reason);
                 (
@@ -351,8 +440,11 @@ impl Client {
                 }
             }
         };
-        leader.finish(result.clone());
-        self.answer(result, label, Some(call))
+        flight.finish(Settled {
+            result,
+            outcome: label,
+            call: Some(call),
+        });
     }
 
     /// `introspection_unavailable`, at most once per 10 seconds per policy, so
@@ -493,6 +585,8 @@ mod tests {
         Stall,
         /// The body, after the transport has taken this long.
         Slow(Duration, Vec<u8>),
+        /// The transport itself fails (a bug, not an error it reports).
+        Panic,
     }
 
     impl fmt::Debug for Fake {
@@ -511,9 +605,17 @@ mod tests {
         }
 
         fn gated(gate: Arc<Notify>) -> Arc<Self> {
+            Self::gated_with(gate, |_| Reply::Body(active_body()))
+        }
+
+        /// A transport that answers from the script once the gate is opened.
+        fn gated_with(
+            gate: Arc<Notify>,
+            reply: impl FnMut(usize) -> Reply + Send + 'static,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
-                reply: Mutex::new(Box::new(|_| Reply::Body(active_body()))),
+                reply: Mutex::new(Box::new(reply)),
                 gate: Some(gate),
             })
         }
@@ -535,6 +637,7 @@ mod tests {
                 Reply::Body(body) => Ok(body),
                 Reply::Fail(error) => Err(error),
                 Reply::Stall => std::future::pending().await,
+                Reply::Panic => panic!("the transport failed"),
                 Reply::Slow(after, body) => {
                     tokio::time::sleep(after).await;
                     Ok(body)
@@ -559,7 +662,7 @@ mod tests {
         Some(IpAddr::from([192, 0, 2, last]))
     }
 
-    async fn ask(client: &Client, token: &str, from: u8) -> Answer {
+    async fn ask(client: &Arc<Client>, token: &str, from: u8) -> Answer {
         let header = format!("Bearer {token}");
         client.authenticate(&[&header], ip(from), now()).await
     }
@@ -963,8 +1066,14 @@ mod tests {
         assert_eq!(fake.calls(), 2);
     }
 
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
-    async fn a_leader_that_is_dropped_wakes_its_followers_and_one_of_them_asks_again() {
+    async fn a_leader_that_goes_away_does_not_cancel_the_call_its_follower_is_waiting_for() {
         let gate = Arc::new(Notify::new());
         let fake = Fake::gated(Arc::clone(&gate));
         let client = client(json!({}), fake.clone());
@@ -972,27 +1081,139 @@ mod tests {
             let client = Arc::clone(&client);
             tokio::spawn(async move { ask(&client, "same", 1).await })
         };
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         let follower = {
             let client = Arc::clone(&client);
             tokio::spawn(async move { ask(&client, "same", 2).await })
         };
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         leader.abort();
         let _ = leader.await;
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-        // The follower took over and made its own call.
-        assert_eq!(fake.calls(), 2);
-        gate.notify_waiters();
+        settle().await;
+        // The call goes on: the follower did not start one of its own.
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(client.core.in_flight(), 1);
+        gate.notify_one();
         let answer = follower.await.unwrap();
         assert!(answer.result.is_ok());
-        assert_eq!(answer.outcome, outcome::ACTIVE);
+        assert_eq!(answer.outcome, outcome::COALESCED);
+        assert_eq!(fake.calls(), 1);
         assert_eq!(client.core.in_flight(), 0);
+        // And the answer was kept for later requests.
+        assert_eq!(ask(&client, "same", 3).await.outcome, outcome::HIT);
+        assert_eq!(fake.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_runs_out_of_time_leaves_the_call_to_finish_and_cache_its_answer() {
+        use crate::deadline::Deadline;
+        let gate = Arc::new(Notify::new());
+        let fake = Fake::gated(Arc::clone(&gate));
+        let client = client(
+            json!({"timeout_ms": 5000, "miss_limit_per_ip": 1}),
+            fake.clone(),
+        );
+        // The leader gives up at its total deadline; the endpoint has not answered yet.
+        let cut = Deadline::start(Instant::now(), 1000)
+            .bound(ask(&client, "same", 1))
+            .await;
+        assert!(cut.is_none());
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(client.core.in_flight(), 1, "the call is still running");
+        assert_eq!(client.core.cache_len(), 0);
+        // A follower arrives and shares that very call.
+        let follower = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { ask(&client, "same", 2).await })
+        };
+        settle().await;
+        assert_eq!(fake.calls(), 1);
+        gate.notify_one();
+        let answer = follower.await.unwrap();
+        assert!(answer.result.is_ok());
+        assert_eq!(answer.outcome, outcome::COALESCED);
+        assert_eq!(fake.calls(), 1, "one call served both");
+        assert_eq!(client.core.in_flight(), 0);
+        // Later requests are cache hits, from the leader's address too.
+        for from in [1, 3] {
+            let later = ask(&client, "same", from).await;
+            assert_eq!(later.outcome, outcome::HIT);
+            assert_eq!(later.cache_entries, 1);
+        }
+        assert_eq!(fake.calls(), 1);
+        // The cut leader's charge stays spent: the call was made and answered.
+        assert_eq!(
+            ask(&client, "other", 1).await.outcome,
+            outcome::RATE_LIMITED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_call_releases_every_waiter_with_the_failure_and_gives_the_charge_back() {
+        let gate = Arc::new(Notify::new());
+        let fake = Fake::gated_with(Arc::clone(&gate), |n| {
+            if n == 0 {
+                Reply::Fail(CallError::Io)
+            } else {
+                Reply::Body(active_body())
+            }
+        });
+        let client = client(json!({"miss_limit_per_ip": 1}), fake.clone());
+        let asks = waiters(&client).await;
+        gate.notify_one();
+        assert_all_refused_as_unavailable(asks).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(client.core.in_flight(), 0);
+        assert_eq!(client.core.cache_len(), 0);
+        // The charge of address 1 was given back (a budget of one): it can ask again.
+        gate.notify_one();
+        assert_eq!(ask(&client, "other", 1).await.outcome, outcome::ACTIVE);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_call_releases_every_waiter_with_the_failure_and_gives_the_charge_back()
+    {
+        let gate = Arc::new(Notify::new());
+        let fake = Fake::gated_with(Arc::clone(&gate), |n| {
+            if n == 0 {
+                Reply::Panic
+            } else {
+                Reply::Body(active_body())
+            }
+        });
+        let client = client(json!({"miss_limit_per_ip": 1}), fake.clone());
+        let asks = waiters(&client).await;
+        gate.notify_one();
+        assert_all_refused_as_unavailable(asks).await;
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(client.core.in_flight(), 0, "the place was returned");
+        assert_eq!(client.core.cache_len(), 0);
+        // The charge was given back and the token is not stuck behind a dead call.
+        gate.notify_one();
+        assert_eq!(ask(&client, "same", 1).await.outcome, outcome::ACTIVE);
+    }
+
+    /// A leader (address 1) and three followers of one token, all waiting for the one call.
+    async fn waiters(client: &Arc<Client>) -> Vec<tokio::task::JoinHandle<Answer>> {
+        let mut asks = Vec::new();
+        for from in 1..=4u8 {
+            let client = Arc::clone(client);
+            asks.push(tokio::spawn(
+                async move { ask(&client, "same", from).await },
+            ));
+            settle().await;
+        }
+        asks
+    }
+
+    async fn assert_all_refused_as_unavailable(asks: Vec<tokio::task::JoinHandle<Answer>>) {
+        let mut outcomes = Vec::new();
+        for ask in asks {
+            let answer = ask.await.unwrap();
+            assert_eq!(answer.result, Err(Rejection::IntrospectionUnavailable));
+            outcomes.push(answer.outcome);
+        }
+        assert_eq!(outcomes[0], outcome::UNAVAILABLE);
+        assert!(outcomes[1..].iter().all(|o| *o == outcome::COALESCED));
     }
 }

@@ -114,7 +114,7 @@ def check_form(kind: str, value: bytes) -> None:
             if any(byte < 0x20 or byte > 0x7E for byte in value):
                 # RFC 6749 appendix A.2: client-secret = *VSCHAR, %x20-7E. A trailing newline from a copy would
                 # otherwise be stored, rolled out, and refused by the identity provider on every call.
-                raise Problem(422, "secret_invalid", "A client secret may only hold visible ASCII characters (no control character, no newline).")
+                raise Problem(422, "secret_invalid", "A client secret may only hold printable ASCII characters (0x20-0x7E; no control character, no newline).")
     except Problem:
         raise
     except Exception:  # cryptography raises ValueError, TypeError and UnsupportedAlgorithm

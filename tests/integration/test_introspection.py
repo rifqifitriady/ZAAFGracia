@@ -310,6 +310,10 @@ def test_the_total_deadline_of_the_route_ends_the_wait_for_the_endpoint(gateway:
     assert 0.9 <= elapsed < 2.5, "the wait ended with the route's total deadline, not with the policy's timeout"
     assert idp.calls == 1
     assert gateway.get(None, "/open/x").status_code == 200
+    # The cut request did not cancel the call: it ends, caches its answer, and the next
+    # request for the token is answered from the cache without another call.
+    wait_for(lambda: gateway.get("tok-a").status_code == 200, 15, "the answer of the call that outlived its request")
+    assert idp.calls == 1, "the endpoint was asked once, not once per request"
 
 
 def test_malformed_tokens_are_refused_without_a_call(gateway: Gateway, idp: IntrospectionServer) -> None:

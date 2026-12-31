@@ -404,8 +404,10 @@ impl ProxyHttp for GatewayProxy {
         // authenticators (spec 7.2).
         //
         // The wait ends with the request's total deadline, as a plugin's does:
-        // only this request stops waiting. A call that other requests share
-        // goes on for them (a leader that is dropped hands its call over).
+        // only this request stops waiting. The call to the endpoint is a task
+        // of its own, so it is not cancelled: it ends within its own
+        // `timeout_ms`, caches its answer and hands it to the requests that
+        // share it and to later ones.
         let Some(bearer) = ctx
             .deadline
             .bound(introspection_step(
@@ -417,6 +419,8 @@ impl ProxyHttp for GatewayProxy {
             ))
             .await
         else {
+            // The request was never authenticated: it is not "allowed".
+            ctx.policy_outcome = None;
             return respond(session, ctx, 504, DEADLINE_EXCEEDED).await;
         };
         let evaluation = policy_step::enforce(
