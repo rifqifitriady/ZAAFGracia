@@ -1,4 +1,4 @@
-"""End to end: opaque bearer tokens are checked against a local HTTPS introspection endpoint (E2 spec 6.3).
+"""End to end: opaque bearer tokens are checked against a local HTTPS introspection endpoint.
 
 A real control plane, a real `gatewayd --managed` and `introspection_server.py`. Introspection is managed only
 (the client secret is a secret reference), so a standalone node refuses it. The tests cover: active, inactive,
