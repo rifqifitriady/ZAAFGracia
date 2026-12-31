@@ -154,6 +154,9 @@ pub struct Client {
     /// How many requests took the lead of a call, for the tests that check who does.
     #[cfg(test)]
     led: std::sync::atomic::AtomicUsize,
+    /// Every reason `unavailable` was told, before the once-per-window limit.
+    #[cfg(test)]
+    reported: Mutex<Vec<&'static str>>,
 }
 
 impl fmt::Debug for Client {
@@ -173,8 +176,9 @@ impl fmt::Debug for Client {
 /// - `abandon` hands them none, and each of them asks again (a call that was
 ///   never made);
 /// - dropped before either (the task panicked or was torn down with its
-///   runtime), it gives the miss charge back and hands every waiter the
-///   failure answer, so nobody waits for a call that will never end.
+///   runtime), it gives the miss charge back (when the transport had not
+///   returned yet: `call` clears the charge once it has) and hands every
+///   waiter the failure answer, so nobody waits for a call that will never end.
 struct Flight {
     client: Arc<Client>,
     hash: gateway_policy::TokenHash,
@@ -205,6 +209,11 @@ impl Drop for Flight {
         }
         if let Some((client_ip, at)) = self.charged {
             self.client.core.refund_miss(client_ip, at);
+        }
+        // Dropped while the thread unwinds: the call panicked. Waiters see the plain
+        // failure answer; the event is what tells the operator why.
+        if std::thread::panicking() {
+            self.client.unavailable("panic");
         }
         let sender = self.client.flights().remove(&self.hash);
         if let Some(sender) = sender {
@@ -241,6 +250,8 @@ impl Client {
             last_event: Mutex::new(None),
             #[cfg(test)]
             led: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            reported: Mutex::new(Vec::new()),
         }
     }
 
@@ -435,7 +446,7 @@ impl Client {
     /// waiting for it, stores what it learned and hands it to them.
     async fn call(
         self: Arc<Self>,
-        flight: Flight,
+        mut flight: Flight,
         permit: Permit,
         hash: gateway_policy::TokenHash,
         token: String,
@@ -452,6 +463,11 @@ impl Client {
         };
         drop(token);
         drop(permit);
+        // The transport returned: from here the charge is settled below (kept for an answer,
+        // given back for a failure), so a later panic must not give it back a second time or
+        // give back the charge of a call that was answered. The guard covers only a call
+        // whose transport never returned.
+        flight.charged = None;
         let call = started.elapsed();
         let verdict = body
             .map_err(CallError::as_str)
@@ -492,6 +508,11 @@ impl Client {
     /// an endpoint that is down cannot flood the event queue. Never carries
     /// the token, the endpoint URL or a credential.
     fn unavailable(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.reported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(reason);
         let mut last = self.last_event.lock().unwrap_or_else(|e| e.into_inner());
         if event_due(&mut last, Instant::now()) {
             emit_unavailable(self.core.policy_id(), reason);
@@ -1218,7 +1239,7 @@ mod tests {
         assert_eq!(fake.calls(), 1);
         assert_eq!(client.core.in_flight(), 1);
         gate.notify_one();
-        let answer = follower.await.unwrap();
+        let answer = within(follower).await.unwrap();
         assert!(answer.result.is_ok());
         assert_eq!(answer.outcome, outcome::COALESCED);
         assert_eq!(fake.calls(), 1);
@@ -1253,7 +1274,7 @@ mod tests {
         settle().await;
         assert_eq!(fake.calls(), 1);
         gate.notify_one();
-        let answer = follower.await.unwrap();
+        let answer = within(follower).await.unwrap();
         assert!(answer.result.is_ok());
         assert_eq!(answer.outcome, outcome::COALESCED);
         assert_eq!(fake.calls(), 1, "one call served both");
@@ -1291,7 +1312,10 @@ mod tests {
         assert_eq!(client.core.cache_len(), 0);
         // The charge of address 1 was given back (a budget of one): it can ask again.
         gate.notify_one();
-        assert_eq!(ask(&client, "other", 1).await.outcome, outcome::ACTIVE);
+        assert_eq!(
+            within(ask(&client, "other", 1)).await.outcome,
+            outcome::ACTIVE
+        );
     }
 
     #[tokio::test]
@@ -1314,7 +1338,13 @@ mod tests {
         assert_eq!(client.core.cache_len(), 0);
         // The charge was given back and the token is not stuck behind a dead call.
         gate.notify_one();
-        assert_eq!(ask(&client, "same", 1).await.outcome, outcome::ACTIVE);
+        assert_eq!(
+            within(ask(&client, "same", 1)).await.outcome,
+            outcome::ACTIVE
+        );
+        // The panic is told as an event reason, once per window like the others.
+        let reported = client.reported.lock().unwrap().clone();
+        assert_eq!(reported, vec!["panic"]);
     }
 
     /// A leader (address 1) and three followers of one token, all waiting for the one call.
@@ -1330,10 +1360,18 @@ mod tests {
         asks
     }
 
+    /// `future`, or a failure of the test when it does not end: a guard that stopped
+    /// sending would otherwise hang the suite.
+    async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .expect("the request ended")
+    }
+
     async fn assert_all_refused_as_unavailable(asks: Vec<tokio::task::JoinHandle<Answer>>) {
         let mut outcomes = Vec::new();
         for ask in asks {
-            let answer = ask.await.unwrap();
+            let answer = within(ask).await.unwrap();
             assert_eq!(answer.result, Err(Rejection::IntrospectionUnavailable));
             outcomes.push(answer.outcome);
         }
