@@ -1,4 +1,4 @@
-"""The installer, uninstaller and packager for the plugin server (C4 spec section 5.4), driven without root.
+"""The installer, uninstaller and packager for the plugin server, driven without root.
 
 The shell dry-run test runs the real install.sh against stubs in a scratch directory; the uninstaller is run the
 same way here, and package.sh is run with a stub `tar` that keeps the staged tree so its contents can be listed.

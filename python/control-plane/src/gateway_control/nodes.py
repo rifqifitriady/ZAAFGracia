@@ -1,11 +1,11 @@
-"""Node registry, fencing and the nodes view (C2 spec §9).
+"""Node registry, fencing and the nodes view.
 
 `/node-identities` maps a node id (the certificate's `zaaf://node/<id>` SAN) to a deployment set.
 Only a global admin registers a node; admins of its set read, describe and delete it. Every change
 is audited. `POST .../fence` raises a set's
 epoch so restored history wins over what nodes run. `GET .../nodes` shows per-node convergence.
 
-C3 (§7.1, §11): a registration carries a `canary` flag, which applies from the next rollout. `/nodes`
+A registration carries a `canary` flag, which applies from the next rollout. `/nodes`
 shows the newest rollout, each node's own desired revision (`plan.desired_generation`), whether it is
 in the open rollout's cohort, and when a disconnected node's limit runs out (`stale_after`).
 """
@@ -242,7 +242,7 @@ def revision_ref_json(epoch: int | None, generation: int | None, sha: bytes | No
 
 
 def last_result_json(row: status_store.NodeRow | status_store.CohortRow) -> dict[str, Any] | None:
-    """C2's `last_result{status, epoch, generation, at, errors[]}`, null before the first result."""
+    """The `last_result{status, epoch, generation, at, errors[]}`, null before the first result."""
     if row.last_result is None:
         return None
     return {
@@ -256,7 +256,7 @@ def last_result_json(row: status_store.NodeRow | status_store.CohortRow) -> dict
 
 def stale_after(row: status_store.NodeRow) -> str | None:
     """For a disconnected node whose active revision has a limit: max(last_seen_at, disconnected_at)
-    + the limit. An estimate; the node's own `stale_at_ms` is authoritative (C3 §11)."""
+    + the limit. An estimate; the node's own `stale_at_ms` is authoritative."""
     if row.connected or row.active_max_stale_seconds is None:
         return None
     last = max((t for t in (row.last_seen_at, row.disconnected_at) if t is not None), default=None)

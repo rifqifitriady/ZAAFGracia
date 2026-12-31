@@ -1,4 +1,4 @@
-"""`set_epochs` (C2 spec §6, §8): one epoch per deployment set, from 1, raised only by `fence`.
+"""`set_epochs`: one epoch per deployment set, from 1, raised only by `fence`.
 
 A fence takes nodes' reported epochs into account (a restore can roll the epoch back), but a node
 is not trusted to choose the new epoch freely: a reported epoch more than

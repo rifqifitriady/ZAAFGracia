@@ -1,4 +1,4 @@
-"""Rollout planning (C3 spec §4): pure functions shared by the Admin API and the distributor.
+"""Rollout planning: pure functions shared by the Admin API and the distributor.
 
 No I/O. Callers read the rows, call these functions and write what they return:
 - `create`: cohort, mode and state of a new rollout (§4.2);
@@ -30,7 +30,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "promoted": frozenset(),
     "superseded": frozenset(),
 }
-# C2 owner decision D3: the distributor resends a snapshot NACKed only with these codes.
+# The distributor resends a snapshot NACKed only with these codes.
 TEMPORARY_CODES = TEMPORARY_NACK_CODES  # one definition, owned by the distributor core
 RESTART_REQUIRED = "RESTART_REQUIRED"
 CAPABILITY_MISSING = "CAPABILITY_MISSING"
@@ -89,7 +89,7 @@ def desired_generation(rollout: RolloutView | None, node_id: str) -> int | None:
 
 
 def classify(codes: Sequence[str]) -> NackClass:
-    """`temporary`: every code is temporary (C2's D3 retry runs, nothing changes). `blocking`: the
+    """`temporary`: every code is temporary (the distributor's retry runs, nothing changes). `blocking`: the
     codes are temporary or `RESTART_REQUIRED`, and `RESTART_REQUIRED` is one of them. Anything else,
     a NACK without codes included, is `permanent`."""
     present = set(codes)

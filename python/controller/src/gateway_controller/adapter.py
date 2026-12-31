@@ -1,7 +1,7 @@
-"""The configuration adapter (K1 design 10): a Gateway, the set's mapping and the Secrets it may use become
+"""The configuration adapter: a Gateway, the set's mapping and the Secrets it may use become
 one native document, byte for byte the same on every run.
 
-K1 emits the native `gateway.example.org/v1alpha1` document with listeners only: `routes` and
+The adapter emits the native `gateway.example.org/v1alpha1` document with listeners only: `routes` and
 `backends` are empty (the node accepts that for the Kubernetes source only, design 10.3). The result
 is a pure function of its inputs: no clock, no random order, no resource version.
 
@@ -35,7 +35,7 @@ REASON_UNSUPPORTED_ADDRESS = "UnsupportedAddress"
 REASON_UNSUPPORTED_FIELD = "InvalidParameters"
 
 # Listener problem codes (design 10.1). The first five are the design's; the rest name the other ways a
-# listener is not served in K1.
+# listener is not served.
 CERTIFICATE_REF_UNSUPPORTED = "certificate_ref_unsupported"
 CERTIFICATE_REF_NOT_PERMITTED = "certificate_ref_not_permitted"
 CERTIFICATE_INVALID = "certificate_invalid"

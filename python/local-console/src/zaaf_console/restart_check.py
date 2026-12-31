@@ -1,4 +1,4 @@
-"""Advisory copy of gatewayd's restart-required rules (V6 `restart_required`). The gateway stays the
+"""Advisory copy of gatewayd's restart-required rules (`restart_required`). The gateway stays the
 authority: a 409 RESTART_REQUIRED from the reload is the backstop when these rules drift from Rust."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""The systemd files match C4 spec sections 5.1 to 5.4 (static; the behaviour is checked on a Linux host)."""
+"""The systemd files match the design (static; the behaviour is checked on a Linux host)."""
 
 from __future__ import annotations
 

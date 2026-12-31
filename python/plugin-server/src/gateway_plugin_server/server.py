@@ -1,8 +1,8 @@
-"""The gRPC servicer and the server loop (C4 spec sections 8, 9.2 and 14).
+"""The gRPC servicer and the server loop.
 
 What this module does not do: a handler that blocks the event loop (a long CPU loop,
 `time.sleep`) keeps the loop from running the budget timer, so its late answer is still
-sent; stopping such a server is the loop-lag watchdog's job (C4e), not the servicer's.
+sent; stopping such a server is the loop-lag watchdog's job, not the servicer's.
 The log holds the plugin id, exception class names and traceback frames, never an
 exception message, a header value or a config value (spec T13).
 """

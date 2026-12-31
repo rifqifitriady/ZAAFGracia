@@ -1,4 +1,4 @@
-"""The generated wire contract (C4a spec section 8): the additive changes are present, nothing
+"""The generated wire contract: the additive changes are present, nothing
 existing moved, and a message survives a round trip."""
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ def test_the_service_has_execute_and_describe() -> None:
         ("Describe", "DescribeRequest", "DescribeResponse"),
     ]
     # The stub a client builds (a channel connects lazily, so nothing is dialled here) and the
-    # servicer base class the C4c server subclasses.
+    # servicer base class the plugin server subclasses.
     with grpc.insecure_channel("unix:/nonexistent/plugin.sock") as channel:
         stub = rpc.PluginServiceStub(channel)
         assert callable(stub.Execute)

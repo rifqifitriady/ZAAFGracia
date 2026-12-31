@@ -52,7 +52,7 @@ class SecretOpenError(Exception):
 
 @dataclass(frozen=True)
 class SetSnapshot:
-    """One revision as a node is sent it. No minimum version (C3 section 8); the secrets are the
+    """One revision as a node is sent it. No minimum version; the secrets are the
     revision's pins: a value is opened when the message is built. `source_prefix` is the part of
     `Revision.source_id` before the colon (`control-plane` for the control plane, `kubernetes` for the
     controller)."""
@@ -85,7 +85,7 @@ class SetSnapshot:
         return secrets_sha256([(p.pin.secret_id, str(p.pin.version), p.pin.sha256) for p in self.pins])
 
     def message(self, open_value: Callable[[UUID, PinnedSecret], bytes] | None = None) -> pb.ControlMessage:
-        """The C1 canonical bytes, byte for byte, and the pinned values when the revision has any.
+        """The canonical bytes, byte for byte, and the pinned values when the revision has any.
         `open_value` produces one pin's value; a revision with pins and no way to open them is a fault."""
         secrets = []
         for pinned in self.pins:

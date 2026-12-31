@@ -1,6 +1,6 @@
 """`revisions` (spec §5.1): immutable, gapless generations per set (the trigger enforces both).
 
-C3 (§6): `kind` is `publish` or `rollback` (with `rollback_of`, the generation whose content it
+`kind` is `publish` or `rollback` (with `rollback_of`, the generation whose content it
 republishes); `max_stale_seconds` is the set policy's limit when the revision was inserted."""
 
 from __future__ import annotations

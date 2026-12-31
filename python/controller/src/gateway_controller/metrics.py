@@ -1,4 +1,4 @@
-"""A small Prometheus text registry (K1 design section 15).
+"""A small Prometheus text registry.
 
 Every label is a closed set or a configured name. A value outside a declared closed set is recorded
 as `other`, so a bug can never create an unbounded series, and the registry keeps its series under

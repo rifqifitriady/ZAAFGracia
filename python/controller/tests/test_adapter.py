@@ -1,4 +1,4 @@
-"""The adapter: a Gateway becomes one native document, the same bytes on every run (K1 design 10)."""
+"""The adapter: a Gateway becomes one native document, the same bytes on every run."""
 
 from __future__ import annotations
 

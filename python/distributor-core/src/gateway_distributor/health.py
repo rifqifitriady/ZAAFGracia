@@ -1,4 +1,4 @@
-"""The distributor's plain-HTTP health endpoint (C2 spec §7.1): `GET /health/live` 200, and
+"""The distributor's plain-HTTP health endpoint: `GET /health/live` 200, and
 `GET /health/ready` 200 or 503 with the `reasons[]` the host supplies (the control plane's are
 `database_unavailable` and `listen_unavailable`)."""
 

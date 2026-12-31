@@ -1,4 +1,4 @@
-"""A node's side of `ConfigurationService.Connect` for distributor tests (C2 spec §11): the sync
+"""A node's side of `ConfigurationService.Connect` for distributor tests: the sync
 grpc API, mutual TLS with a certificate from the test CA, and queues so tests stay synchronous.
 `tests/integration/test_distribution.py` uses it too, as a node that lacks a capability."""
 

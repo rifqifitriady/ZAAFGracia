@@ -130,7 +130,7 @@ def edit_live_by_hand(live: Path, gateway: FakeGateway, route_id: str = "edited-
     gateway.active_sha = hashlib.sha256(live.read_bytes()).hexdigest()  # operator reloaded by hand
 
 
-# --- the brief's tests (codes per U3-api-contract §4) ---------------------------------------------
+# --- the brief's tests (codes per the Apply API contract §4) ---------------------------------------------
 
 
 def test_context_and_runtime_report_apply_enabled(apply_env) -> None:
@@ -281,7 +281,7 @@ def test_apply_endpoints_need_apply_mode(make_client) -> None:
     assert client.get("/api/console/runtime").json() == {"apply": {"enabled": False, "reason": "not_configured"}, "runtime": None}
 
 
-# --- U2 behaviour without --admin-socket -----------------------------------------------------------
+# --- behaviour without --admin-socket -----------------------------------------------------------
 
 
 def test_without_admin_socket_every_apply_endpoint_is_not_configured(make_client) -> None:

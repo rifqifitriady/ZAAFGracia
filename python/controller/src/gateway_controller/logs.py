@@ -1,4 +1,4 @@
-"""JSON-line logs on stderr (K1 design section 15).
+"""JSON-line logs on stderr.
 
 Only the fields in `FIELDS` can be written, so an object body, a Secret value, a token or an API
 server message can never reach the log by accident. Values are counts, codes, names, namespaces and

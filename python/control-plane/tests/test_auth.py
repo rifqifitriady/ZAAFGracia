@@ -291,7 +291,7 @@ def test_parse_jwks_keeps_only_usable_signing_keys(rsa_key: SigningKey, ec_key: 
     assert set(keys) == {("rsa-1", "RS256"), ("ec-1", "ES256")}
 
 
-# --- JWKS entries V4 would refuse -----------------------------------------------------------
+# --- JWKS entries the gateway would refuse -----------------------------------------------------------
 
 
 def _odd_modulus(bits: int) -> int:

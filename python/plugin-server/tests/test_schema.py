@@ -1,4 +1,4 @@
-"""The two JSON Schema helpers (C4 spec section 14)."""
+"""The two JSON Schema helpers."""
 
 from __future__ import annotations
 

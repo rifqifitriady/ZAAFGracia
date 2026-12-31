@@ -1,4 +1,4 @@
-"""The node identity from a client certificate: exactly one `zaaf://node/<id>` URI SAN (C2 spec §3.2)."""
+"""The node identity from a client certificate: exactly one `zaaf://node/<id>` URI SAN."""
 
 from __future__ import annotations
 

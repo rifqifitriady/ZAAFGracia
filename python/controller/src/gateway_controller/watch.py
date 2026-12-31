@@ -1,4 +1,4 @@
-"""Informers: a list-then-watch loop that keeps a trimmed, bounded store (K1 design section 9).
+"""Informers: a list-then-watch loop that keeps a trimmed, bounded store.
 
 The loop is the standard one. List with `limit` and `continue`, remember the list's `resourceVersion`,
 watch from it with bookmarks and a server timeout, apply events, re-watch from the last version when

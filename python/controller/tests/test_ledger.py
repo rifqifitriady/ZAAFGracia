@@ -1,4 +1,4 @@
-"""The ledger: write-ahead allocation by compare-and-swap, the epoch seed and the three recovery triggers (K1 design 8.3)."""
+"""The ledger: write-ahead allocation by compare-and-swap, the epoch seed and the three recovery triggers."""
 
 from __future__ import annotations
 

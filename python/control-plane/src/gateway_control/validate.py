@@ -1,6 +1,6 @@
 """Draft validation with `gatewayd check` (spec §6).
 
-`GatewaydRunner` is a copy of the U2 runner in `python/local-console/src/zaaf_console/gatewayd.py`
+`GatewaydRunner` is a copy of the runner in `python/local-console/src/zaaf_console/gatewayd.py`
 (check only, plus `--version`), not an import: the two services ship separately (spec §1). The draft
 bytes go to a private temp dir (0700) as a 0600 file; gatewayd gets an argv list (no shell, stdin
 closed, environment only PATH and LC_ALL=C); it is killed after the timeout or when an output stream

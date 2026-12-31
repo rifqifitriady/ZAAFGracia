@@ -1,4 +1,4 @@
-"""Outbox consumer and wake-up (C2 spec §7.3, C3 spec §9).
+"""Outbox consumer and wake-up.
 
 Wakes on `NOTIFY gateway_control_outbox` (sent by publish, rollback, fence and every rollout
 transition) and every 5 s; a poll also runs right after every (re)connect of the LISTEN connection,

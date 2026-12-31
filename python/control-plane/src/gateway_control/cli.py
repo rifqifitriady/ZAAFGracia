@@ -1,5 +1,5 @@
 """`gateway-control serve --config FILE`, `gateway-control migrate --config FILE [--check]` and
-`gateway-control distributor --config FILE` (C2), and `gateway-control rewrap-secrets --config FILE [--dry-run]` (E2a).
+`gateway-control distributor --config FILE`, and `gateway-control rewrap-secrets --config FILE [--dry-run]`.
 
 Exit codes mirror gatewayd: 0 ok, 1 `--check` found pending migrations, 2 invalid config or
 arguments, 3 database unreachable within 10 s, any other database error, a changed or unknown

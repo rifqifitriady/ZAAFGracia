@@ -1,4 +1,4 @@
-"""The wired service: a controller, the ledger, a real core and a real node stream against the fake API server (K1 design 4.1, 8.1, 11.3, 15)."""
+"""The wired service: a controller, the ledger, a real core and a real node stream against the fake API server."""
 
 from __future__ import annotations
 

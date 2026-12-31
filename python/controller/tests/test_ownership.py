@@ -1,4 +1,4 @@
-"""The claim on a GatewayClass, the derived set id, and the authorization of a node id (K1 design 7)."""
+"""The claim on a GatewayClass, the derived set id, and the authorization of a node id."""
 
 from __future__ import annotations
 

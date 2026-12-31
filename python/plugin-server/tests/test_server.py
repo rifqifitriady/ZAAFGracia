@@ -1,4 +1,4 @@
-"""The servicer and the server loop with a real gRPC client over a Unix socket (C4 spec sections 8, 9, 14)."""
+"""The servicer and the server loop with a real gRPC client over a Unix socket."""
 
 from __future__ import annotations
 

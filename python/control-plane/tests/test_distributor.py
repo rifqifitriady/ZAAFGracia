@@ -1,4 +1,4 @@
-"""The distributor (C2 spec §5, §7) with an in-process server, real PostgreSQL 17 and fake nodes."""
+"""The distributor with an in-process server, real PostgreSQL 17 and fake nodes."""
 
 from __future__ import annotations
 
@@ -292,7 +292,7 @@ def test_an_incompatible_node_gets_nothing_and_is_marked(
 def test_a_node_without_upstream_health_is_incompatible_with_a_backend_health_block(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """E3 merge note 6: a node from before E3 is not sent a document whose backend has `health`."""
+    """A node without `upstream_health` is not sent a document whose backend has `health`."""
     running = start_distributor()
     pre_e3 = tuple(c for c in fake_gatewayd_capabilities() if c != "upstream_health")
     node = connect_node(running, capabilities=pre_e3)
@@ -306,7 +306,7 @@ def test_a_node_without_upstream_health_is_incompatible_with_a_backend_health_bl
 def test_a_staleness_limit_is_sent_and_requires_managed_staleness(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """C3 §8: `max_stale_seconds` is the revision's limit; a node without `managed_staleness` is
+    """`max_stale_seconds` is the revision's limit; a node without `managed_staleness` is
     shown incompatible instead of being sent a limit it would ignore."""
     publish_document(database, payments, doc(1), max_stale_seconds=1800)
     register_node(database, "edge-2", payments)
@@ -336,7 +336,7 @@ EDGE_DOCUMENTS = {
 def test_a_node_without_an_edge_capability_is_incompatible_with_a_document_that_uses_it(
     start_distributor: Start, connect_node: Connect, database: str, payments: str, name: str
 ) -> None:
-    """E1a (spec §8.3): a node from before E1a is shown incompatible instead of NACKing the parse."""
+    """A node without the edge policy capabilities is shown incompatible instead of NACKing the parse."""
     running = start_distributor()
     node = connect_node(running, capabilities=tuple(c for c in fake_gatewayd_capabilities() if c != name))
     publish_document(database, payments, {**DOCUMENT, "spec": EDGE_DOCUMENTS[name]})
@@ -841,7 +841,7 @@ def test_the_compatibility_is_written_only_when_it_changes(
 def test_a_new_stream_resets_the_active_revision_to_what_the_hello_reports(
     start_distributor: Start, connect_node: Connect, database: str, payments: str
 ) -> None:
-    """A restarted node (no disk cache in C2) says in Hello that nothing is active: `/nodes` must
+    """A restarted node (no disk cache) says in Hello that nothing is active: `/nodes` must
     not keep showing the revision it ran before the restart as active and converged."""
     publish_document(database, payments, doc(1))
     running = start_distributor()
@@ -1267,7 +1267,7 @@ def test_the_rpc_cap_and_the_connection_age_apply(
     running.wait_open("edge-1")
 
 
-# --- C3: per-node desired revision (spec §4.5, §9) and the accept fixes -------------------------
+# --- per-node desired revision (spec §4.5, §9) and the accept fixes -------------------------
 
 
 def transition(database: str, set_id: str, generation: int, state: str) -> None:

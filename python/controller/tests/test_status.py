@@ -1,4 +1,4 @@
-"""Conditions and the status writer (K1 design 12)."""
+"""Conditions and the status writer."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Socket preparation and verification (C4 spec section 5.2)."""
+"""Socket preparation and verification."""
 
 from __future__ import annotations
 

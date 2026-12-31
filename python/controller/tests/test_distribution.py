@@ -1,4 +1,4 @@
-"""The controller's host of the distributor core, over real mTLS gRPC on loopback (K1 design 11 and 12)."""
+"""The controller's host of the distributor core, over real mTLS gRPC on loopback."""
 
 from __future__ import annotations
 

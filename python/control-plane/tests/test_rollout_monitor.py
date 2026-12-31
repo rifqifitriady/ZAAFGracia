@@ -1,4 +1,4 @@
-"""The rollout monitor (C3 spec §4.3, §4.4, §9): the gate and the soak on an injected clock, automatic
+"""The rollout monitor: the gate and the soak on an injected clock, automatic
 halt, block and promotion with their audit rows, against real PostgreSQL 17; then end to end through
 a running distributor with fake nodes."""
 
@@ -233,7 +233,7 @@ def test_an_incompatible_cohort_node_halts_with_capability_missing(harness: Harn
     publish_document(database, set_id, doc(1), max_stale_seconds=1800, cohort=("edge-a",))
     harness.load_plan(set_id)
     peer = PeerIdentity(node_id="edge-a", serial="ab", not_after=T0 + dt.timedelta(days=1))
-    # A C2 node: every gatewayd capability but the one the limit needs.
+    # A node without the staleness capability: every gatewayd capability but the one the limit needs.
     c2 = tuple(name for name in GATEWAYD_CAPABILITIES if name != "managed_staleness")
     harness.sessions.add(Session("edge-a", UUID(set_id), peer, hello("edge-a", capabilities=c2).hello, "ipv4:127.0.0.1:1"))
     harness.at(0, set_id)

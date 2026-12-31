@@ -1,4 +1,4 @@
-"""The rollout monitor (C3 spec §4.3, §4.4, §9): gate evaluation, automatic halt, block and promotion.
+"""The rollout monitor: gate evaluation, automatic halt, block and promotion.
 
 Each evaluation runs in one transaction per rollout: lock the rollout row (only that row, so it never
 deadlocks with publish, rollback, promote or halt: spec §7.1), read the cohort's status, call

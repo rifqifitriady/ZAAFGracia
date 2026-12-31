@@ -64,7 +64,7 @@ AUDIT_PROBLEMS_KEPT = PROBLEMS_KEPT
 # 503 `busy` (connection limit, answered without reading the request). Neither reloaded anything.
 RETRYABLE = frozenset({"reload_in_progress", "busy"})
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-# ApplyFileError codes raised before the write, as HTTP statuses (U3-api-contract §4; anything else is 500).
+# ApplyFileError codes raised before the write, as HTTP statuses (anything else is 500).
 _FILE_ERROR_STATUS = {
     "live_config_drift": 409, "live_file_bind_mounted": 409, "live_dir_unavailable": 503, "config_too_large": 413,
 }
@@ -246,7 +246,7 @@ class Applier:
         self._pending_applied = None
 
     def in_flight(self, operation_id: str) -> bool:
-        """True while that operation is claimed or runs (U3-api-contract §2: 409 `apply_in_progress`, not 404)."""
+        """True while that operation is claimed or runs (409 `apply_in_progress`, not 404)."""
         return self._running == operation_id or operation_id in self._claimed or self._unsettled == operation_id
 
     def claim(self, operation_id: str) -> bool:

@@ -58,7 +58,7 @@ def test_serve_and_the_distributor_need_the_latest_schema(
     empty_database: str, config_for: Any, distributor_section: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """C3 spec §6: a database migrated to 0002 (C2) is behind until `migrate` applies the rest (0003, 0004)."""
+    """A database migrated to 0002 is behind until `migrate` applies the rest (0003, 0004)."""
     monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
     monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))
     with psycopg.connect(empty_database, autocommit=True) as conn:
@@ -294,7 +294,7 @@ def test_real_serve_writes_only_json_lines_and_no_dsn_part(
         assert secret not in stdout + stderr, secret
 
 
-# --- C2: distributor -----------------------------------------------------------------------------
+# --- distributor -----------------------------------------------------------------------------
 
 
 def test_distributor_needs_its_section_and_a_current_schema(
@@ -438,7 +438,7 @@ def test_serve_and_the_distributor_exit_2_when_a_key_file_is_unusable(
     database: str, config_for: Any, distributor_section: dict[str, Any], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """E2a: a key-encryption key that cannot be used stops `serve` and `distributor` with exit 2, before any
+    """A key-encryption key that cannot be used stops `serve` and `distributor` with exit 2, before any
     port is bound, and the message names the key id, never the path."""
     monkeypatch.setattr("uvicorn.run", lambda *a, **k: pytest.fail("serve must not start"))
     monkeypatch.setattr("gateway_control.distributor.server.serve", lambda settings: pytest.fail("must not start"))

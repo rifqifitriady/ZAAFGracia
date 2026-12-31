@@ -1,4 +1,4 @@
-"""Console API for U3: runtime status, Apply, Rollback, history, activity and Adopt live file.
+"""Console API for Apply mode: runtime status, Apply, Rollback, history, activity and Adopt live file.
 
 For every POST the order is: apply mode, body, replay of a
 stored outcome (§1, before If-Match, re-auth and the lock), the same operation still in flight (§2, 409),

@@ -1,4 +1,4 @@
-"""The interfaces between the core and its host (K1 spec §4.3). Each has a trivial in-memory double in
+"""The interfaces between the core and its host. Each has a trivial in-memory double in
 `gateway_distributor.testing`.
 
 The host pushes changes into the core instead of the core subscribing: when a set's snapshots change,

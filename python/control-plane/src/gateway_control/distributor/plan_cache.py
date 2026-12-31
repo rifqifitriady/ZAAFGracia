@@ -1,9 +1,8 @@
-"""A set's rollout plan, built from `rollouts`, `revisions` and `set_epochs` (C3 spec §9; replaces
-C2's `snapshots.py`). `SetSnapshot` and `SecretOpenError` live in `gateway_distributor.snapshot`; they
+"""A set's rollout plan, built from `rollouts`, `revisions` and `set_epochs`. `SetSnapshot` and `SecretOpenError` live in `gateway_distributor.snapshot`; they
 are imported here because the plan is built from them.
 
 A `SetPlan` holds the set's epoch, its newest rollout (id, version, state, cohort) and that rollout's
-target and baseline snapshots, each read from `revisions` and digest-checked as in C2: at most two
+target and baseline snapshots, each read from `revisions` and digest-checked: at most two
 documents per set. `SetPlan.desired(node_id)` is the snapshot that node should run (`plan.py`
 §4.5). The plan key `(epoch, rollout id, rollout version, target generation, target sha256)` changes
 on a publish, a rollback, a fence, a restore and every rollout state change, never on a gate update.
@@ -93,7 +92,7 @@ def _snapshot(set_id: UUID, epoch: int, row: dict[str, Any]) -> SetSnapshot:
     try:
         parsed = json.loads(document)
     except (ValueError, RecursionError):
-        # C1 stores canonical JSON; bytes that are not are still sent as published, and the node's
+        # The store holds canonical JSON; bytes that are not are still sent as published, and the node's
         # own checks NACK them. Raising here would stop every pass at this set.
         parsed = None
     return SetSnapshot(

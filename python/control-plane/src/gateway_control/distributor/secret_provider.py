@@ -7,7 +7,7 @@ lives until the garbage collector frees it: that is why it is never put in a lon
 log line, an exception or a status row.
 
 The core (`gateway_distributor.interfaces.SecretProvider`) calls `open_value` and `revoked`. The
-Kubernetes source (K1) supplies its own provider: values from `Secret` objects, pins from the same
+Kubernetes source supplies its own provider: values from `Secret` objects, pins from the same
 digests, `revoked` always empty."""
 
 from __future__ import annotations

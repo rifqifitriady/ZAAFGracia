@@ -1,4 +1,4 @@
-"""Validation (spec §6): the copied runner (same timeout, output-cap and temp-dir tests as U2) and the
+"""Validation (spec §6): the copied runner (same timeout, output-cap and temp-dir tests as the local console) and the
 validate endpoint against the real gatewayd."""
 
 from __future__ import annotations

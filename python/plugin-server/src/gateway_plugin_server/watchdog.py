@@ -1,4 +1,4 @@
-"""systemd readiness and the event-loop watchdog (C4 spec sections 5.3 and 14).
+"""systemd readiness and the event-loop watchdog.
 
 `notify` speaks the `sd_notify` datagram protocol with the standard library only.
 `LoopWatchdog` pings systemd from a task on the event loop, on purpose: a handler that

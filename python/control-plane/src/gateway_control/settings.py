@@ -44,7 +44,7 @@ class OidcSettings:
 
 @dataclass(frozen=True)
 class DistributorSettings:
-    """The optional `distributor` section (C2): gRPC with a required client certificate, and a
+    """The optional `distributor` section: gRPC with a required client certificate, and a
     plain-HTTP health endpoint. Port 0 picks a free port (tests). Parsing checks only the section's
     shape; `check_distributor_files` checks the files, for the distributor command only."""
 
@@ -59,7 +59,7 @@ class DistributorSettings:
 
 @dataclass(frozen=True)
 class SecretsSettings:
-    """The optional `secrets` section (E2a): key-encryption key files by id, and which one wraps new
+    """The optional `secrets` section: key-encryption key files by id, and which one wraps new
     data keys. Older ids stay listed while rows still use them (rotation, `rewrap-secrets`)."""
 
     keks: dict[str, Path] = field(repr=False)  # key file paths stay out of any repr

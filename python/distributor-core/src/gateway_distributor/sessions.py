@@ -1,4 +1,4 @@
-"""One `Connect` stream (C2 spec §5.2, §5.3, §7.4).
+"""One `Connect` stream.
 
 The handler runs one loop per stream: messages from the node, new snapshots for the node, close
 requests (superseded, unregistered, shutdown) and timers (heartbeat every 10 s, 30 s idle, 120 s
@@ -8,7 +8,7 @@ stream already sent or holds is dropped, so a repeated fan-out never resends a s
 exception is owner decision D3: a snapshot NACKed only for temporary reasons is sent again on the
 same stream with a doubling backoff, driven by the same loop (no task, no sleep in the handler).
 
-A stream is offered its own node's desired snapshot from the set's view (`SetView.desired`, C3 §9),
+A stream is offered its own node's desired snapshot from the set's view (`SetView.desired`),
 not the set's newest revision; a node with none (outside the cohort of a first canary) is offered
 nothing. The core knows nothing of rollouts: the view decides.
 

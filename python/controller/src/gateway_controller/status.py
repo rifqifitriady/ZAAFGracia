@@ -1,6 +1,6 @@
-"""Conditions and how they are written (K1 design 12).
+"""Conditions and how they are written.
 
-K1 writes three conditions: `Accepted` on a GatewayClass, `Accepted` and `Programmed` on a Gateway. Every
+The controller writes three conditions: `Accepted` on a GatewayClass, `Accepted` and `Programmed` on a Gateway. Every
 condition carries `observedGeneration` equal to the generation that was reconciled, a patch is skipped when
 nothing would change (a quiet cluster writes nothing), and only the leader writes.
 

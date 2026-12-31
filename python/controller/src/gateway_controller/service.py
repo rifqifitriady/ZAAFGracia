@@ -1,4 +1,4 @@
-"""The service: everything that joins the controller to the distributor core (K1 design 4.1, 8.1, 11.3, 15).
+"""The service: everything that joins the controller to the distributor core.
 
 `build` creates the parts and puts them on a `Controller`: the ledger, the TLS Secret readers, the node
 check runner, the distribution host, the reconciler and the core itself. The service then follows the

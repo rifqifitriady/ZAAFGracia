@@ -1,4 +1,4 @@
-"""`gateway-controller fence` and `gateway-controller takeover` against the fake API server (K1 design 7.4 and 8.3)."""
+"""`gateway-controller fence` and `gateway-controller takeover` against the fake API server."""
 
 from __future__ import annotations
 

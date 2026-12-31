@@ -1,4 +1,4 @@
-"""`node_status` (C2 spec §7.4, §8): per-node convergence. Written only by the distributor; read by
+"""`node_status`: per-node convergence. Written only by the distributor; read by
 `GET /api/v1/deployment-sets/{id}/nodes`."""
 
 from __future__ import annotations
@@ -149,7 +149,7 @@ class NodeRow:
     active_epoch: int | None
     active_generation: int | None
     active_sha256: bytes | None
-    active_max_stale_seconds: int | None  # the limit stored on the node's active revision (C3 §11)
+    active_max_stale_seconds: int | None  # the limit stored on the node's active revision
     last_result: str | None
     last_result_epoch: int | None
     last_result_generation: int | None
@@ -190,7 +190,7 @@ async def summary(
     """Counts over every registered node of the set: registered, connected, converged (active equals
     the node's own desired revision: `target` for every node when `everyone`, else for the nodes in
     `cohort`, `baseline` for the others), nacked (last result was a NACK), cohort (registered
-    members of `cohort`), and `generations[]` by active revision (C3 §11)."""
+    members of `cohort`), and `generations[]` by active revision."""
     cursor = await conn.execute(
         f"""SELECT count(*) AS registered,
                    count(*) FILTER (WHERE {_CONNECTED}) AS connected,
@@ -223,7 +223,7 @@ async def summary(
     return counts
 
 
-# --- C3: rollout detail (spec §7.3) --------------------------------------------------------------
+# --- rollout detail (spec §7.3) --------------------------------------------------------------
 
 
 @dataclass(frozen=True)

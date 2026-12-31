@@ -1,11 +1,11 @@
-"""An in-process fake Kubernetes API server for the controller's tests (K1 design 18.1, level 2).
+"""An in-process fake Kubernetes API server for the controller's tests.
 
 It implements only the verbs the client uses, with `resourceVersion` semantics, list pagination,
 watch with bookmarks and timeouts, injected 410, disconnects and stalls, update and patch
 preconditions (409), the status subresource, 403 and 404 injection, group discovery, an optional TLS
 listener, a redirect, and a line that never ends. It is a
 test double for our own client, not a Kubernetes implementation: its semantics are checked against a
-real API server by the `kind` suite (K1d). It runs anywhere Python runs, with no Docker.
+real API server by the `kind` suite. It runs anywhere Python runs, with no Docker.
 """
 
 from __future__ import annotations

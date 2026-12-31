@@ -1,4 +1,4 @@
-"""TLS Secrets: the shape check, the ids, the poll and the redaction (K1 design 10.6)."""
+"""TLS Secrets: the shape check, the ids, the poll and the redaction."""
 
 from __future__ import annotations
 

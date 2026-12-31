@@ -1,4 +1,4 @@
-"""The credential boundary of C4 spec section 15, item 11 (Linux, root only).
+"""The credential boundary of the plugin server (Linux, root only).
 
 The server runs as an unprivileged user that is in none of the groups of the files below, the way
 `gateway-plugin` is not in group `gateway`. A plugin that tries to read a gateway-owned canary file,

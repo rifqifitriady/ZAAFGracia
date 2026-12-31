@@ -1,4 +1,4 @@
-"""The rollouts API (C3 spec §7.1, §7.3): list and detail for viewers, forced promotion (admin) and
+"""The rollouts API: list and detail for viewers, forced promotion (admin) and
 manual halt (publisher) with If-Match on the rollout version, audit and NOTIFY."""
 
 from __future__ import annotations

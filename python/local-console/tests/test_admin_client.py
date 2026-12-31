@@ -60,7 +60,7 @@ def test_problem_answers_are_returned_not_raised(sockdir: Path) -> None:
 
 
 def test_real_problem_shape_and_unprocessable_phrase(sockdir: Path) -> None:
-    """V6's problem body: type, title, status, code, request_id, errors; reason phrase 'Unprocessable Content'."""
+    """The admin server's problem body: type, title, status, code, request_id, errors; reason phrase 'Unprocessable Content'."""
 
     async def scenario():
         async with FakeAdmin(sockdir / "admin.sock") as fake:
@@ -107,7 +107,7 @@ def test_unknown_path_is_404_and_wrong_method_is_405(sockdir: Path) -> None:
 
 
 def test_the_admin_server_refuses_a_request_body(sockdir: Path) -> None:
-    """The fake mirrors V6: any content-length other than 0 (or transfer-encoding) is 400 body_not_allowed."""
+    """The fake mirrors the admin server: any content-length other than 0 (or transfer-encoding) is 400 body_not_allowed."""
 
     async def scenario():
         async with FakeAdmin(sockdir / "admin.sock") as fake:

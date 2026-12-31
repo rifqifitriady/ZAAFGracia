@@ -1,4 +1,4 @@
-"""The stream server of the core (C2 spec §5.2, §7; K1 spec §4.3): gRPC server, stream handling and
+"""The stream server of the core: gRPC server, stream handling and
 lifecycle of the listeners.
 
 `DistributorCore.start` binds the mTLS gRPC server and the health endpoint; `stop` closes every stream
@@ -40,7 +40,7 @@ SHUTDOWN_GRACE_SECONDS = 1.0
 # When a lane has something due that cannot go yet, the stream looks again after this long.
 LANE_POLL_SECONDS = 0.25
 
-# gRPC server limits (spec §7.1 constants; decisions OD2 and OD3 of the C2 design). Read at use time, so tests
+# gRPC server limits (spec §7.1 constants). Read at use time, so tests
 # can shorten them.
 # Keepalive: a PING every 20 s, also while no data flows, and no answer within 10 s closes the
 # connection. A paused or half-dead node is then cut even while nothing is written, within the same
@@ -116,7 +116,7 @@ class DistributorCore:
     """The listeners and the state the stream handlers share. `sessions` may be passed in, so a host
     that must see the open streams before the core exists (the control plane's rollout monitor) shares
     one registry. `immediate_heartbeat` sends the first `Heartbeat` as soon as a stream is accepted
-    instead of after `sessions.HEARTBEAT_SECONDS` (meant for the Kubernetes controller, K1 spec §11.1).
+    instead of after `sessions.HEARTBEAT_SECONDS` (meant for the Kubernetes controller).
     `ready_reasons` is the host's readiness check for the health endpoint (default: only the core's own
     `listen_unavailable`). `on_refused` is called with the code of every stream refused before it opened
     (the code the `stream_refused` log line carries), for a host that counts them; it must not raise."""
@@ -249,7 +249,7 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
     except IdentityInvalid:
         return await _refuse(d, context, grpc.StatusCode.UNAUTHENTICATED, "identity_invalid", None)
     # The gate comes before the registry: a standby or a source that is not current answers every node
-    # the same way, whatever its registry knows (K1 spec §11.3).
+    # the same way, whatever its registry knows.
     if not d.gate.serving():
         return await _refuse(d, context, grpc.StatusCode.UNAVAILABLE, "not_leader", peer)
     if not d.gate.healthy():
@@ -334,7 +334,7 @@ async def _connect(d: DistributorCore, request_iterator: AsyncIterator[pb.NodeMe
 
 
 def _live_others(d: DistributorCore, node_id: str) -> int:
-    """Live stream handlers (decision OD2 of the C2 design), without the node's current stream, which a new
+    """Live stream handlers without the node's current stream, which a new
     stream supersedes. A superseded handler that has not ended yet still counts."""
     older = d.sessions.by_node.get(node_id)
     return len(d._streams) - (1 if older is not None and older.task in d._streams else 0)
@@ -351,7 +351,7 @@ async def _end(context: grpc.aio.ServicerContext, close: Close) -> None:
 
 
 async def _write(context: grpc.aio.ServicerContext, message: pb.ControlMessage) -> None:
-    """`context.write` with the write deadline (decision OD2 of the C2 design). Without it, a node that stops
+    """`context.write` with the write deadline with the write deadline. Without it, a node that stops
     reading holds its handler, and the snapshot it was sent, for as long as the connection lives."""
     try:
         await asyncio.wait_for(context.write(message), sessions.WRITE_TIMEOUT_SECONDS)
@@ -591,7 +591,7 @@ async def _run(d: DistributorCore, session: Session, messages: AsyncIterator[pb.
     waiting: asyncio.Task[tuple[str, Any]] | None = None
     try:
         apply_deadline: float | None = None
-        # The node's own desired snapshot from the set's view (C3 §9); none offers nothing.
+        # The node's own desired snapshot from the set's view; none offers nothing.
         current = await d.source.current(session.set_id)
         snapshot = current.desired(session.node_id) if current is not None else None
         if snapshot is not None:

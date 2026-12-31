@@ -1,7 +1,7 @@
-"""The control plane's distributor process (C2 spec §5.2, §7): the database side of the stream server.
+"""The control plane's distributor process: the database side of the stream server.
 
 `Distributor` is the host of `gateway_distributor.server.DistributorCore`, which owns the gRPC server
-and every stream (K1 spec §4.3). This module keeps what needs the database: the pool, the outbox
+and every stream. This module keeps what needs the database: the pool, the outbox
 consumer that builds each set's rollout plan, the rollout monitor, the registry of nodes, the status
 writes, and the periodic work (`last_seen_at`, registration re-check).
 
@@ -126,7 +126,7 @@ class Distributor:
         try:
             async with self.db.connection() as conn, conn.transaction():
                 await status_store.disconnect_all(conn)
-                # Every node is disconnected now, so every soak restarts (C3 §4.4).
+                # Every node is disconnected now, so every soak restarts.
                 await rollouts_store.reset_gates(conn)
             await self.consumer.run_pass()
             self._tasks = [

@@ -1,4 +1,4 @@
-"""The set policy (C3 spec §7.1): GET for viewers, PUT for admins of the set with If-Match, bounds
+"""The set policy: GET for viewers, PUT for admins of the set with If-Match, bounds
 with pointers, and the audit row."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""The SDK a plugin author imports (C4 spec section 14)."""
+"""The SDK a plugin author imports."""
 
 from __future__ import annotations
 

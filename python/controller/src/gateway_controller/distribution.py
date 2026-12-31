@@ -1,4 +1,4 @@
-"""The controller's side of the distributor core (K1 design 4.3, 11 and 12).
+"""The controller's side of the distributor core.
 
 One object, `Distribution`, answers the core's four host interfaces: it is the `SnapshotSource` (the
 set's current snapshot), the `NodeRegistry` (a live data-plane pod), the `StatusSink` (what each node
@@ -416,7 +416,7 @@ class Distribution:
         return pinned.value
 
     async def revoked(self, snapshot: SetSnapshot) -> Sequence[PinRef]:
-        """K1 revokes nothing by itself: a leaked key is replaced by changing the Secret (design 10.6)."""
+        """The controller revokes nothing by itself: a leaked key is replaced by changing the Secret (design 10.6)."""
         return ()
 
     # -- reports for status and recovery ------------------------------------------------------------------------------

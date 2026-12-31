@@ -1,4 +1,4 @@
-"""Lease-based leader election (K1 design section 8.4).
+"""Lease-based leader election.
 
 One `coordination.k8s.io/v1` Lease, pre-created by the manifests: the controller never creates it, so
 a missing Lease is `lease_missing`. The rules, each pinned by a test with a fake clock:

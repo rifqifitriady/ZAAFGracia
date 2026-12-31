@@ -1,6 +1,6 @@
 """The real stack behind the console server's end-to-end tests: PostgreSQL 17 (a throwaway `initdb`
 cluster), the real `gateway_control` application served over HTTP on loopback, a real `gatewayd` for
-validation, and the fake IdP. The control plane is the C1/C2 code in `python/control-plane`
+validation, and the fake IdP. The control plane is the code in `python/control-plane`
 (installed into the same environment); nothing in it is faked.
 
 Used by `test_real_control_plane.py` and by the Playwright server script of `apps/web-console`.

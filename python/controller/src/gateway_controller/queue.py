@@ -1,4 +1,4 @@
-"""The keyed work queue (K1 design section 9.4).
+"""The keyed work queue.
 
 One key is one unit of work: `("Gateway", namespace, name)`, `("GatewayClass", "", name)` or
 `("Pod", namespace, name)`.

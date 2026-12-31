@@ -100,7 +100,7 @@ def test_garbled_documents_do_not_raise() -> None:
 
 
 def test_client_ip_changes_need_no_restart() -> None:
-    """E1a: `client_ip` is read per request from the pinned snapshot (hot)."""
+    """`client_ip` is read per request from the pinned snapshot (hot)."""
     trusted = {"trusted_proxies": ["10.0.0.0/8"], "header": "forwarded", "max_hops": 3}
     assert pointers(changed(lambda s: s["listeners"][0].update(client_ip=trusted))) == []
     with_client_ip = changed(lambda s: s["listeners"][0].update(client_ip=trusted))
@@ -108,7 +108,7 @@ def test_client_ip_changes_need_no_restart() -> None:
 
 
 def test_route_filters_need_no_restart() -> None:
-    """E1b: route `filters` are compiled into the snapshot and read per request (hot)."""
+    """Route `filters` are compiled into the snapshot and read per request (hot)."""
     filters = [{"type": "url_rewrite", "hostname": "orders.internal"}]
     candidate = changed(lambda s: s["routes"].append({"id": "x", "filters": filters}))
     assert pointers(candidate) == []

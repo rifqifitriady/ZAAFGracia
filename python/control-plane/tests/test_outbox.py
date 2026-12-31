@@ -1,4 +1,4 @@
-"""The outbox contract for C2 (spec §10): claim with SKIP LOCKED, mark_delivered, NOTIFY on commit."""
+"""The outbox contract (spec §10): claim with SKIP LOCKED, mark_delivered, NOTIFY on commit."""
 
 from __future__ import annotations
 

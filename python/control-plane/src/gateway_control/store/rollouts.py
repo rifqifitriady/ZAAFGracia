@@ -1,4 +1,4 @@
-"""`rollouts` (C3 spec §4, §6): one per revision, created in the publish or rollback transaction.
+"""`rollouts`: one per revision, created in the publish or rollback transaction.
 
 At most one rollout per set is open (`canary`, `blocked`, `halted`); the 0003 trigger enforces the
 legal transitions and moves `version` (the ETag) by one on every state change. Lock order: publish

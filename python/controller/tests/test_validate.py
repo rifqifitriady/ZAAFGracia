@@ -1,4 +1,4 @@
-"""The `gatewayd check` runner (K1 design 4.4): bounded, no shell, the Kubernetes context, and the
+"""The `gatewayd check` runner: bounded, no shell, the Kubernetes context, and the
 real binary for the documents the adapter builds."""
 
 from __future__ import annotations

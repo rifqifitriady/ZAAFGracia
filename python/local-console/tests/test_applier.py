@@ -284,7 +284,7 @@ def test_audit_records_never_hold_config_bodies(env) -> None:
     assert "CANARY-SECRET-9f2c" not in log and '"phase":"finished"' in log
 
 
-# --- adaptations to the earlier code and the real V6 admin server -------------------------
+# --- adaptations to the earlier code and the real admin server -------------------------
 
 
 def audit_lines(state: Path) -> list[dict]:
@@ -637,7 +637,7 @@ def test_audit_problems_keep_only_code_and_pointer(env) -> None:
     assert len(finished["problems"]) == 50 and finished["problem_count"] == 80
 
 
-# --- U3-api-contract §1, §2, §5 -------------------------------------------------------------------
+# --- the Apply API contract: §1, §2, §5 -------------------------------------------------------------------
 
 
 class ReloadNeverSent(AdminClient):

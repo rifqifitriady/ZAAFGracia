@@ -670,7 +670,7 @@ def test_a_write_behind_an_outside_lock_on_the_set_row_gives_up_after_the_lock_t
     make_client: Callable[..., TestClient], roles: dict[str, dict[str, str]], database: str,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """C1 never takes FOR UPDATE on a set row, but an operator's session might. The draft's audit
+    """Publish never takes FOR UPDATE on a set row, but an operator's session might. The draft's audit
     row (a foreign-key check) waits for it at most the lock timeout instead of forever."""
     monkeypatch.setattr(pool_module, "LOCK_TIMEOUT", "300ms")
     client = make_client()
@@ -773,7 +773,7 @@ def test_the_outbox_keeps_its_rows(client: TestClient, roles: dict[str, dict[str
     assert rows(database, "SELECT count(*) FROM outbox") == [(1,)]
 
 
-# --- C3: every publish creates a rollout (C3 spec §4.2, §7.2) ------------------------------------
+# --- every publish creates a rollout ------------------------------------
 
 
 def publish_with(client: TestClient, headers: dict[str, str], set_id: str, generation: int, version: int, mode: str) -> httpx2.Response:

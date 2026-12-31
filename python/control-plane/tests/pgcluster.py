@@ -1,5 +1,5 @@
 """PostgreSQL 17 for tests: `GATEWAY_CONTROL_TEST_DSN` (CI), else a throwaway `initdb` cluster on a
-private Unix socket (no TCP port). Used by `tests/conftest.py` and, since C2, by the end-to-end
+private Unix socket (no TCP port). Used by `tests/conftest.py` and by the end-to-end
 harness `tests/integration/control_plane.py`. A missing or non-17 server fails, never skips."""
 
 from __future__ import annotations

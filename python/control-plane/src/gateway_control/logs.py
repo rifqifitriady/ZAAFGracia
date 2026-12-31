@@ -31,7 +31,7 @@ FIELDS = (
     "code",
     "reason",
     "exit_status",
-    # C2 distributor
+    # distributor
     "node_id",
     "serial",
     "peer",
@@ -41,7 +41,7 @@ FIELDS = (
     "error_codes",
     "count",
     "port",
-    # C3 rollouts
+    # rollouts
     "rollout_id",
     "mode",
     "state",
@@ -50,7 +50,7 @@ FIELDS = (
     "from",
     "to",
     "open",
-    # E2a secrets (ids and versions only, never a value)
+    # secrets (ids and versions only, never a value)
     "secret_id",
     "secret_version",
     # credentials (ids only, never a key)

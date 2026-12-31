@@ -1,5 +1,4 @@
-"""The checked-in Python code generated from contracts/proto (C2 spec §5.5; since K1a it lives in the
-distributor core, `gateway_distributor.proto`): it imports from inside the package and round-trips the
+"""The checked-in Python code generated from contracts/proto: it imports from inside the package and round-trips the
 messages the distributor sends."""
 
 from __future__ import annotations
@@ -27,9 +26,9 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
     assert hasattr(rpc, "ConfigurationServiceServicer") and hasattr(rpc, "add_ConfigurationServiceServicer_to_server")
 
 
-# The SHA-256 of the serialized descriptor, which excludes comments (C3 §8). A field,
+# The SHA-256 of the serialized descriptor, which excludes comments. A field,
 # number, name or type change fails here until this constant is updated on purpose. The file name is
-# part of the serialized descriptor, so K1a's move of the generated code from `gateway_control.proto`
+# part of the serialized descriptor, so the move of the generated code from `gateway_control.proto`
 # to `gateway_distributor.proto` changed this value and nothing on the wire: the core's
 # `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`). Update this
 # constant together with `WIRE_SHA256` in `python/distributor-core/tests/test_proto.py`.

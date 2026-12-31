@@ -1,4 +1,4 @@
-"""The server configuration and the server-side limits (C4 spec sections 6.1 and 14)."""
+"""The server configuration and the server-side limits."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Who owns what (K1 design 7).
+"""Who owns what.
 
 Four layers keep a second owner away from a Kubernetes-owned set. Two of them live on the data plane
 (the node's start mode and its bootstrap `source`). The two here are the controller's: the claim on a
@@ -94,7 +94,7 @@ async def takeover_class(api: KubeApi, installation: str, name: str) -> str | No
 
 def node_set(settings: Settings, node_id: str) -> SetConfig | None:
     """The set whose StatefulSet `node_id` belongs to: the StatefulSet name, `-`, and digits (design
-    11.2; no other pattern in K1). StatefulSet names are unique across sets, so there is one answer."""
+    11.2; no other pattern). StatefulSet names are unique across sets, so there is one answer."""
     name, dash, ordinal = node_id.rpartition("-")
     if not dash or not (ordinal.isascii() and ordinal.isdigit()):
         return None

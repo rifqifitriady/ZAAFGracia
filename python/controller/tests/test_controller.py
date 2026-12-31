@@ -28,7 +28,7 @@ LEASES_C = "/apis/coordination.k8s.io/v1/leases"
 OURS = "gateway.example.org/controller"
 FAST = Timings(page_size=2, read_deadline_seconds=1.5, relist_interval_seconds=0.05, backoff_base_seconds=0.02, backoff_max_seconds=0.1, discovery_interval_seconds=0.05, healthy_watch_seconds=0.05)
 
-# What the controller may ask the API server for in K1b, written from the design's section 6 and 14 rules.
+# What the controller may ask the API server for, written from the design's section 6 and 14 rules.
 # Reads of Gateways and Pods are per namespace (no cluster-wide list), classes are cluster scoped, and the
 # only write is the Lease. Nothing else: no Secret, no Event, no Namespace, no create, no delete.
 ALLOWED = [
