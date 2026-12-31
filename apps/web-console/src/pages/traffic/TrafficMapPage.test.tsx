@@ -110,9 +110,9 @@ describe('Traffic map', () => {
     // Five steps (JWT, client certificate, rate limit, Lua, Python): three chips and "+2", whose tooltip names the rest.
     expect(within(list).getByTitle('Lua: lua-partner-tag; Python: py-partner-tier')).toHaveTextContent('+2');
     const diagram = screen.getByRole('region', { name: 'Traffic map diagram' });
-    expect(within(diagram).getAllByText('Python').length).toBeGreaterThanOrEqual(2);
-    // A route node holds few chips; the authentication steps now take their room and a long pipeline folds into "+N".
-    expect(within(diagram).getAllByText('Lua').length).toBeGreaterThanOrEqual(2);
+    expect(within(diagram).getAllByText('Python').length).toBe(3);
+    // A route node holds few chips: the authentication steps take their room, so one Lua chip that fitted before is folded into "+N".
+    expect(within(diagram).getAllByText('Lua').length).toBe(2);
   });
 
   it.each([

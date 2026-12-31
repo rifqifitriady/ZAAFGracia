@@ -20,11 +20,11 @@ export interface TopoListener {
 }
 
 /**
- * One stage of a route's request pipeline. The order is the gateway's: the authentication policies
- * (JWT, introspection, API key, client certificate), then the local rate
- * limits in the order the route lists them, then the route's plugins in the order it lists them, a run of
- * Lua plugins or of Python plugins being one step (docs/design/specs/2026-12-13-core-v4-and-v5-design.md,
- * "Request pipeline").
+ * One stage of a route's request pipeline, in the order the map draws them: the authentication policies (JWT,
+ * introspection, API key, client certificate), then the local rate limits in the order the route lists them, then
+ * the route's plugins in the order it lists them, a run of Lua plugins or of Python plugins being one step
+ * (docs/design/specs/2026-12-13-core-v4-and-v5-design.md, "Request pipeline"). The authentication steps are drawn
+ * in a fixed order for readability: the gateway checks every credential a route binds, so no one of them is first.
  */
 export type PipelineStep =
   | { kind: 'jwt'; ids: string[] }
