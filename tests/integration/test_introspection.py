@@ -290,7 +290,26 @@ def test_one_deadline_covers_the_whole_call(gateway: Gateway, idp: Introspection
     gateway.publish([gateway.policy(timeout_ms=300)])
     started = time.monotonic()
     response = gateway.get("tok-a")
-    assert response.status_code == 503 and time.monotonic() - started < 1.5
+    elapsed = time.monotonic() - started
+    assert response.status_code == 503 and response.json()["code"] == "introspection_unavailable"
+    assert 0.25 <= elapsed < 1.5, "the 503 came from the deadline, not from a fast failure"
+    assert idp.calls == 1, "the request reached the endpoint and was cut there"
+
+
+def test_the_total_deadline_of_the_route_ends_the_wait_for_the_endpoint(gateway: Gateway, idp: IntrospectionServer) -> None:
+    idp.tokens["tok-a"] = active("alice")
+    idp.latency = 4.0
+    config = gateway.document([gateway.policy(timeout_ms=5000)])
+    config["spec"]["routes"][0]["total_timeout_ms"] = 1000
+    gateway.generation = gateway.propose(config)
+    wait_for(lambda: gateway.converged(), 30, "the revision")
+    started = time.monotonic()
+    response = gateway.get("tok-a")
+    elapsed = time.monotonic() - started
+    assert response.status_code == 504 and response.json()["code"] == "deadline_exceeded"
+    assert 0.9 <= elapsed < 2.5, "the wait ended with the route's total deadline, not with the policy's timeout"
+    assert idp.calls == 1
+    assert gateway.get(None, "/open/x").status_code == 200
 
 
 def test_malformed_tokens_are_refused_without_a_call(gateway: Gateway, idp: IntrospectionServer) -> None:
@@ -481,7 +500,7 @@ def test_a_stalled_tls_handshake_and_a_trickled_body_both_end_at_the_deadline(ga
         gateway.publish([gateway.policy(endpoint=f"https://localhost:{silent.getsockname()[1]}/introspect", timeout_ms=500)])
         started = time.monotonic()
         assert gateway.get("tok-a").status_code == 503
-        assert time.monotonic() - started < 2.0
+        assert 0.4 <= time.monotonic() - started < 2.0, "the stalled handshake took the deadline"
         assert gateway.get(None, "/open/x").status_code == 200
     finally:
         silent.close()
@@ -490,7 +509,8 @@ def test_a_stalled_tls_handshake_and_a_trickled_body_both_end_at_the_deadline(ga
     gateway.publish([gateway.policy(timeout_ms=500)])
     started = time.monotonic()
     assert gateway.get("tok-b").status_code == 503
-    assert time.monotonic() - started < 2.0, "one deadline covers the body too"
+    assert 0.4 <= time.monotonic() - started < 2.0, "one deadline covers the body too"
+    assert idp.calls == 1, "the request reached the endpoint and the body was cut"
 
 
 def test_stalled_calls_beyond_the_core_count_leave_an_open_route_fast(gateway: Gateway, idp: IntrospectionServer) -> None:
@@ -523,7 +543,13 @@ def test_concurrent_requests_for_one_unknown_token_make_one_call_and_charge_one_
     idp.latency = 1.0
     gateway.publish([gateway.policy(miss_limit_per_ip=2)])
     results: list[httpx.Response] = []
-    threads = [threading.Thread(target=lambda: results.append(gateway.get("same-unknown"))) for _ in range(8)]
+    start = threading.Barrier(8)
+
+    def ask() -> None:
+        start.wait(10)
+        results.append(gateway.get("same-unknown"))
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -659,8 +685,11 @@ def test_a_snapshot_with_an_unusable_ca_file_is_refused_and_the_previous_revisio
     unreadable.write_bytes(gateway.idp_ca.read_bytes())
     unreadable.chmod(0)
     missing = gateway.ca.directory / "missing-ca.pem"
+    cases = [("outside the allowed roots", outside), ("unreadable", unreadable), ("missing", missing)]
+    if os.geteuid() == 0:  # root reads a file whatever its mode, so the file is not unreadable to the node
+        cases = [case for case in cases if case[1] is not unreadable]
     try:
-        for label, path in (("outside the allowed roots", outside), ("unreadable", unreadable), ("missing", missing)):
+        for label, path in cases:
             refused = gateway.propose(gateway.document([gateway.policy(ca_file=str(path))]))
             answer = gateway.refused_as(refused)
             assert [error["pointer"] for error in answer["errors"]] == ["/spec/policies/0/ca_file"], (label, answer)
@@ -723,7 +752,7 @@ def test_a_request_without_a_credential_gets_one_challenge_per_bound_method(
         )
         wait_for(lambda: gateway.get(None).status_code == 401, 15, "the key set to reach the node")
         challenges = gateway.get(None).headers.get_list("www-authenticate")
-        assert sorted(challenges) == sorted(['ApiKey header="x-api-key"', "Bearer"]), challenges
+        assert challenges == ["Bearer", 'ApiKey header="x-api-key"'], challenges
     finally:
         gateway.stop()
 
