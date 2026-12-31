@@ -130,6 +130,9 @@ def _join(values: Iterable[str]) -> str:
     return ",".join(f"{len(v.encode())}:{v}" for v in items) if items else "-"
 
 
+join_claims = _join  # the same rule writes the scopes and roles of a client certificate set
+
+
 def key_digest(verifier_key: bytes) -> bytes:
     """What a set digest holds of a verifier key: its SHA-256, never the key."""
     return hashlib.sha256(verifier_key).digest()

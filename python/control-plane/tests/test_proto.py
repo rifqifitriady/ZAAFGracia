@@ -33,7 +33,7 @@ def test_the_generated_code_round_trips_a_snapshot() -> None:
 # to `gateway_distributor.proto` changed this value and nothing on the wire: the core's
 # `tests/test_proto.py` proves the schema equal to the former value (`a4891b61...`). Update this
 # constant together with `WIRE_SHA256` in `python/distributor-core/tests/test_proto.py`.
-DESCRIPTOR_SHA256 = "2f51722e0df4aa942dc5f3f330649597017abb5b1a351bb88ffa2948752cfc21"
+DESCRIPTOR_SHA256 = "250adf40dd678bf3f1b0fa3bcb84003d76c902308183f6c81b04880780ed80bc"
 
 
 def test_the_descriptor_is_pinned() -> None:
@@ -48,3 +48,16 @@ def test_the_staleness_limit_is_field_7() -> None:
 def test_the_secret_bundle_digest_is_field_9() -> None:
     field = pb.Snapshot.DESCRIPTOR.fields_by_name["secrets_sha256"]
     assert (field.number, field.type) == (9, field.TYPE_BYTES)
+
+
+def test_the_certificate_fields_use_the_next_free_numbers() -> None:
+    entry = pb.CredentialEntry.DESCRIPTOR.fields_by_name
+    assert (entry["match_kind"].number, entry["match_value"].number) == (7, 8)
+    assert entry["match_value"].type == entry["match_value"].TYPE_BYTES
+    revoked = pb.CredentialRevoked.DESCRIPTOR.fields_by_name
+    assert (revoked["revoked_kind"].number, revoked["revoked_value"].number) == (3, 4)
+    assert pb.CertMatchKind.Value("CERT_MATCH_SPKI_SHA256") == 3
+    assert pb.CertRevokedKind.Value("CERT_REVOKED_SPKI_SHA256") == 2
+    # The fields the API key work shipped keep their numbers.
+    assert (entry["lookup_id"].number, entry["consumer_id"].number) == (1, 6)
+    assert pb.CredentialKind.Value("CREDENTIAL_KIND_CLIENT_CERT") == 2

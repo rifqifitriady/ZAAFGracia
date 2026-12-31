@@ -257,6 +257,9 @@ pub(crate) fn check(config: &NativeConfig, allow_empty_tables: bool) -> Vec<Prob
             Policy::ResponseCache(cache) => check_response_cache(&mut c, &p, cache),
             Policy::ApiKey(k) => c.identifier(&format!("{p}/credential_set"), &k.credential_set),
             Policy::ClientCert(cert) => {
+                if let Some(set) = &cert.credential_set {
+                    c.identifier(&format!("{p}/credential_set"), set);
+                }
                 c.problems.extend(crate::client_auth::check_policy(i, cert))
             }
             Policy::Introspection(i) => check_introspection(&mut c, &p, i),

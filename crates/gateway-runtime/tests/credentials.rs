@@ -1,4 +1,4 @@
-//! API key policies in the runtime: a standalone process refuses them, a
+//! Key policies in the runtime: a standalone process refuses them, a
 //! managed one accepts them, and `accept_last_known` is warned about.
 
 use gateway_config::{CompileContext, CompiledConfig, compile_config, parse_config};
@@ -70,6 +70,13 @@ fn key_sets_without_a_cache_are_warned_about() {
     let warned = credential_cache_warnings(&config, false);
     assert_eq!(warned.len(), 1);
     assert_eq!(warned[0].code, CREDENTIALS_NOT_PERSISTED);
+    // Routes that bind a certificate key set answer 503 too, so the text
+    // names key sets, not API keys alone.
+    assert!(
+        warned[0].message.contains("routes that bind a key set"),
+        "{}",
+        warned[0].message
+    );
     assert!(credential_cache_warnings(&config, true).is_empty());
     // A document that declares no key set has nothing to forget.
     let mut plain = doc("reject");
@@ -80,4 +87,46 @@ fn key_sets_without_a_cache_are_warned_about() {
     plain["spec"]["policies"] = json!([]);
     plain["spec"]["routes"][0]["policy_ids"] = json!([]);
     assert!(credential_cache_warnings(&compile(&plain), false).is_empty());
+}
+
+#[test]
+fn a_standalone_document_with_a_credential_set_is_refused() {
+    let mut doc = doc("reject");
+    let listener = &mut doc["spec"]["listeners"][0];
+    listener["protocol"] = json!("HTTPS");
+    listener["tls"] = json!({
+        "certificate_file": "/etc/gateway/a.pem", "private_key_file": "/etc/gateway/a.key"
+    });
+    listener["client_auth"] = json!({"ca_file": "/etc/gateway/ca.pem"});
+    doc["spec"]["credential_sets"] = json!([{"id": "certs", "kind": "client_cert"}]);
+    doc["spec"]["policies"] = json!([
+        {"id": "mtls", "kind": "client_cert", "credential_set": "certs",
+         "allow_any_authenticated": true}
+    ]);
+    doc["spec"]["routes"][0]["policy_ids"] = json!(["mtls"]);
+    let config = compile(&doc);
+    let found: Vec<(&str, String)> = unavailable_capabilities_in(&config, Mode::Standalone)
+        .into_iter()
+        .map(|p| (p.code, p.pointer))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (CAPABILITY_UNAVAILABLE, "/spec/credential_sets".to_string()),
+            (
+                CAPABILITY_UNAVAILABLE,
+                "/spec/policies/0/credential_set".to_string()
+            ),
+        ]
+    );
+    assert!(unavailable_capabilities_in(&config, Mode::Managed).is_empty());
+    // The same policy with its mappings in the document needs nothing.
+    doc["spec"]["credential_sets"] = json!([]);
+    doc["spec"]["policies"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("credential_set");
+    doc["spec"]["policies"][0]["mappings"] =
+        json!([{"san_uri": "spiffe://acme/orders", "consumer": "orders"}]);
+    assert!(unavailable_capabilities_in(&compile(&doc), Mode::Standalone).is_empty());
 }

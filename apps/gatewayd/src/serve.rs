@@ -62,11 +62,12 @@ pub(crate) const CAPABILITIES: [&str; 25] = [
 
 /// Listed by a managed node only: the standalone `/v1/status` never claims
 /// them. `introspection` is one: its client credentials are secret references.
-pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 5] = [
+pub(crate) const MANAGED_ONLY_CAPABILITIES: [&str; 6] = [
     "secret_bundle",
     "kubernetes_source",
     "credential_sets",
     "api_key",
+    "client_cert_sets",
     "introspection",
 ];
 
@@ -1419,6 +1420,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_downstream_client_certificate_names_are_listed_by_every_node_and_the_managed_one_by_managed_nodes()
+     {
+        // A standalone node refuses `credential_set` and must not claim to
+        // enforce it; a managed node lists the name. Presence only.
+        assert!(!CAPABILITIES.contains(&"client_cert_sets"));
+        assert!(MANAGED_ONLY_CAPABILITIES.contains(&"client_cert_sets"));
+        for name in ["client_auth", "client_cert"] {
+            assert!(CAPABILITIES.contains(&name), "{name} is not listed");
+        }
+    }
+
     /// A self-signed CA certificate and its key, valid for `days` days.
     fn self_signed(name: &str, days: u32) -> (Vec<u8>, Vec<u8>) {
         use openssl::asn1::Asn1Time;
@@ -1534,6 +1547,7 @@ mod tests {
             "kubernetes_source",
             "credential_sets",
             "api_key",
+            "client_cert_sets",
             "introspection",
         ] {
             assert!(MANAGED_ONLY_CAPABILITIES.contains(&name), "{name}");

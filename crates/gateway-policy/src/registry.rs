@@ -22,7 +22,9 @@ use openssl::memcmp;
 use openssl::pkey::{PKey, Private};
 
 use crate::api_key::{self, LookupId, ParsedKey};
-use crate::credential_set::{ConsumerRecord, Delta, Digest, FullSet, Nack, SetData};
+use crate::credential_set::{
+    ConsumerRecord, Delta, Denied, Digest, FullSet, HASH_BYTES, MatchKind, Nack, SetData, SetKind,
+};
 
 /// What survives a restart: the fence and the revocations, nothing else.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +32,9 @@ pub struct Fence {
     pub epoch: u64,
     pub generation: u64,
     pub tombstones: BTreeMap<LookupId, i64>,
+    /// Certificate and key hashes a client-certificate set revoked, with the
+    /// time they stop mattering at. Empty for an API-key set.
+    pub denied: BTreeMap<Denied, i64>,
 }
 
 /// What one handle holds in memory.
@@ -41,6 +46,66 @@ pub struct Held {
     pub data: SetData,
     /// Revocations this node remembers that the set no longer lists.
     remembered: HashMap<LookupId, i64>,
+    /// Every hash refused in a client-certificate set: the set's own deny
+    /// list and those the fence remembers that the set no longer lists.
+    denied: HashMap<Denied, i64>,
+    /// The entries of a client-certificate set by what they match.
+    index: CertIndex,
+}
+
+/// Entry ids by match value, one table per kind (spki, uri, dns), so that a
+/// request looks values up by reference and builds nothing.
+#[derive(Debug, Default)]
+struct CertIndex {
+    by_value: [HashMap<Box<[u8]>, Vec<LookupId>>; 3],
+}
+
+impl CertIndex {
+    fn build(data: &SetData) -> Self {
+        let mut index = Self::default();
+        for entry in data.certs.values() {
+            index.by_value[entry.kind.rank() as usize]
+                .entry(Box::from(&entry.value[..]))
+                .or_default()
+                .push(entry.id);
+        }
+        index
+    }
+
+    fn ids(&self, kind: MatchKind, value: &[u8]) -> &[LookupId] {
+        let slot = match kind {
+            MatchKind::SpkiSha256 => 0,
+            MatchKind::SanUri => 1,
+            MatchKind::SanDns => 2,
+        };
+        self.by_value[slot].get(value).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A certificate an entry of a set names, and how strongly.
+#[derive(Debug, Clone)]
+pub struct CertMatch {
+    pub consumer: ConsumerRecord,
+    /// The strongest kind that matched: the key hash, then the URI, then the
+    /// name.
+    pub strongest: MatchKind,
+}
+
+/// The answer of [`KeySetHandle::check_cert`]: refused by the deny list, or what the
+/// entries say.
+#[derive(Debug, Clone)]
+pub enum CertCheck {
+    Revoked,
+    Resolved(CertResolution),
+}
+
+#[derive(Debug, Clone)]
+pub enum CertResolution {
+    /// No unexpired entry names the certificate.
+    Unmapped,
+    /// Entries of two different consumers name it.
+    Ambiguous,
+    Matched(CertMatch),
 }
 
 /// Why a presented key failed. Closed; the client sees one 401 for all.
@@ -266,7 +331,7 @@ impl KeySetHandle {
             key_set: self.id.clone(),
             epoch: held.as_ref().map_or(0, |h| h.epoch),
             generation: held.as_ref().map_or(0, |h| h.generation),
-            entries: held.as_ref().map_or(0, |h| h.data.credentials.len()),
+            entries: held.as_ref().map_or(0, |h| entries_of(h)),
             age: self.age(now),
         }
     }
@@ -301,6 +366,60 @@ impl KeySetHandle {
         })
     }
 
+    /// What kind of set is held, `None` before the first set.
+    pub fn kind(&self) -> Option<SetKind> {
+        self.held.load().as_ref().map(|h| h.data.kind)
+    }
+
+    /// The entries of a client-certificate set that name a certificate with
+    /// this key hash, these URIs and these DNS names, unexpired at `now_unix`.
+    /// Entries of one consumer agree; entries of two consumers are
+    /// ambiguous. A set that is not a client-certificate set names nothing.
+    pub fn resolve_cert(
+        &self,
+        spki_sha256: &[u8; HASH_BYTES],
+        uris: &[String],
+        dns: &[String],
+        now_unix: i64,
+    ) -> CertResolution {
+        resolve_in(self.held.load().as_ref(), spki_sha256, uris, dns, now_unix)
+    }
+
+    /// Whether the certificate or its key is on the deny list, which is the
+    /// set's own and what this node remembers of earlier ones.
+    pub fn is_cert_revoked(
+        &self,
+        cert_sha256: &[u8; HASH_BYTES],
+        spki_sha256: &[u8; HASH_BYTES],
+        now_unix: i64,
+    ) -> bool {
+        revoked_in(
+            self.held.load().as_ref(),
+            cert_sha256,
+            spki_sha256,
+            now_unix,
+        )
+    }
+
+    /// The deny list and then the entries, both read from one snapshot of the
+    /// set, so a delta that lands between the two reads cannot give an answer
+    /// that neither generation gives.
+    pub fn check_cert(
+        &self,
+        cert_sha256: &[u8; HASH_BYTES],
+        spki_sha256: &[u8; HASH_BYTES],
+        uris: &[String],
+        dns: &[String],
+        now_unix: i64,
+    ) -> CertCheck {
+        let held = self.held.load();
+        let held = held.as_ref();
+        if revoked_in(held, cert_sha256, spki_sha256, now_unix) {
+            return CertCheck::Revoked;
+        }
+        CertCheck::Resolved(resolve_in(held, spki_sha256, uris, dns, now_unix))
+    }
+
     /// Nothing uses this handle and nothing in it still protects anything:
     /// only the registry holds it (no generation declares the set and no
     /// message is being applied to it), it holds no set, and every tombstone
@@ -310,13 +429,11 @@ impl KeySetHandle {
     /// registry map locked, which is the only place the map's `Arc` is
     /// cloned, so the count cannot grow while it is read.
     fn idle(self: &Arc<Self>, now_unix: i64) -> bool {
-        Arc::strong_count(self) == 1
-            && self.held.load().is_none()
-            && self
-                .fence()
-                .tombstones
-                .values()
-                .all(|until| *until <= now_unix)
+        Arc::strong_count(self) == 1 && self.held.load().is_none() && {
+            let fence = self.fence();
+            fence.tombstones.values().all(|until| *until <= now_unix)
+                && fence.denied.values().all(|until| *until <= now_unix)
+        }
     }
 
     fn why_not(&self, held: &Held, id: &LookupId) -> KeyFailure {
@@ -356,6 +473,7 @@ impl KeySetHandle {
         let _apply = self.apply.lock().unwrap_or_else(|e| e.into_inner());
         let fence = self.fence();
         let mut data = full.data;
+        data.qualify();
         data.prune(full.issued_at);
         if data.digest() != full.content_sha256 {
             return Err(Nack::SetInvalid("the set does not match its digest"));
@@ -363,6 +481,11 @@ impl KeySetHandle {
         data.validate()?;
         match self.held.load().as_ref() {
             Some(held) => {
+                // A key set keeps its kind: a full set of the other kind is
+                // not a newer version of it.
+                if data.kind != held.data.kind {
+                    return Err(Nack::SetInvalid("the kind of the set changed"));
+                }
                 if full.epoch < held.epoch {
                     return Err(Nack::EpochStale);
                 }
@@ -474,18 +597,35 @@ impl KeySetHandle {
             epoch,
             generation,
             tombstones: fence.tombstones.clone(),
+            denied: fence.denied.clone(),
         };
         next.tombstones.retain(|_, until| *until > issued_at);
+        next.denied.retain(|_, until| *until > issued_at);
+        // A shorter time from the set never shortens what this node
+        // remembers: the later of the two stands.
         for (id, until) in &data.tombstones {
-            next.tombstones.insert(*id, *until);
+            next.tombstones
+                .entry(*id)
+                .and_modify(|held| *held = (*held).max(*until))
+                .or_insert(*until);
+        }
+        for (hash, until) in &data.denied {
+            next.denied
+                .entry(*hash)
+                .and_modify(|held| *held = (*held).max(*until))
+                .or_insert(*until);
         }
         let mut resurrected = 0;
-        data.credentials.retain(|id, _| {
+        let mut still_revoked = |id: &LookupId| {
             let revoked = next.tombstones.contains_key(id) && !data.tombstones.contains_key(id);
             resurrected += usize::from(revoked);
             !revoked
-        });
-        if next.tombstones.len() > 2 * crate::credential_set::MAX_CREDENTIALS {
+        };
+        data.credentials.retain(|id, _| still_revoked(id));
+        data.certs.retain(|id, _| still_revoked(id));
+        // The fence holds at most what a set may hold of its own and as much
+        // again that the set no longer lists.
+        if next.tombstones.len() + next.denied.len() > 2 * crate::credential_set::MAX_CREDENTIALS {
             return Err(Nack::TooLarge);
         }
         // The gate covers the write and the store of this set's fence: a
@@ -505,6 +645,8 @@ impl KeySetHandle {
             epoch,
             generation,
             digest,
+            index: CertIndex::build(&data),
+            denied: next.denied.iter().map(|(h, u)| (*h, *u)).collect(),
             data,
             remembered,
         };
@@ -517,11 +659,74 @@ impl KeySetHandle {
     }
 }
 
+fn resolve_in(
+    held: Option<&Arc<Held>>,
+    spki_sha256: &[u8; HASH_BYTES],
+    uris: &[String],
+    dns: &[String],
+    now_unix: i64,
+) -> CertResolution {
+    let Some(held) = held.filter(|h| h.data.kind == SetKind::ClientCert) else {
+        return CertResolution::Unmapped;
+    };
+    let probes = std::iter::once((MatchKind::SpkiSha256, &spki_sha256[..]))
+        .chain(uris.iter().map(|u| (MatchKind::SanUri, u.as_bytes())))
+        .chain(dns.iter().map(|d| (MatchKind::SanDns, d.as_bytes())));
+    let mut consumer: Option<&Arc<str>> = None;
+    let mut strongest: Option<MatchKind> = None;
+    for (kind, value) in probes {
+        for id in held.index.ids(kind, value) {
+            let Some(entry) = held.data.certs.get(id) else {
+                continue;
+            };
+            if entry.expires_at <= now_unix {
+                continue;
+            }
+            match consumer {
+                None => consumer = Some(&entry.consumer),
+                Some(first) if *first != entry.consumer => return CertResolution::Ambiguous,
+                Some(_) => {}
+            }
+            if strongest.is_none_or(|s| kind.rank() < s.rank()) {
+                strongest = Some(kind);
+            }
+        }
+    }
+    match (consumer, strongest) {
+        (Some(id), Some(strongest)) => match held.data.consumers.get(id) {
+            Some(consumer) => CertResolution::Matched(CertMatch {
+                consumer: consumer.clone(),
+                strongest,
+            }),
+            None => CertResolution::Unmapped,
+        },
+        _ => CertResolution::Unmapped,
+    }
+}
+
+fn revoked_in(
+    held: Option<&Arc<Held>>,
+    cert_sha256: &[u8; HASH_BYTES],
+    spki_sha256: &[u8; HASH_BYTES],
+    now_unix: i64,
+) -> bool {
+    let Some(held) = held else {
+        return false;
+    };
+    [Denied::cert(*cert_sha256), Denied::spki(*spki_sha256)]
+        .iter()
+        .any(|hash| held.denied.get(hash).is_some_and(|until| *until > now_unix))
+}
+
+fn entries_of(held: &Held) -> usize {
+    held.data.credentials.len() + held.data.certs.len()
+}
+
 fn applied(held: &Held, resurrected: usize, unchanged: bool) -> Applied {
     Applied {
         epoch: held.epoch,
         generation: held.generation,
-        entries: held.data.credentials.len(),
+        entries: entries_of(held),
         resurrected,
         unchanged,
     }
@@ -638,9 +843,10 @@ impl CredentialRegistry {
                 // names expired by itself.
                 let mut fence = h.fence();
                 fence.tombstones.retain(|_, until| *until > unix);
+                fence.denied.retain(|_, until| *until > unix);
                 (h.id.clone(), fence)
             })
-            .filter(|(_, f)| f.generation > 0 || !f.tombstones.is_empty())
+            .filter(|(_, f)| f.generation > 0 || !f.tombstones.is_empty() || !f.denied.is_empty())
             .collect();
         out.insert(id.to_string(), replacement.clone());
         out
@@ -989,6 +1195,7 @@ mod tests {
             epoch: 1,
             generation: 2,
             tombstones: BTreeMap::from([([1; 10], unix_now() + 3_600)]),
+            ..Fence::default()
         }
     }
 
@@ -1035,6 +1242,7 @@ mod tests {
                     epoch: 1,
                     generation: 7,
                     tombstones: BTreeMap::from([([2; 10], 3_000)]),
+                    ..Fence::default()
                 });
         }
         assert_eq!(registry.len(), MAX_KEY_SETS);
@@ -1058,6 +1266,46 @@ mod tests {
         }
         assert_eq!(restarted.len(), 1);
         assert_eq!(restarted.try_channel("new").unwrap().fence().generation, 1);
+    }
+
+    /// The fence holds at most 20,000 records of both kinds together: a set
+    /// that would take it past that is refused and the old state stays, even
+    /// when no id tombstone is involved (remembered certificate hashes count).
+    #[test]
+    fn the_fence_bound_counts_remembered_certificate_hashes_with_the_tombstones() {
+        let hash = |n: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            bytes
+        };
+        let remembered = |count: u32| Fence {
+            epoch: 1,
+            generation: 1,
+            tombstones: BTreeMap::new(),
+            denied: (0..count).map(|n| (Denied::cert(hash(n)), 5_000)).collect(),
+        };
+        let one_more = || {
+            let mut data = SetData::client_cert();
+            data.denied.insert(Denied::spki(hash(0)), 5_000);
+            full(1, 2, data)
+        };
+        let max = u32::try_from(2 * crate::credential_set::MAX_CREDENTIALS).unwrap();
+
+        let registry = CredentialRegistry::new();
+        let full_fence = registry.channel("certs");
+        full_fence.restore(remembered(max));
+        assert_eq!(
+            full_fence.apply_full(one_more(), &mut ok, Instant::now()),
+            Err(Nack::TooLarge)
+        );
+        assert_eq!(full_fence.held_state(), None);
+
+        let room_left = registry.channel("more-certs");
+        room_left.restore(remembered(max - 1));
+        room_left
+            .apply_full(one_more(), &mut ok, Instant::now())
+            .unwrap();
+        assert_eq!(room_left.held_state(), Some((1, 2)));
     }
 
     /// A handle a generation declares, one that holds a set, and one whose

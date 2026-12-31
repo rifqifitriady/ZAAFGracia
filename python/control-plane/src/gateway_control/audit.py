@@ -65,6 +65,10 @@ DETAIL_KEYS = frozenset(
         "expires_at",
         "overlap_seconds",
         "revoked_credentials",
+        # certificate matches and revocations: what is matched and its kind, never a value beyond a hash prefix
+        "match_kind",
+        "revocation_kind",
+        "hash_prefix",
     }
 )
 MAX_ERROR_CODES = 20

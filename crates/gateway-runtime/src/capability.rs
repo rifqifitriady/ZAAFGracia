@@ -5,8 +5,9 @@
 //! capabilities, and warns about configured values it does not apply yet.
 //! JWT and rate-limit policies, JWT identity and authorization policies, Lua
 //! plugins and Python plugins are enforced by this build. Credential sets,
-//! API key policies and introspection policies are enforced by a managed node
-//! only: a standalone process refuses them. The response cache
+//! API key policies, client_cert policies with a `credential_set` and
+//! introspection policies are enforced by a managed node only: a standalone
+//! process refuses them. The response cache
 //! is enforced for public responses only: a `partition` other than `none`
 //! needs the identity work of E2 and is refused until then.
 
@@ -23,8 +24,9 @@ pub const AUTHORIZATION_NOT_BOUND: &str = "AUTHORIZATION_NOT_BOUND";
 pub const CREDENTIAL_STALE_ACCEPT: &str = "CREDENTIAL_STALE_ACCEPT";
 
 /// A managed node declares key sets and has no cache: after a restart it
-/// forgets which credentials were revoked, and every route that binds a key
-/// answers 503 until the control plane is reachable again.
+/// forgets which credentials and certificate hashes were revoked, and every
+/// route that binds a key set (API keys or client certificates) answers 503
+/// until the control plane is reachable again.
 pub const CREDENTIALS_NOT_PERSISTED: &str = "CREDENTIALS_NOT_PERSISTED";
 /// A plugin server may accept more concurrent calls than the whole gateway.
 pub const PLUGIN_SERVER_CAPACITY: &str = "PLUGIN_SERVER_CAPACITY";
@@ -82,21 +84,27 @@ pub fn unavailable_capabilities_in(config: &CompiledConfig, mode: Mode) -> Vec<P
             ));
         }
         for (i, policy) in spec.policies.iter().enumerate() {
-            if matches!(policy, Policy::ApiKey(_)) {
-                problems.push(Problem::new(
+            match policy {
+                Policy::ApiKey(_) => problems.push(Problem::new(
                     CAPABILITY_UNAVAILABLE,
                     format!("/spec/policies/{i}"),
                     "an api_key policy needs a managed node: the control plane sends the keys",
-                ));
-            }
-            // The client credentials of an introspection policy are secret
-            // references, and a standalone process has no bundle to resolve them from.
-            if matches!(policy, Policy::Introspection(_)) {
-                problems.push(Problem::new(
+                )),
+                Policy::ClientCert(cert) if cert.credential_set.is_some() => {
+                    problems.push(Problem::new(
+                        CAPABILITY_UNAVAILABLE,
+                        format!("/spec/policies/{i}/credential_set"),
+                        "a client_cert policy with credential_set needs a managed node: the control plane sends the certificates",
+                    ))
+                }
+                // The client credentials of an introspection policy are secret
+                // references, and a standalone process has no bundle to resolve them from.
+                Policy::Introspection(_) => problems.push(Problem::new(
                     CAPABILITY_UNAVAILABLE,
                     format!("/spec/policies/{i}"),
                     "an introspection policy needs a managed node: its client credentials are secret references",
-                ));
+                )),
+                _ => {}
             }
         }
         for (i, listener) in config.listeners.iter().enumerate() {
@@ -201,7 +209,7 @@ pub fn credential_cache_warnings(config: &CompiledConfig, cache_enabled: bool) -
     vec![Problem::new(
         CREDENTIALS_NOT_PERSISTED,
         "/spec/credential_sets",
-        "the node cache is off: a restart forgets which credentials were revoked, and routes that bind an API key answer 503 until the control plane is reachable again",
+        "the node cache is off: a restart forgets which credentials and certificate hashes were revoked, and routes that bind a key set answer 503 until the control plane is reachable again",
     )]
 }
 

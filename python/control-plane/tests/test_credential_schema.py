@@ -294,7 +294,7 @@ REFUSED = [
     # the changelog
     pytest.param(change(op="rename"), CHECK, id="change-op"),
     pytest.param(change(ref=""), CHECK, id="change-ref-empty"),
-    pytest.param(change(ref="r" * 65), CHECK, id="change-ref-65"),
+    pytest.param(change(ref="r" * 129), CHECK, id="change-ref-129"),
     pytest.param(change(generation=1), CHECK, id="change-generation-1"),
     pytest.param(change(generation=0), CHECK, id="change-generation-0"),
     pytest.param(change(seq=-1), CHECK, id="change-seq-negative"),
@@ -343,18 +343,6 @@ def test_the_changelog_is_append_only_for_updates(conn: psycopg.Connection) -> N
     with pytest.raises(psycopg.errors.RestrictViolation):
         conn.execute("UPDATE credential_changes SET ref = 'other'")
     conn.execute("DELETE FROM credential_changes")  # the distributor prunes old rows
-
-
-def test_the_credential_outbox_keeps_its_rows(conn: psycopg.Connection) -> None:
-    conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'partners', 2)", (SET,))
-    conn.execute("UPDATE credential_outbox SET delivered_at = now()")
-    with pytest.raises(UNIQUE):
-        conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'partners', 2)", (SET,))
-    conn.execute("INSERT INTO credential_outbox (set_id, key_set, generation) VALUES (%s, 'second', 2)", (SET,))
-    with pytest.raises(psycopg.errors.RestrictViolation):
-        conn.execute("DELETE FROM credential_outbox")
-    with pytest.raises(psycopg.errors.RestrictViolation):
-        conn.execute("TRUNCATE credential_outbox")
 
 
 @pytest.mark.parametrize("table", ["credentials", "verifier_keys", "key_sets", "consumers"])

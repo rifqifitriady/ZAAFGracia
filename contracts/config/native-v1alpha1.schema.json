@@ -1605,6 +1605,10 @@
                 "additionalProperties": false
               }
             },
+            "credential_set": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,62}$"
+            },
             "revoked": {
               "type": "array",
               "maxItems": 1000,
@@ -1666,10 +1670,44 @@
               "additionalProperties": false
             }
           },
+          "oneOf": [
+            {
+              "required": [
+                "mappings"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "credential_set"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "required": [
+                "credential_set"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "mappings"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "revoked"
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
           "required": [
             "id",
-            "kind",
-            "mappings"
+            "kind"
           ],
           "additionalProperties": false
         },

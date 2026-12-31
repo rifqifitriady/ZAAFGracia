@@ -23,8 +23,9 @@ NAMES = (
     "jwt_identity", "authorization",
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
     "credential_sets", "api_key",  # the credential channel, and the `api_key` policy kind
-    "jwt_profile",  # E2c: `token_profile` and `required_claims` of a `jwt` policy.
-    "introspection",  # E2c: the `introspection` policy kind. Listed by a managed gatewayd only.
+    "client_cert_sets",  # a `client_cert` policy that names a key set; listed by a managed gatewayd only.
+    "jwt_profile",  # `token_profile` and `required_claims` of a `jwt` policy.
+    "introspection",  # the `introspection` policy kind. Listed by a managed gatewayd only.
 )
 
 # The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
@@ -107,7 +108,15 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("credential_sets")
     if "api_key" in kinds:
         required.append("api_key")
-    # E2c: two more `jwt` fields, and the `introspection` kind, are unknown to a node without E2c.
+    # A `client_cert` policy with `credential_set` reads a key set of certificates: the field is unknown to a node
+    # without the dynamic form, and the set needs the channel, which `credential_sets` already requires.
+    # A declared set of that kind is offered to a node only when it can hold it, so the declaration alone requires the
+    # name even while no policy binds the set yet.
+    if any(
+        policy.get("kind") == "client_cert" and "credential_set" in policy for policy in _objects(spec.get("policies"))
+    ) or any(declared.get("kind") == "client_cert" for declared in _objects(spec.get("credential_sets"))):
+        required.append("client_cert_sets")
+    # Two more `jwt` fields, and the `introspection` kind, are unknown to an older node, which would NACK the document.
     if any(policy.get("kind") == "jwt" and any(field in policy for field in JWT_PROFILE_FIELDS) for policy in _objects(spec.get("policies"))):
         required.append("jwt_profile")
     if "introspection" in kinds:

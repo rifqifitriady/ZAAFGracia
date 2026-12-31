@@ -623,6 +623,24 @@ A node keeps a key set only while its desired or the newest published revision d
 
 **Upgrading (migration 0005).** Apply it (`gateway-control migrate`) and restart every API instance and the distributor, as for 0004; there is no down-migration, so take a backup first. Creating a key needs the `secrets` section (verifier keys are encrypted under its key). Upgrade the control plane before the nodes: a node without the `credential_sets` capability is shown `incompatible` for a document that uses key sets.
 
+**Migration 0006.** It drops the `credential_outbox` table that 0005 created: nothing read it, since a key set change reaches nodes through `key_sets.generation`, the changelog and `NOTIFY gateway_control_credentials`. Apply it the same way; no other table changes.
+
+## Client certificate key sets (E2d)
+
+A key set of kind `client_cert` (`POST /key-sets` with `"kind":"client_cert"`; the kind never changes, it takes no verifier key and needs no `secrets` section) holds consumers, registered certificate matches and revocations. It uses the same generation, change log, audit trail and credential channel as an API key set. A client certificate has no secret half, so nothing is shown once.
+
+| Endpoint | Role | Notes |
+|---|---|---|
+| `GET /key-sets/{k}/cert-credentials` | viewer | the registered matches with their state |
+| `POST /key-sets/{k}/cert-credentials` | publisher | body `{"consumer","match_kind","match_value","expires_at"}`, `match_kind` `san_uri`, `san_dns` or `spki_sha256`; the value follows the node's grammar (422 `request_invalid` at `/match_value`); `expires_at` at most the key set's `max_lifetime_days` ahead; 409 `credential_limit` (10 active per consumer) and `credential_set_full` |
+| `POST /key-sets/{k}/cert-credentials/{id}/revoke` | publisher | removes the match (the certificate is then `unmapped`); final, idempotent, never refused for size |
+| `GET /key-sets/{k}/cert-revocations` | viewer | the certificate and key hashes that are refused |
+| `POST /key-sets/{k}/cert-revocations` | publisher | body `{"kind","value","until"}`, `kind` `cert_sha256` or `spki_sha256`, `value` 64 lower-case hex; `until` from one minute to 1,830 days ahead (not bounded by `max_lifetime_days`); idempotent; a later `until` extends; counts toward the 10,000 per key set; 409 `credential_set_full` |
+
+Every endpoint of the other kind answers 409 `key_set_kind_mismatch` in both directions (the API key endpoints on a client-certificate set, including the credential list, and these on an API key set). A set that would pass 1.8 MiB serialized is refused with 409 `credential_set_full`; the size is estimated from the real lengths of the match values (a URI of 512 characters counts 576 bytes). The audit actions are `cert_credential.create`, `cert_credential.revoke` and `cert_revocation.create`; a row holds the entry id, the consumer, the match kind or revocation kind, the expiry and, for a hash, its first 16 characters; a URI, a DNS name and a whole hash are never written. A node that does not list `client_cert_sets` is never sent the set: the distributor leaves it out of that node's lane and a revision that needs it is `incompatible` for the node.
+
+**Migration 0007.** It adds the tables `cert_credentials` and `cert_revocations`. On tables that exist it changes `key_sets` (the kind `client_cert` is accepted, the kind can no longer change), refuses rows of a client-certificate set in `credentials` and `verifier_keys`, and widens the operation list and the `ref` bound (128 characters) of `credential_changes`. Apply it with `gateway-control migrate` and restart every API instance and the distributor, as for 0005; there is no down-migration, so take a backup first. Upgrade the control plane first, then the nodes, before publishing a document that declares a client-certificate set.
+
 ## Set policy
 
 `GET /api/v1/deployment-sets/{id}/policy` (viewer) returns `{set_id, canary_soak_seconds,

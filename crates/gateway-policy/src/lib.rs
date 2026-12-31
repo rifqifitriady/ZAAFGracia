@@ -19,7 +19,8 @@ pub mod registry;
 
 pub use authorization::Authorization;
 pub use client_cert::{
-    ClientCertEvidence, ClientCertInfo, ClientCertReason, ClientCertRules, MAX_SANS, TrustStamp,
+    ClientCertEvidence, ClientCertInfo, ClientCertReason, ClientCertRules, MAX_SANS, SetFailure,
+    TrustStamp,
 };
 pub use decision::{KeyReason, Rejection};
 pub use identity::{

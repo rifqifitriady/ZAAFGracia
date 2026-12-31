@@ -342,7 +342,7 @@ def test_the_hold_is_written_after_the_failure_is_handled_so_no_opened_value_sta
     )
     snapshot = SetSnapshot(uuid4(), 1, 1, b"\x00" * 32, b"{}", (), None, pins)
     d = SimpleNamespace(gate=AlwaysServing(), secrets=SimpleNamespace(open_value=open_value), status=SimpleNamespace(held=write_hold))
-    session = SimpleNamespace(node_id="edge-1", set_id=snapshot.set_id, held=None)
+    session = SimpleNamespace(node_id="edge-1", set_id=snapshot.set_id, held=None, is_desired=lambda s: s is snapshot)
     assert asyncio.run(server_module._send(d, session, snapshot, None)) is None  # type: ignore[arg-type]
     assert handled == [None]
     assert session.held == snapshot.key

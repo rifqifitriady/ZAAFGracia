@@ -46,6 +46,9 @@ clientCert.title = 'ClientCertPolicy';
 clientCert.properties.mappings.items.title = 'CertMapping';
 clientCert.properties.revoked.items.title = 'CertRevocation';
 clientCert.properties.identity.title = 'ClientCertIdentity';
+// "rows or a key set, never both" is a oneOf of required clauses: enforced by Ajv and Rust, left out
+// of the generated type so ClientCertPolicy stays a plain interface (no index signature).
+delete clientCert.oneOf;
 delete clientCert.properties.mappings.items.oneOf;
 delete clientCert.properties.revoked.items.oneOf;
 delete clientCert.properties.mappings.maxItems;

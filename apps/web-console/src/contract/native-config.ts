@@ -1177,7 +1177,8 @@ export interface ApiKeyIdentity {
 export interface ClientCertPolicy {
   id: string;
   kind: 'client_cert';
-  mappings: CertMapping[];
+  mappings?: CertMapping[];
+  credential_set?: string;
   revoked?: CertRevocation[];
   allow_any_authenticated?: boolean;
   identity?: ClientCertIdentity;

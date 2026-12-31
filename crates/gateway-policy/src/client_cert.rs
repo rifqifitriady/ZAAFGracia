@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gateway_config::{ClientCertPolicy, DEFAULT_TENANT};
 
+use crate::credential_set::HASH_BYTES;
 use crate::identity::{AuthMethod, Identity};
+use crate::registry::{Availability, CertCheck, CertResolution, CredentialRegistry, KeySetHandle};
 
 /// Most URI and most DNS subject alternative names one certificate may carry.
 /// A certificate with more is refused when it is read (fail closed).
@@ -140,10 +142,26 @@ struct Row {
     roles: Arc<[String]>,
 }
 
+/// Why a certificate of a policy that names a key set did not authenticate
+/// the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetFailure {
+    /// A refusal of the certificate itself: a 401.
+    Refused(ClientCertReason),
+    /// The key set has not arrived: a 503.
+    Unavailable,
+    /// The key set is older than the node accepts: a 503.
+    Stale,
+}
+
 /// A `client_cert` policy ready to evaluate: the mapping rows indexed by the
-/// value they match, and the revoked fingerprints.
+/// value they match, and the revoked fingerprints; or, for a policy that
+/// names a key set, the handle that holds them.
 #[derive(Debug, Clone)]
 pub struct ClientCertRules {
+    /// The key set of a policy with `credential_set`. Its entries, consumers
+    /// and revocations replace the rows below, which are then empty.
+    set: Option<Arc<KeySetHandle>>,
     rows: Vec<Row>,
     by_spki: HashMap<String, Vec<usize>>,
     by_uri: HashMap<String, Vec<usize>>,
@@ -160,10 +178,33 @@ fn sorted(values: &[String]) -> Arc<[String]> {
     v.into()
 }
 
+fn unhex32(text: &str) -> Option<[u8; HASH_BYTES]> {
+    if text.len() != 2 * HASH_BYTES {
+        return None;
+    }
+    let mut out = [0u8; HASH_BYTES];
+    for (i, pair) in text.as_bytes().chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
 impl ClientCertRules {
+    /// `from_config_in` with the registry of this process.
     pub fn from_config(policy: &ClientCertPolicy) -> Self {
+        Self::from_config_in(policy, crate::registry::credential_registry())
+    }
+
+    /// A policy with `credential_set` holds the handle of that set in
+    /// `registry`; one without builds its rows from the document.
+    pub fn from_config_in(policy: &ClientCertPolicy, registry: &CredentialRegistry) -> Self {
+        let mappings = policy.mappings.as_deref().unwrap_or_default();
         let mut rules = Self {
-            rows: Vec::with_capacity(policy.mappings.len()),
+            set: policy
+                .credential_set
+                .as_deref()
+                .map(|id| registry.attach(id)),
+            rows: Vec::with_capacity(mappings.len()),
             by_spki: HashMap::new(),
             by_uri: HashMap::new(),
             by_dns: HashMap::new(),
@@ -175,7 +216,7 @@ impl ClientCertRules {
                 .and_then(|i| i.forward)
                 .unwrap_or(false),
         };
-        for mapping in &policy.mappings {
+        for mapping in mappings {
             let strength_and_key = match (&mapping.spki_sha256, &mapping.san_uri, &mapping.san_dns)
             {
                 (Some(key), None, None) => (Strength::Spki, key),
@@ -206,7 +247,7 @@ impl ClientCertRules {
                 .or_default()
                 .push(index);
         }
-        for revoked in &policy.revoked {
+        for revoked in policy.revoked.as_deref().unwrap_or_default() {
             if let Some(hash) = &revoked.cert_sha256 {
                 rules.revoked_certs.insert(hash.clone());
             }
@@ -222,12 +263,26 @@ impl ClientCertRules {
     /// `now_unix` is the wall clock in seconds. Order of the checks: trust,
     /// expiry, revocation, mapping. A certificate that is expired and
     /// revoked is reported as expired.
+    ///
+    /// This serves the static form only (rows in the document). A policy that
+    /// names a key set must go through `authenticate_with_set`, which knows
+    /// whether the set is usable; here such a policy answers `Unmapped`,
+    /// never an identity.
     pub fn authenticate(
         &self,
         policy_id: &str,
         evidence: Option<&ClientCertEvidence>,
         now_unix: i64,
     ) -> Result<Identity, ClientCertReason> {
+        // A policy that names a key set is evaluated with the freshness of
+        // the set (`authenticate_with_set`); without it, no row exists.
+        debug_assert!(
+            self.set.is_none(),
+            "authenticate serves the static form; a key set goes through authenticate_with_set"
+        );
+        if self.set.is_some() {
+            return Err(ClientCertReason::Unmapped);
+        }
         let info = match evidence {
             None => return Err(ClientCertReason::Missing),
             Some(ClientCertEvidence::Refused(reason)) => return Err(*reason),
@@ -250,24 +305,121 @@ impl ClientCertRules {
             return Err(ClientCertReason::Revoked);
         }
         let row = self.resolve(info)?;
-        // `cert_sha256` is 64 hex characters by construction; the first 16
-        // name the certificate in logs without being the whole fingerprint.
+        Ok(self.identity(
+            policy_id,
+            info,
+            &row.consumer,
+            &row.tenant,
+            &row.scopes,
+            &row.roles,
+        ))
+    }
+
+    /// The identity of a mapped certificate. `cert_sha256` is 64 hex
+    /// characters by construction; the first 16 name the certificate in logs
+    /// without being the whole fingerprint.
+    fn identity(
+        &self,
+        policy_id: &str,
+        info: &ClientCertInfo,
+        consumer: &Arc<str>,
+        tenant: &Arc<str>,
+        scopes: &Arc<[String]>,
+        roles: &Arc<[String]>,
+    ) -> Identity {
         let prefix = info.cert_sha256.get(..16).unwrap_or(&info.cert_sha256);
-        Ok(Identity {
+        Identity {
             policy_id: policy_id.to_string(),
             method: AuthMethod::ClientCert,
             subject: prefix.to_string(),
-            consumer: Some(Arc::clone(&row.consumer)),
-            tenant: Arc::clone(&row.tenant),
-            scopes: Arc::clone(&row.scopes),
-            roles: Arc::clone(&row.roles),
+            consumer: Some(Arc::clone(consumer)),
+            tenant: Arc::clone(tenant),
+            scopes: Arc::clone(scopes),
+            roles: Arc::clone(roles),
             claims: Arc::from(Vec::new()),
             credential_id: Some(Arc::from(
                 info.cert_sha256.get(..8).unwrap_or(&info.cert_sha256),
             )),
             forward: self.forward,
             forward_credential: true,
-        })
+        }
+    }
+
+    /// The handle of the key set this policy reads, when it names one.
+    pub fn set(&self) -> Option<&Arc<KeySetHandle>> {
+        self.set.as_ref()
+    }
+
+    /// `authenticate` for a policy that names a key set. `availability` is
+    /// the set's freshness at this request. The order is the same: trust,
+    /// expiry, revocation, mapping; before them, a certificate that is
+    /// verified but cannot be checked because the set is missing or stale is
+    /// a 503, never a 401 and never an identity. A request that presents no
+    /// certificate gets the same 503 (a route bound only to this set has
+    /// nothing it could ask for).
+    pub fn authenticate_with_set(
+        &self,
+        policy_id: &str,
+        evidence: Option<&ClientCertEvidence>,
+        now_unix: i64,
+        availability: Availability,
+    ) -> Result<Identity, SetFailure> {
+        let Some(set) = &self.set else {
+            // Not a policy of a key set; fails closed.
+            return Err(SetFailure::Refused(ClientCertReason::Unmapped));
+        };
+        let unusable = match availability {
+            Availability::Pending => Some(SetFailure::Unavailable),
+            Availability::Stale => Some(SetFailure::Stale),
+            Availability::Fresh | Availability::StaleAccepted => None,
+        };
+        let info = match evidence {
+            None | Some(ClientCertEvidence::Refused(ClientCertReason::Missing)) => {
+                return Err(unusable.unwrap_or(SetFailure::Refused(ClientCertReason::Missing)));
+            }
+            Some(ClientCertEvidence::Refused(reason)) => {
+                return Err(SetFailure::Refused(*reason));
+            }
+            Some(ClientCertEvidence::Verified(info)) => info,
+        };
+        if let Some(failure) = unusable {
+            return Err(failure);
+        }
+        let refused = SetFailure::Refused;
+        if !info.trust.is_current() {
+            return Err(refused(ClientCertReason::Untrusted));
+        }
+        if info.san_uris.len() > MAX_SANS || info.san_dns.len() > MAX_SANS {
+            return Err(refused(ClientCertReason::Malformed));
+        }
+        if now_unix >= info.not_after_unix {
+            return Err(refused(ClientCertReason::Expired));
+        }
+        let (Some(cert), Some(spki)) = (unhex32(&info.cert_sha256), unhex32(&info.spki_sha256))
+        else {
+            return Err(refused(ClientCertReason::Malformed));
+        };
+        // Revocation and mapping are read from one snapshot of the set.
+        let resolution = match set.check_cert(&cert, &spki, &info.san_uris, &info.san_dns, now_unix)
+        {
+            CertCheck::Revoked => return Err(refused(ClientCertReason::Revoked)),
+            CertCheck::Resolved(resolution) => resolution,
+        };
+        match resolution {
+            CertResolution::Unmapped => Err(refused(ClientCertReason::Unmapped)),
+            CertResolution::Ambiguous => Err(refused(ClientCertReason::Ambiguous)),
+            CertResolution::Matched(found) => {
+                let consumer = found.consumer;
+                Ok(self.identity(
+                    policy_id,
+                    info,
+                    &consumer.qualified,
+                    &consumer.tenant,
+                    &consumer.scopes,
+                    &consumer.roles,
+                ))
+            }
+        }
     }
 
     /// Collects every row the certificate matches, across the three kinds.
