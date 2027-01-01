@@ -1,4 +1,4 @@
-"""Key sets, verifier keys, consumers, credentials, certificate matches and revocations (E2 spec 10.2). Values are
+"""Key sets, verifier keys, consumers, credentials, certificate matches and revocations. Values are
 verifiers and sealed keys; the secret half of an API key never reaches this module, and a certificate match has no
 secret half. Call inside a transaction.
 

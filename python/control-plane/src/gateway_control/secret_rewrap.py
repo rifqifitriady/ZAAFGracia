@@ -1,4 +1,4 @@
-"""Key rotation of stored secrets and verifier keys (E2 spec 9.8): every version's data key is wrapped again under the
+"""Key rotation of stored secrets and verifier keys: every version's data key is wrapped again under the
 active key-encryption key. The value ciphertext is not touched and not decrypted: the command needs
 the old key to unwrap a data key and the new key to wrap it, and reads no secret value. Each version
 is one statement guarded by the key id it was read with, so two runs at once, or a run during a

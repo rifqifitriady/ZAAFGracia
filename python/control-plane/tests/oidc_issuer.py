@@ -1,6 +1,6 @@
 """A fake OIDC issuer for the tests: discovery and JWKS over HTTPS on 127.0.0.1, plus token minting.
 
-The pattern of `tests/integration/jwks_server.py` (V4), extended with discovery, an ES256 key and
+The pattern of `tests/integration/jwks_server.py`, extended with discovery, an ES256 key and
 hand-built tokens (so tests can mint `alg: none`, HS256 and other tokens no library would sign).
 Keys and certificates are generated at test time; nothing is committed.
 """

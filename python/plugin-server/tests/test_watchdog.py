@@ -1,4 +1,4 @@
-"""systemd notification and the loop watchdog (C4 spec sections 5.3 and 14)."""
+"""systemd notification and the loop watchdog."""
 
 from __future__ import annotations
 

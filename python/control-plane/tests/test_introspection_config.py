@@ -1,5 +1,5 @@
 """Token introspection in the control plane: the secret references of an `introspection` policy, the `jwt_profile` and
-`introspection` capabilities, and the `ADMIN_AUDIENCE_REUSE` refusal at publish (E2 spec 6.1, 6.3, 9.1, 11.3)."""
+`introspection` capabilities, and the `ADMIN_AUDIENCE_REUSE` refusal at publish."""
 
 from __future__ import annotations
 

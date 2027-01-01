@@ -222,7 +222,11 @@ pub(crate) fn check(config: &NativeConfig, allow_empty_tables: bool) -> Vec<Prob
                 c.length(&format!("{p}/issuer"), &j.issuer, 1, 512);
                 c.length(&format!("{p}/audience"), &j.audience, 1, 512);
                 if !j.jwks_url.starts_with("https://") {
-                    c.problem(&format!("{p}/jwks_url"), "must start with `https://`");
+                    c.problems.push(Problem::new(
+                        codes::INVALID_VALUE,
+                        format!("{p}/jwks_url"),
+                        "jwks_url must be an https URL",
+                    ));
                 }
                 c.length(&format!("{p}/jwks_url"), &j.jwks_url, 0, 2048);
                 c.range(&format!("{p}/refresh_seconds"), j.refresh_seconds, 1, 3600);

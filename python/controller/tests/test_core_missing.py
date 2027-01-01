@@ -1,4 +1,4 @@
-"""A source checkout without the distributor core stops with the command that installs it (K1 design 4.1)."""
+"""A source checkout without the distributor core stops with the command that installs it."""
 
 from __future__ import annotations
 

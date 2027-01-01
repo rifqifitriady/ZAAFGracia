@@ -1,4 +1,4 @@
-"""Rollout planning (C3 spec §4): the pure functions of `gateway_control.plan`, table by table."""
+"""Rollout planning: the pure functions of `gateway_control.plan`, table by table."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def test_the_desired_generation_of_each_node(rollout: RolloutView | None, node_i
         (["RESTART_REQUIRED", "TLS_UNAVAILABLE"], "permanent"),
         (["GENERATION_STALE"], "permanent"),
         (["INTERNAL"], "permanent"),
-        # A plugin socket outside the roots, a missing plugin server and a missing plugin (C4d) will not
+        # A plugin socket outside the roots, a missing plugin server and a missing plugin will not
         # change with a retry: none is temporary, so a rollout halts instead of waiting.
         (["PATH_NOT_ALLOWED"], "permanent"),
         (["PLUGIN_UNAVAILABLE"], "permanent"),
@@ -191,7 +191,7 @@ def test_the_gate_closes_and_the_soak_restarts(fields: dict[str, object]) -> Non
 
 def test_a_temporary_nack_changes_no_state_and_does_not_hold_a_gate_that_active_keeps_open() -> None:
     # A NACK carried by a node already on the target does not hold the gate: `evaluate` reads `active`,
-    # not `result`, for the gate. Spec-consistent because the combination cannot occur in the C2/C3
+    # not `result`, for the gate. Spec-consistent because the combination cannot occur in the
     # flow (`is_new` never resends the key a node runs; a fence's new epoch makes `active` differ).
     fields: dict[str, object] = {"result": "nack", "errors": (("RELOAD_BUSY", ""),), "active": TARGET}
     held = evaluate("canary", T0, 300, TARGET, [member(), member("c2", **fields)], T0 + timedelta(seconds=299))

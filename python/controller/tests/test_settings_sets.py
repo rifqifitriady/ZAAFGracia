@@ -1,5 +1,5 @@
 """The keys of the config file for the sets: sets, defaults, distributor, the lease, the ledger and the Secrets
-(K1 design 7.4 S1, 9.3, 10.2, 10.6 and 11.2)."""
+."""
 
 from __future__ import annotations
 

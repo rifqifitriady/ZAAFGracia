@@ -35,12 +35,12 @@ DETAIL_KEYS = frozenset(
         "subject",
         "role",
         "previous_role",
-        # C2
+        # nodes and fencing
         "node_id",
         "epoch",
         "previous_epoch",
         "reported_epochs",  # fence: [{node_id, reported_epoch}] of the nodes above the current epoch
-        # C3
+        # rollouts
         "rollout_id",
         "rollout_mode",
         "superseded_rollout_id",
@@ -53,7 +53,7 @@ DETAIL_KEYS = frozenset(
         "canary",
         "canary_soak_seconds",
         "max_stale_seconds",
-        # E2a
+        # secrets
         "secret_id",
         "secret_version",
         "secret_kind",

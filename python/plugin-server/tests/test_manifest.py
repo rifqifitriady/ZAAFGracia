@@ -1,4 +1,4 @@
-"""The manifest contract (C4 spec section 14)."""
+"""The manifest contract."""
 
 from __future__ import annotations
 

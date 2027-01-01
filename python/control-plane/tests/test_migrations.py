@@ -331,7 +331,7 @@ def test_outbox_rows_are_never_deleted(database: str) -> None:
         assert conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NOT NULL").fetchone() == (1,)
 
 
-# --- C2: 0002_distribution -----------------------------------------------------------------------
+# --- 0002_distribution -----------------------------------------------------------------------
 
 
 def test_0002_backfills_an_epoch_for_every_existing_set(empty_database: str) -> None:
@@ -413,7 +413,7 @@ def test_node_status_defaults_and_constraints(database: str) -> None:
         conn.execute("UPDATE node_status SET last_result = 'nack', compatibility = 'incompatible', last_errors = (SELECT jsonb_agg(i) FROM generate_series(1, 200) i)")
 
 
-# --- C3: 0003_rollout ----------------------------------------------------------------------------
+# --- 0003_rollout ----------------------------------------------------------------------------
 
 
 def _rollout(conn: psycopg.Connection, set_id: uuid.UUID, target: int, *, mode: str = "immediate", state: str = "promoted",

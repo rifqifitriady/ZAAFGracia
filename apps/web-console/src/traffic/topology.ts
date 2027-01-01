@@ -20,13 +20,17 @@ export interface TopoListener {
 }
 
 /**
- * One stage of a route's request pipeline. The order is the gateway's: JWT, then the local rate
- * limits in the order the route lists them, then the route's plugins in the order it lists them, a run of
- * Lua plugins or of Python plugins being one step (docs/design/specs/2026-12-13-core-v4-and-v5-design.md,
- * "Request pipeline").
+ * One stage of a route's request pipeline, in the order the map draws them: the authentication policies (JWT,
+ * introspection, API key, client certificate), then the local rate limits in the order the route lists them, then
+ * the route's plugins in the order it lists them, a run of Lua plugins or of Python plugins being one step
+ * (docs/design/specs/2026-12-13-core-v4-and-v5-design.md, "Request pipeline"). The authentication steps are drawn
+ * in a fixed order for readability: the gateway checks every credential a route binds, so no one of them is first.
  */
 export type PipelineStep =
   | { kind: 'jwt'; ids: string[] }
+  | { kind: 'introspection'; ids: string[] }
+  | { kind: 'apiKey'; ids: string[] }
+  | { kind: 'clientCert'; ids: string[] }
   | { kind: 'rateLimit'; ids: string[] }
   | { kind: 'lua'; ids: string[] }
   | { kind: 'python'; ids: string[] };
@@ -119,12 +123,22 @@ function shares<T extends { weight: number }>(items: T[]): Array<T & { share: nu
   return items.map((item) => ({ ...item, share: total > 0 ? Math.max(0, item.weight) / total : 0 }));
 }
 
+const AUTH_STEPS = [
+  ['jwt', 'jwt'],
+  ['introspection', 'introspection'],
+  ['api_key', 'apiKey'],
+  ['client_cert', 'clientCert'],
+] as const;
+
 function pipeline(route: Route, config: GatewayConfig): PipelineStep[] {
   const kindOf = (id: string) => config.spec.policies.find((p) => p.id === id)?.kind;
   const steps: PipelineStep[] = [];
-  const jwt = route.policy_ids.filter((id) => kindOf(id) === 'jwt');
+  // Every credential a route binds must verify, so no one of them comes first: they are drawn in a fixed order.
+  for (const [policyKind, stepKind] of AUTH_STEPS) {
+    const ids = route.policy_ids.filter((id) => kindOf(id) === policyKind);
+    if (ids.length > 0) steps.push({ kind: stepKind, ids });
+  }
   const limits = route.policy_ids.filter((id) => kindOf(id) === 'local_rate_limit');
-  if (jwt.length > 0) steps.push({ kind: 'jwt', ids: jwt });
   if (limits.length > 0) steps.push({ kind: 'rateLimit', ids: limits });
   for (const id of route.plugin_ids) {
     // A plugin the draft does not define is shown as the default kind, Lua.

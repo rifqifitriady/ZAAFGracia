@@ -1,4 +1,4 @@
-"""What an informer keeps of an object (K1 design section 9.2).
+"""What an informer keeps of an object.
 
 Only what reconcile reads, never the raw object. A trim function returns the kept dictionary, or None
 for an object that is not ours (another controller's class, a Gateway of another class): the informer
@@ -6,7 +6,7 @@ counts it and drops it, so a foreign object never occupies a store slot. `manage
 annotations and labels, and any status that is not ours are dropped here.
 
 The design's field list for a Gateway (9.2) omits what section 10.1 reads from a listener (`tls`) and
-what it rejects (`spec` fields it does not support), so K1b also keeps `tls` (mode, references,
+what it rejects (`spec` fields it does not support), so the trim also keeps `tls` (mode, references,
 whether options are set) and `spec.extra_fields`, which holds the names (never the values) of the spec
 fields beyond `gatewayClassName`, `listeners` and `addresses`. The presence of `allowedRoutes` is not kept.
 """

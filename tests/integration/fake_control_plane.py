@@ -1,4 +1,4 @@
-"""A fake control plane for node-side tests (C2 spec §11): a grpc.aio
+"""A fake control plane for node-side tests: a grpc.aio
 `ConfigurationService` with mutual TLS from the test CA that sends crafted
 snapshots the real distributor never produces, and records every Hello and
 ApplyResult a node sends.
@@ -57,7 +57,7 @@ def snapshot(
 ) -> pb.Snapshot:
     """A snapshot of `document` that passes every envelope check unless an
     argument says otherwise. A staleness limit also requires
-    `managed_staleness`, as the C3 distributor sends it. `secrets` come with the
+    `managed_staleness`, as the distributor sends it. `secrets` come with the
     digest of the bundle unless `secrets_sha256` says otherwise."""
     if max_stale_seconds and "managed_staleness" not in required:
         required = (*required, "managed_staleness")

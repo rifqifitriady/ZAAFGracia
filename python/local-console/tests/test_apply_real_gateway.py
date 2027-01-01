@@ -1,7 +1,7 @@
-"""Apply against a real V6 gatewayd with its admin socket (V6a + V7, merged as PR #9).
+"""Apply against a real gatewayd with its admin socket.
 
 Skipped when no gatewayd with `gatewayd status` is available (`$ZAAF_GATEWAYD`, else target/release/gatewayd).
-This file is also the proof for the "Verify after V6 / V7 merge" items of the U3 constraints: the status sha is
+This file is also the proof for the "verify after the admin server merge" items of the Apply constraints: the status sha is
 the sha of the raw file bytes, the status and reload field names, the refused request body, the CLI flags and the
 restart rules mirrored in `restart_check.py`.
 """
@@ -59,13 +59,13 @@ class Gateway:
 
 @pytest.fixture
 def gatewayd_bin() -> Path:
-    """Shadows the conftest fixture: a missing or pre-V6 binary skips this module instead of failing it."""
+    """Shadows the conftest fixture: a missing or older binary skips this module instead of failing it."""
     path = Path(os.environ.get("ZAAF_GATEWAYD", REPO_ROOT / "target" / "release" / "gatewayd"))
     if not path.is_file():
-        pytest.skip("needs a V6 gatewayd with the admin socket (set ZAAF_GATEWAYD)")
+        pytest.skip("needs a gatewayd with the admin socket (set ZAAF_GATEWAYD)")
     probe = subprocess.run([str(path), "status", "--help"], capture_output=True, timeout=10)
     if probe.returncode != 0:
-        pytest.skip("needs a V6 gatewayd with the admin socket")
+        pytest.skip("needs a gatewayd with the admin socket")
     return path
 
 
@@ -220,7 +220,7 @@ def _raw(socket_path: Path, request: bytes) -> tuple[int, dict[str, str], bytes]
     return int(lines[0].split()[1]), headers, body
 
 
-# --- Verify after V6 / V7 merge, items 1 to 5 (blocking item 1) -------------------------------------------------
+# --- Verify after the admin server merge, items 1 to 5 (blocking item 1) -------------------------------------------------
 
 
 def test_status_sha_is_the_raw_file_sha(console, real_gateway: Gateway) -> None:
@@ -240,7 +240,7 @@ def test_the_status_and_reload_field_names_are_the_ones_the_console_reads(consol
     }  # fmt: skip
     assert status["python_plugins"] == []  # no plugin servers configured
     assert status["credentials"] == []  # standalone: key sets exist only on managed nodes
-    assert status["managed"] is None  # standalone: no control plane (C2)
+    assert status["managed"] is None  # standalone: no control plane
     assert status["ready"] is True and status["shutting_down"] is False and status["last_reload"] is None
     assert {"reload"} <= set(status["capabilities"])
     ready = asyncio.run(real_gateway.admin().ready())
@@ -415,7 +415,7 @@ def test_restart_check_reads_an_ipv6_address_like_rust(start_gateway) -> None:
     assert host == "[::1]"
 
 
-# --- U3a end to end -----------------------------------------------------------------------------------------------
+# --- Apply end to end -----------------------------------------------------------------------------------------------
 
 
 def test_apply_against_real_gatewayd_is_active(console, real_gateway: Gateway) -> None:
@@ -435,7 +435,7 @@ def test_apply_against_real_gatewayd_is_active(console, real_gateway: Gateway) -
 
 
 def _edge(document: dict) -> None:
-    """E1a: listener `client_ip` and the `ip_access` and `cors` policies on the example route."""
+    """Listener `client_ip` and the `ip_access` and `cors` policies on the example route."""
     document["spec"]["listeners"][0]["client_ip"] = {"trusted_proxies": ["192.0.2.0/24"]}
     document["spec"]["policies"] += [
         {"id": "office-only", "kind": "ip_access", "allow": ["127.0.0.0/8", "::1"]},
@@ -469,7 +469,7 @@ def test_apply_edge_policies_against_real_gatewayd(console, real_gateway: Gatewa
 
 
 def _filters(document: dict) -> None:
-    """E1b: a bounded rewrite and header and query changes on the example route."""
+    """A bounded rewrite and header and query changes on the example route."""
     document["spec"]["routes"][0]["filters"] = [
         {"type": "url_rewrite", "path": {"type": "replace_prefix_match", "value": "/orders"}},
         {"type": "request_header_modifier", "set": [{"name": "x-api-version", "value": "1"}]},

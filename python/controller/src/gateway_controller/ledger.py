@@ -1,4 +1,4 @@
-"""The ledger: one ConfigMap, one entry per set, written before anything is sent (K1 design 8.3).
+"""The ledger: one ConfigMap, one entry per set, written before anything is sent.
 
 The entry says which `(epoch, generation)` a set's current content has, so a restart or a new leader
 continues the numbering a node already holds. Only the leader writes, always as a compare-and-swap on

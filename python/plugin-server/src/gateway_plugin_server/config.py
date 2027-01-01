@@ -9,7 +9,7 @@ from .strict_json import DuplicateKeyError, JSONDocumentError, loads_strict
 
 MAX_CONFIG_BYTES = 65536
 
-# The bounds are the gateway's `plugin_servers[]` bounds (C4 spec section 6.1), so a
+# The bounds are the gateway's `plugin_servers[]` bounds, so a
 # value the gateway accepts is a value this server accepts.
 MAX_IN_FLIGHT = (1, 1024)
 MAX_REQUEST_BYTES = (1024, 1048576)

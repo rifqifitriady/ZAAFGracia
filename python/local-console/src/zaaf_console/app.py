@@ -1,6 +1,6 @@
 """FastAPI application factory: auth and console APIs plus the built web console on one origin.
 
-Apply mode (U3) is on when `Settings.admin_socket` is set. Startup then, in this order:
+Apply mode is on when `Settings.admin_socket` is set. Startup then, in this order:
 1. takes the process-lifetime `flock` on STATE_DIR/apply.lock (a second console fails: `state_dir_in_use`);
 2. creates the one History, AuditLog and Applier for the state dir;
 3. reconciles a `started` audit record that a stopped console left open (before any request is served);
@@ -8,7 +8,7 @@ Apply mode (U3) is on when `Settings.admin_socket` is set. Startup then, in this
 5. uses the applied revision as the diff base; from then on the applier moves it (`on_applied`) whenever
    Apply, Rollback, Adopt or a reconcile makes other bytes the applied revision.
 
-Live traffic (U3c) reads `telemetry.metrics_address` from the configuration gatewayd runs, which is not
+Live traffic reads `telemetry.metrics_address` from the configuration gatewayd runs, which is not
 always the diff base: see `RunningConfig`.
 The hourly history recorder starts with the app and scrapes every 60 s; see `history.py`.
 """
@@ -65,12 +65,12 @@ class Settings:
     state_dir: Path
     port: int
     static_dir: Path | None
-    # Apply mode (U3): the socket of the gatewayd that serves `config_path`. None keeps U2 behaviour.
+    # Apply mode: the socket of the gatewayd that serves `config_path`. None keeps the read-only behaviour.
     admin_socket: Path | None = None
 
 
 class BaseHolder:
-    """The diff base: the --config file (U2), or the applied revision, which Apply, Rollback and Adopt move."""
+    """The diff base: the --config file, or the applied revision, which Apply, Rollback and Adopt move."""
 
     def __init__(self, document: dict[str, Any]) -> None:
         self._document = document
@@ -85,7 +85,7 @@ class BaseHolder:
 class RunningConfig:
     """The configuration gatewayd runs: the one live traffic reads `telemetry.metrics_address` from.
 
-    U2 mode: the --config document, which is what gatewayd serves. Apply mode: the document whose sha256 is the
+    Read-only mode: the --config document, which is what gatewayd serves. Apply mode: the document whose sha256 is the
     `config_sha256` of gatewayd's last `/v1/status` answer, found among the live file and the kept revisions.
     Not the diff base (`BaseHolder`): after an acknowledged restart-pending Apply that holds a metrics address
     gatewayd only listens on after its restart. `metrics_address` is restart-required, so the address only
@@ -306,7 +306,7 @@ def create_app(
         runner = gatewayd or GatewaydRunner(settings.gatewayd)
         base = settings.base
         holder = BaseHolder(base)  # Apply, Rollback, Adopt and reconcile move it through `on_applied`
-        running = RunningConfig(settings.base)  # U2: gatewayd serves the --config file
+        running = RunningConfig(settings.base)  # Read-only mode: gatewayd serves the --config file
         if lock_fd is not None:
             owned, lock_fd = lock_fd, None  # _apply_services owns it from here, then the applier
             running = RunningConfig()  # apply mode: known from gatewayd's status answers only

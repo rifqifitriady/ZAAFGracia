@@ -403,9 +403,10 @@ impl Lane<'_> {
             json!({ "code": nack.code() })
         };
         (self.events)(EventLevel::Warn, "credential_set_rejected", fields);
-        if nack == Nack::SetInvalid(TOO_MANY_KEY_SETS) {
+        if nack == Nack::SetInvalid(TOO_MANY_KEY_SETS) && self.registry.take_full_report() {
             // Every place is taken by a set in use or one whose tombstones
-            // still protect a revoked key. The count is all it says.
+            // still protect a revoked key. The count is all it says, and it
+            // says it once until a new id has found a place again.
             (self.events)(
                 EventLevel::Warn,
                 "credential_key_sets_full",
@@ -1271,8 +1272,8 @@ mod tests {
     }
 
     /// With every place taken by a set whose tombstones still protect a
-    /// revoked key, a new id is refused and the node says so once per
-    /// refusal, with a count and no id.
+    /// revoked key, a new id is refused and the node says so, with a count
+    /// and no id.
     #[test]
     fn a_registry_with_no_idle_place_refuses_and_warns() {
         use gateway_policy::registry::MAX_KEY_SETS;
@@ -1310,5 +1311,81 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    /// A stream that reconnects and sends the same refused set again does not
+    /// repeat the warning; the warning comes back once a new id has found a
+    /// place and the registry fills up again.
+    #[test]
+    fn the_full_registry_warning_is_written_once_per_occurrence() {
+        use gateway_policy::registry::MAX_KEY_SETS;
+        let registry = CredentialRegistry::new();
+        let (events, seen) = sink();
+        let lane = Lane {
+            node_id: "edge-1",
+            registry: &registry,
+            cache: None,
+            events: &events,
+        };
+        let far = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3_600;
+        for n in 0..MAX_KEY_SETS {
+            registry
+                .try_channel(&format!("kept-{n}"))
+                .unwrap()
+                .restore(Fence {
+                    epoch: 1,
+                    generation: 1,
+                    tombstones: BTreeMap::from([([3; 10], far)]),
+                    ..Fence::default()
+                });
+        }
+        let warnings = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("credential_key_sets_full"))
+                .count()
+        };
+        let rejected = || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("credential_set_rejected"))
+                .count()
+        };
+        for _ in 0..3 {
+            let answer = lane.on_set(&full_set(1), Instant::now());
+            assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
+        }
+        assert_eq!(warnings(), 1);
+        assert_eq!(rejected(), 3, "every refusal is still reported");
+        // One place becomes idle: the set takes it and the registry is full again.
+        registry
+            .try_channel("kept-0")
+            .unwrap()
+            .restore(Fence::default());
+        let answer = lane.on_set(&full_set(1), Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Ack as i32, "{answer:?}");
+        assert_eq!(warnings(), 1);
+        let mut other = full_set(1);
+        other.key_set_id = "other".into();
+        for _ in 0..2 {
+            let answer = lane.on_set(&other, Instant::now());
+            assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
+        }
+        assert_eq!(warnings(), 2, "a new occurrence warns again, once");
+        // A message for an id that already holds a place is not a new id
+        // finding a place, even when it is refused: it re-arms nothing.
+        let mut bad = full_set(2);
+        bad.content_sha256[0] ^= 1;
+        let answer = lane.on_set(&bad, Instant::now());
+        assert_eq!(answer.status, proto::ApplyStatus::Nack as i32);
+        let answer = lane.on_set(&other, Instant::now());
+        assert_eq!(answer.errors[0].message, TOO_MANY_KEY_SETS);
+        assert_eq!(warnings(), 2, "a refused retry does not re-arm the warning");
     }
 }

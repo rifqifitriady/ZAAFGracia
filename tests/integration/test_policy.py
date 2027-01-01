@@ -1,4 +1,4 @@
-"""End-to-end JWT and local rate-limit policies (V4, spec section 3)."""
+"""End-to-end JWT and local rate-limit policies."""
 
 from __future__ import annotations
 

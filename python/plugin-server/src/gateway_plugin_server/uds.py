@@ -1,4 +1,4 @@
-"""The plugin server's Unix socket: created private, verified, never stolen (C4 spec section 5.2)."""
+"""The plugin server's Unix socket: created private, verified, never stolen."""
 
 from __future__ import annotations
 

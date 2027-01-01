@@ -1,4 +1,4 @@
-"""FR-19 / C4 spec section 16: the latency profile of Python plugins, five scenarios.
+"""FR-19: the latency profile of Python plugins, five scenarios.
 
 Not part of CI. Needs the release binary (`cargo build --release --locked -p gatewayd`, or GATEWAYD_BIN), the
 packages in tests/integration/requirements.txt and the load generator `oha` on PATH. The gateway and the real plugin

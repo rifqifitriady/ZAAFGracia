@@ -1,4 +1,4 @@
-"""The control plane and the distributor ask the kernel not to dump their memory (E2 spec 9.4)."""
+"""The control plane and the distributor ask the kernel not to dump their memory."""
 
 from __future__ import annotations
 

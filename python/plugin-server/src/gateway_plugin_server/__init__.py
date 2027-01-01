@@ -1,2 +1,2 @@
-"""ZAAF Gracia plugin server. C4a ships only the generated wire contract (`proto/`); the server,
-loader, limits and the `gateway_plugin_sdk` package arrive with C4c."""
+"""ZAAF Gracia plugin server: the gRPC server, the plugin loader, the limits and the watchdog. The wire
+contract is generated (`proto/`)."""

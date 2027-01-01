@@ -1,4 +1,4 @@
-"""The peer's identity from its client certificate (C2 spec §3.2, §7.2). The TLS layer has already
+"""The peer's identity from its client certificate. The TLS layer has already
 checked the chain against `client_ca_file` and the validity window.
 
 The rule is gatewayd's `node_id_of` (crates/gateway-distribution/src/identity.rs): every URI SAN

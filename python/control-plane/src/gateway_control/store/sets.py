@@ -1,4 +1,4 @@
-"""`deployment_sets` (spec §5.1): created with their draft at version 0, never deleted in C1."""
+"""`deployment_sets` (spec §5.1): created with their draft at version 0, never deleted."""
 
 from __future__ import annotations
 

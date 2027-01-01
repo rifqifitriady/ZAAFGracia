@@ -1,4 +1,4 @@
-"""GET /api/runtime/traffic and /traffic/history: live rates (V7) and the hourly history for the load chart."""
+"""GET /api/runtime/traffic and /traffic/history: live rates and the hourly history for the load chart."""
 
 from __future__ import annotations
 

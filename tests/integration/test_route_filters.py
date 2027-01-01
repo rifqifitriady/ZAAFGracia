@@ -1,5 +1,5 @@
 """Route `filters`: URL rewrite, query, request and response header modifiers
-(E1b, spec sections 5 and 7, FR-29). The echo upstream reports the raw
+(FR-29). The echo upstream reports the raw
 request target and every header it received, and answers with a few headers
 of its own (`x-upstream`, two `x-multi-resp` lines, `server`)."""
 

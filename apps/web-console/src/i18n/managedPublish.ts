@@ -29,6 +29,17 @@ export const writeProblems: Record<string, string> = {
   deployment_set_exists: 'A deployment set with that name already exists.',
   step_up_required: 'This needs a recent sign-in. Sign in again, then repeat the action.',
   rollout_not_open: 'The rollout is not open any more. Another person may have changed it.',
+  admin_audience_reuse:
+    "A policy accepts the same issuer and audience as the control plane's own sign-in, so a token that signs an administrator in to the control plane would also be accepted by the routes that use that policy. Give the policy the audience of your own API, then publish a corrected draft.",
+  secret_unavailable:
+    'A secret this configuration refers to cannot be used: it does not exist, or every version of it that is not retired has been revoked. Publish a draft that refers to a current version of the secret or to another secret. A revision that uses a revoked version cannot be rolled back to.',
+  secret_kind_mismatch:
+    'A reference in this configuration names a secret of another kind than the reference needs, for example a private key where a certificate is expected. Point it at a secret of the right kind, then try again.',
+  secrets_too_large:
+    'The secrets this configuration refers to are more than the gateway can load at once (64 secrets or 3 MiB in all). Remove references to secrets that are not needed, or use smaller secrets.',
+  secret_busy: 'A secret this configuration refers to is being changed right now. Try again in a moment.',
+  credential_set_unknown:
+    'The configuration refers to a key set that does not exist in this deployment set, or that is of another kind than the policy needs. Create the key set or correct the reference, then try again.',
 };
 
 export const publishStrings = {

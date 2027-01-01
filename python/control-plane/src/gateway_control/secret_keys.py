@@ -1,4 +1,4 @@
-"""Envelope encryption for secret values (E2 spec 9.2): AES-256-GCM under a random data key per
+"""Envelope encryption for secret values: AES-256-GCM under a random data key per
 version, the data key AES-256-GCM-wrapped under a key-encryption key (KEK) from a file. Additional
 authenticated data binds a value to (set, secret id, version, kind) and a wrapped key to its KEK id,
 so a row copied under another identity does not open. Python cannot wipe memory: a plaintext lives as

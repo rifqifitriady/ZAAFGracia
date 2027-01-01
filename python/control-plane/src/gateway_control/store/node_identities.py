@@ -1,4 +1,4 @@
-"""`node_identities` (C2 spec §8): node id -> deployment set, managed through the Admin API.
+"""`node_identities`: node id -> deployment set, managed through the Admin API.
 INSERT and DELETE notify `gateway_control_registry` (trigger), so the distributor reacts at once."""
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ async def update(
 ) -> NodeIdentity | None:
     """With `set_id`, only a registration still in that set is updated (the caller's role was checked
     on it), so a delete and re-register in another set meanwhile gives None, not a foreign update.
-    `canary` None keeps the flag; it applies from the next rollout (C3 §4.2)."""
+    `canary` None keeps the flag; it applies from the next rollout."""
     cursor = await conn.execute(
         f"""UPDATE node_identities SET description = %s, canary = coalesce(%s, canary), updated_by = %s, updated_at = now()
             WHERE node_id = %s AND (%s::uuid IS NULL OR set_id = %s) RETURNING {_COLUMNS}""",

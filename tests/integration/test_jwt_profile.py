@@ -1,4 +1,4 @@
-"""End to end: the `rfc9068` token profile and `required_claims` of a `jwt` policy (E2 spec 6.2)."""
+"""End to end: the `rfc9068` token profile and `required_claims` of a `jwt` policy."""
 
 from __future__ import annotations
 

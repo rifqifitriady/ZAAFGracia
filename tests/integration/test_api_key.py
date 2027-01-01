@@ -1,5 +1,5 @@
 """End to end: a real `gatewayd --managed` checks API keys against the credential set it receives from the real
-control plane (E2 spec 5, 7 and 10). A key created through the Admin API opens a route, a request without a key or
+control plane. A key created through the Admin API opens a route, a request without a key or
 with a wrong one is refused with a challenge, a consumer without the scope is forbidden, the key never reaches the
 upstream, and a revoked key stops working on the node within a few seconds. Functional bounds only."""
 

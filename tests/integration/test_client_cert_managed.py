@@ -1,5 +1,5 @@
 """End to end: a real `gatewayd --managed` maps client certificates to consumers through a key set of kind
-`client_cert` that it receives from the real control plane (E2 spec 8.3, 5 and 10). A certificate registered
+`client_cert` that it receives from the real control plane. A certificate registered
 through the Admin API opens a route with no new revision, a revoked certificate or key is refused on a live
 keep-alive connection, and the audit trail names a certificate by its id, never by its value. Functional bounds
 only: the revocation latency is measured and printed (run with `-s`), not promised."""

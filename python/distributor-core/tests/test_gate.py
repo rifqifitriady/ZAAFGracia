@@ -1,5 +1,5 @@
 """The two options the Kubernetes controller needs and the control plane leaves off: the source gate
-(`SourceGate`, K1 spec §11.3) and the first heartbeat sent at once (§11.1)."""
+(`SourceGate`) and the first heartbeat sent at once (§11.1)."""
 
 from __future__ import annotations
 

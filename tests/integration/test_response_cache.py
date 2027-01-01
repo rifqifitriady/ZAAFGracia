@@ -599,7 +599,7 @@ def test_a_hit_still_needs_a_valid_token(start_gateway, up, port, jwks, trust, s
 def test_a_request_with_a_verified_identity_never_reads_or_fills_the_cache(
     start_gateway, up, port, jwks, trust, signing_key  # noqa: F811
 ):
-    """E2b1: a route that authenticates with JWT, forwards the identity headers and authorizes by scope. Every
+    """A route that authenticates with JWT, forwards the identity headers and authorizes by scope. Every
     request that carries a token is answered for that caller alone: nothing is stored for it, nothing is
     served from the cache, and the upstream sees the identity of this request only."""
     config = cache_config(port, up.address)

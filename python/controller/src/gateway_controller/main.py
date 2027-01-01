@@ -1,4 +1,4 @@
-"""`gateway-controller run --config FILE` and `gateway-controller check --config FILE` (K1 design 4.6).
+"""`gateway-controller run --config FILE` and `gateway-controller check --config FILE`.
 
 Exit codes mirror gatewayd and the control plane: 0 ok (`run`: after SIGTERM or SIGINT), 1 an
 internal task died (an informer, the elector, a worker or the resync: the process shuts down in

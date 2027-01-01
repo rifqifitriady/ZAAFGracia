@@ -882,7 +882,7 @@ export const strings = {
     clients: 'Clients',
     gatewayName: 'ZAAF Gracia',
     streams: { grpc: 'gRPC', websocket: 'WebSocket', sse: 'SSE' },
-    pipeline: { jwt: 'JWT', rateLimit: 'Rate limit', lua: 'Lua', python: 'Python' },
+    pipeline: { jwt: 'JWT', introspection: 'Introspection', apiKey: 'API key', clientCert: 'Client certificate', rateLimit: 'Rate limit', lua: 'Lua', python: 'Python' },
     pluginCount: (kind: string, count: number) => `${kind} ×${count}`,
     noPipeline: 'No policies',
     anyHost: 'Any host',

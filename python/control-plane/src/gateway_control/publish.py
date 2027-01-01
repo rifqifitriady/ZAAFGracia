@@ -3,10 +3,10 @@
 `PUT .../draft` is a compare-and-set on the draft version. `POST .../publish` runs in one
 transaction: lock the set row, check the generation (`If-Match`), the draft version, that the exact
 content passed `gatewayd check` with the running gatewayd version, that it differs from the current
-revision, then insert the revision, its rollout (C3 §4.2), its audit row and its outbox row (with
-NOTIFY) and commit. `rollout.mode = "immediate"` skips the canary and needs admin (C3 §7.2).
+revision, then insert the revision, its rollout, its audit row and its outbox row (with
+NOTIFY) and commit. `rollout.mode = "immediate"` skips the canary and needs admin.
 
-`POST .../rollback` (C3 §5) republishes an older revision's content as a new generation: re-validated
+`POST .../rollback` republishes an older revision's content as a new generation: re-validated
 with the running gatewayd, then committed as publish is, with an `immediate` rollout to every node.
 """
 
@@ -139,7 +139,7 @@ def unchanged(
     """True when a new revision would repeat the newest one: the same content, the same staleness limit
     AND the same secret pins. The limit and the pins are stored with the revision outside
     `content_sha256`, so a policy change alone, or a secret-only change, is a change a publish or
-    rollback may apply (C3 §7.2, E2 spec 9.3)."""
+    rollback may apply."""
     return (
         latest is not None
         and latest.content_sha256 == sha
@@ -216,7 +216,7 @@ async def write_pins(conn: Connection, entry: AuditEntry, set_id: UUID, generati
 
 
 def refuse_admin_audience_reuse(services: Services, document: bytes) -> None:
-    """422 `admin_audience_reuse` (E2 spec 6.1): one error per `jwt` or `introspection` policy that has the issuer
+    """422 `admin_audience_reuse`: one error per `jwt` or `introspection` policy that has the issuer
     and audience of the control plane's own sign-in, each with the pointer of the policy."""
     errors = reuse_errors(json.loads(document), services.settings.oidc)
     if errors:
@@ -243,7 +243,7 @@ async def publish(request: Request, access: SetAccess = Depends(set_access("publ
         if body.rollout is not None:
             entry.details["rollout_mode"] = requested_mode
         if requested_mode == "immediate" and not meets(access.role, "admin"):
-            raise forbidden("admin")  # skipping every canary is an admin's call (C3 §2.3 item 2)
+            raise forbidden("admin")  # skipping every canary is an admin's call
         async with services.db.connection() as conn, conn.transaction():
             # Explicit, so a server default of REPEATABLE READ or SERIALIZABLE cannot make the reads
             # below use a snapshot from before the set lock was granted.
@@ -312,7 +312,7 @@ async def _validation_for(
     services: Services, entry: AuditEntry, set_id: UUID, revision: revisions_store.Revision
 ) -> validations_store.Validation:
     """The validation of `revision`'s content with the running gatewayd: the stored row, or a new
-    check whose result is stored (C3 §5 step 2). An invalid result is audited `invalid` and refused."""
+    check whose result is stored. An invalid result is audited `invalid` and refused."""
     # validate.py imports this module (validation_json), so its names are imported here, not at the top.
     from gateway_control.validate import RUNNER_PROBLEMS, GatewaydError, ValidatorBusy, result_errors
 
@@ -428,7 +428,7 @@ async def rollback(request: Request, access: SetAccess = Depends(set_access("adm
 
 
 def rollout_details(generation: int, rollout: rollouts_store.Rollout, superseded: UUID | None) -> dict[str, Any]:
-    """Audit details of a publish or rollback committed with its rollout (C3 §7.4)."""
+    """Audit details of a publish or rollback committed with its rollout."""
     return {
         "generation": generation,
         "rollout_id": str(rollout.id),

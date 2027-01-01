@@ -1,4 +1,4 @@
-"""The plugin loader (C4 spec section 14)."""
+"""The plugin loader."""
 
 from __future__ import annotations
 

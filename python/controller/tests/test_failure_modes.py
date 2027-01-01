@@ -1,5 +1,5 @@
 """Reconcile of one Gateway against the fake API server, a real `gatewayd check`, the real ledger and the real core:
-the happy path and the rows of the design's failure-mode table that belong to the controller (K1 design 9.5 and 13)."""
+the happy path and the rows of the design's failure-mode table that belong to the controller."""
 
 from __future__ import annotations
 

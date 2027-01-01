@@ -1,4 +1,4 @@
-"""A strict, bounded parser for the Prometheus text format 0.0.4 that gatewayd's `/metrics` serves (V7).
+"""A strict, bounded parser for the Prometheus text format 0.0.4 that gatewayd's `/metrics` serves.
 
 Sample lines are read; `# HELP` and blank lines are skipped. `# TYPE name counter|histogram|summary` is
 remembered, and a negative value (or `-Inf`) for such a family (`name`, `name_total`, `name_bucket`,

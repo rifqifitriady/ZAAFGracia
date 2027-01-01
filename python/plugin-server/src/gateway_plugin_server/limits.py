@@ -1,4 +1,4 @@
-"""Server-side limits (C4 spec section 14): concurrency, message sizes and the per-call deadline."""
+"""Server-side limits: concurrency, message sizes and the per-call deadline."""
 
 from __future__ import annotations
 

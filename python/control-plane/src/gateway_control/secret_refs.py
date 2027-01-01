@@ -1,4 +1,4 @@
-"""The secret ids a configuration document references (E2 spec 9.1). One place decides what counts as a
+"""The secret ids a configuration document references. One place decides what counts as a
 reference, so the capability list, the publish pins and the distributor's bundle all agree. Never raises: a
 document of an unexpected shape references nothing (the node's own check stays the final authority)."""
 

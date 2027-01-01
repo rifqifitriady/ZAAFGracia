@@ -1,4 +1,4 @@
-"""Loads the plugins under `plugin_dir` once, at start (C4 spec section 14).
+"""Loads the plugins under `plugin_dir` once, at start.
 
 Each plugin is a directory `<plugin_dir>/<id>/` holding `manifest.json` and
 `plugin.py`. The code is trusted administrator code and runs in this process

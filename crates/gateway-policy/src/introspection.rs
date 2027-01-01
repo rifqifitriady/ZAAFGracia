@@ -208,35 +208,61 @@ pub enum Cached {
     Inactive,
 }
 
+/// The most memory the answers of one policy may hold, estimated from the
+/// stored identities (`Identity::retained_bytes`). It is fixed, not a setting:
+/// past it an answer is not cached, the same as in a cache that is full, so
+/// the policy asks the endpoint again. At the largest identities the
+/// validation allows (about 22 KiB) it holds about 2,900 entries; for typical
+/// ones (under 1 KiB) it never binds before `max_cache_entries` does at the
+/// default of 10,000.
+pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What an answer without an identity takes: the key, the stored answer and
+/// the table slot.
+const INACTIVE_ENTRY_BYTES: usize = 400;
+
+fn entry_bytes(answer: &Cached) -> usize {
+    match answer {
+        Cached::Active(identity) => identity.retained_bytes(),
+        Cached::Inactive => INACTIVE_ENTRY_BYTES,
+    }
+}
+
 #[derive(Debug)]
 struct Stored {
     answer: Cached,
     expires: Instant,
+    /// `entry_bytes(answer)`, kept so that removing the entry gives it back.
+    bytes: usize,
 }
 
 #[derive(Debug, Default)]
 struct CacheInner {
     map: HashMap<TokenHash, Stored>,
+    /// The sum of `bytes` of every entry.
+    bytes: usize,
     /// No entry expires before this instant (a lower bound, exact after a
     /// scan). A full cache is scanned only once it has passed, so a flood of
     /// new tokens against a full cache does not scan on every request.
     earliest: Option<Instant>,
 }
 
-/// Bounded answer cache. When it is full, only expired entries are evicted:
-/// an entry that is still valid is never dropped to make room, so a flood of
-/// distinct tokens cannot push out the answers of real callers; the new token
-/// is verified and not cached.
+/// Bounded answer cache, by entries and by estimated bytes. When it is full
+/// either way, only expired entries are evicted: an entry that is still valid
+/// is never dropped to make room, so a flood of distinct tokens cannot push
+/// out the answers of real callers; the new token is verified and not cached.
 #[derive(Debug)]
 struct TokenCache {
     max_entries: usize,
+    max_bytes: usize,
     inner: Mutex<CacheInner>,
 }
 
 impl TokenCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_bytes,
             inner: Mutex::new(CacheInner::default()),
         }
     }
@@ -250,7 +276,9 @@ impl TokenCache {
         match inner.map.get(hash) {
             Some(stored) if stored.expires > now => Some(stored.answer.clone()),
             Some(_) => {
-                inner.map.remove(hash);
+                if let Some(stored) = inner.map.remove(hash) {
+                    inner.bytes -= stored.bytes;
+                }
                 None
             }
             None => None,
@@ -259,19 +287,42 @@ impl TokenCache {
 
     /// Whether the answer was stored.
     fn put(&self, hash: TokenHash, answer: Cached, expires: Instant, now: Instant) -> bool {
+        let bytes = entry_bytes(&answer);
         let mut inner = self.lock();
-        if inner.map.len() >= self.max_entries && !inner.map.contains_key(&hash) {
+        if self.is_full(&inner, &hash, bytes) {
             if inner.earliest.is_none_or(|at| now >= at) {
                 inner.map.retain(|_, stored| stored.expires > now);
+                inner.bytes = inner.map.values().map(|s| s.bytes).sum();
                 inner.earliest = inner.map.values().map(|s| s.expires).min();
             }
-            if inner.map.len() >= self.max_entries {
+            if self.is_full(&inner, &hash, bytes) {
+                // An older answer for the same token must not outlive the refusal.
+                if let Some(stored) = inner.map.remove(&hash) {
+                    inner.bytes -= stored.bytes;
+                }
                 return false;
             }
         }
         inner.earliest = Some(inner.earliest.map_or(expires, |at| at.min(expires)));
-        inner.map.insert(hash, Stored { answer, expires });
+        let stored = Stored {
+            answer,
+            expires,
+            bytes,
+        };
+        if let Some(old) = inner.map.insert(hash, stored) {
+            inner.bytes -= old.bytes;
+        }
+        inner.bytes += bytes;
         true
+    }
+
+    /// Whether storing `bytes` for `hash` would pass the entry or the byte
+    /// bound. Replacing the entry of the same token takes its place.
+    fn is_full(&self, inner: &CacheInner, hash: &TokenHash, bytes: usize) -> bool {
+        let replaced = inner.map.get(hash).map(|stored| stored.bytes);
+        let entries = inner.map.len() + usize::from(replaced.is_none());
+        let held = inner.bytes - replaced.unwrap_or(0) + bytes;
+        entries > self.max_entries || held > self.max_bytes
     }
 
     fn len(&self) -> usize {
@@ -365,7 +416,7 @@ impl Introspection {
             policy_id: policy.id.clone(),
             rules: IdentityRules::for_introspection(policy.identity.as_ref())
                 .with_forward_credential(policy.forward_credential.unwrap_or(true)),
-            cache: TokenCache::new(settings.max_cache_entries),
+            cache: TokenCache::new(settings.max_cache_entries, MAX_CACHE_BYTES),
             in_flight: InFlight::new(settings.max_in_flight),
             misses: RateLimiter::per_minute(settings.miss_limit_per_ip),
             settings,
@@ -521,5 +572,118 @@ impl Introspection {
             identity,
             ttl: ttl.filter(|ttl| !ttl.is_zero()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::AuthMethod;
+
+    fn identity(scopes: usize) -> Identity {
+        Identity {
+            policy_id: "intro".into(),
+            method: AuthMethod::Introspection,
+            subject: "alice".into(),
+            consumer: None,
+            tenant: Arc::from("default"),
+            scopes: (0..scopes).map(|n| format!("{n:0>120}")).collect(),
+            roles: Arc::from(Vec::new()),
+            claims: Arc::from(Vec::new()),
+            credential_id: None,
+            forward: false,
+            forward_credential: true,
+        }
+    }
+
+    fn hash(n: u8) -> TokenHash {
+        TokenHash([n; 32])
+    }
+
+    #[test]
+    fn the_size_of_an_answer_follows_the_lengths_of_what_it_holds() {
+        let small = entry_bytes(&Cached::Active(identity(0)));
+        let big = entry_bytes(&Cached::Active(identity(10)));
+        assert_eq!(big - small, 10 * (24 + 120));
+        assert_eq!(entry_bytes(&Cached::Inactive), INACTIVE_ENTRY_BYTES);
+    }
+
+    #[test]
+    fn past_the_byte_budget_an_answer_is_not_cached_and_nothing_valid_is_dropped() {
+        let each = entry_bytes(&Cached::Active(identity(10)));
+        let cache = TokenCache::new(1000, 3 * each);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(60);
+        for n in 0..3 {
+            assert!(cache.put(hash(n), Cached::Active(identity(10)), until, start));
+        }
+        assert!(!cache.put(hash(9), Cached::Active(identity(10)), until, start));
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get(&hash(0), start).is_some());
+        assert!(cache.get(&hash(9), start).is_none());
+    }
+
+    #[test]
+    fn a_small_answer_still_fits_when_a_large_one_did_not() {
+        let big = entry_bytes(&Cached::Active(identity(10)));
+        let cache = TokenCache::new(1000, big + INACTIVE_ENTRY_BYTES + 10);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(60);
+        assert!(cache.put(hash(1), Cached::Active(identity(10)), until, start));
+        assert!(!cache.put(hash(2), Cached::Active(identity(10)), until, start));
+        assert!(cache.put(hash(3), Cached::Inactive, until, start));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn expired_answers_give_their_bytes_back_to_the_budget() {
+        let each = entry_bytes(&Cached::Active(identity(10)));
+        let cache = TokenCache::new(1000, 2 * each);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(10);
+        assert!(cache.put(hash(1), Cached::Active(identity(10)), until, start));
+        assert!(cache.put(hash(2), Cached::Active(identity(10)), until, start));
+        assert!(!cache.put(hash(3), Cached::Active(identity(10)), until, start));
+        // Read after its expiry, an entry is dropped and its bytes are free again.
+        let later = start + Duration::from_secs(11);
+        assert!(cache.get(&hash(1), later).is_none());
+        assert!(cache.put(
+            hash(3),
+            Cached::Active(identity(10)),
+            later + Duration::from_secs(10),
+            later
+        ));
+        // A scan for room at the byte bound drops the other expired entry too.
+        assert!(cache.put(
+            hash(4),
+            Cached::Active(identity(10)),
+            later + Duration::from_secs(10),
+            later
+        ));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn a_replaced_answer_takes_the_place_of_the_old_one_in_the_budget() {
+        let each = entry_bytes(&Cached::Active(identity(10)));
+        let cache = TokenCache::new(1000, each);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(60);
+        assert!(cache.put(hash(1), Cached::Active(identity(10)), until, start));
+        assert!(cache.put(hash(1), Cached::Active(identity(10)), until, start));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.lock().bytes, each);
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_fit_removes_the_old_answer() {
+        let small = entry_bytes(&Cached::Active(identity(1)));
+        let cache = TokenCache::new(1000, small + 10);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(60);
+        assert!(cache.put(hash(1), Cached::Active(identity(1)), until, start));
+        assert!(!cache.put(hash(1), Cached::Active(identity(10)), until, start));
+        assert!(cache.get(&hash(1), start).is_none());
+        assert_eq!(cache.lock().bytes, 0);
     }
 }

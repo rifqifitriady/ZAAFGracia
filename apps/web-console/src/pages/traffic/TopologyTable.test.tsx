@@ -168,6 +168,30 @@ describe('TopologyTable', () => {
     expect(within(wide).getByText('JWT')).toBeInTheDocument();
   });
 
+  it('names the API key, introspection and client certificate steps in the chips and their tooltips', () => {
+    const config = trafficFixture();
+    config.spec.policies.push(
+      { id: 'partner-key', kind: 'api_key', credential_set: 'partner-keys' },
+      { id: 'mtls', kind: 'client_cert', mappings: [{ san_dns: 'client.example.org', consumer: 'acme' }] },
+      {
+        id: 'opaque',
+        kind: 'introspection',
+        endpoint: 'https://idp.example.org/introspect',
+        issuer: 'https://idp.example.org/',
+        audience: 'orders',
+        client_auth: { type: 'bearer', token_ref: 'introspection-token' },
+      },
+    );
+    config.spec.routes.find((r) => r.id === 'orders')!.policy_ids = ['partner-key', 'mtls', 'opaque'];
+    show(config);
+    const orders = screen.getByRole('table').querySelector('tr[data-route="orders"]')! as HTMLElement;
+    // Four steps: the three authentication steps take the three chips and the Lua step folds into "+1".
+    expect(within(orders).getByTitle('Introspection: opaque')).toHaveTextContent('Introspection');
+    expect(within(orders).getByTitle('API key: partner-key')).toHaveTextContent('API key');
+    expect(within(orders).getByTitle('Client certificate: mtls')).toHaveTextContent('Client certificate');
+    expect(within(orders).getByText(': opaque')).toHaveClass('visually-hidden');
+  });
+
   it('says "No policies" for a route without a pipeline', () => {
     show();
     const legacy = screen.getByRole('table').querySelector('tr[data-route="legacy"]')!;

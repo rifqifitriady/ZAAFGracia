@@ -1,10 +1,10 @@
-"""Live traffic from gatewayd's `/metrics` (V7): a 5 s poller, a 15-minute ring buffer and rate maths.
+"""Live traffic from gatewayd's `/metrics`: a 5 s poller, a 15-minute ring buffer and rate maths.
 
 Every number comes from two real scrapes. Counter resets (a gateway restart) count the new value as the
 increase, like Prometheus `rate()`. Nothing is interpolated between scrapes and nothing is smoothed: a
 stretch without scrapes is a gap (`None` points, not counted in the window totals).
 
-V7 metric names used here (checked against `crates/gateway-telemetry/src/metrics.rs`):
+Metric names used here (checked against `crates/gateway-telemetry/src/metrics.rs`):
   gatewayd_requests_total{route,status_class,error}            counter
   gatewayd_request_duration_seconds_bucket{route,le}           histogram, 0.005 ... 30 s, +Inf
   gatewayd_upstream_response_seconds_bucket{backend,le}        histogram, 0.005 ... 30 s, +Inf
@@ -13,7 +13,7 @@ V7 metric names used here (checked against `crates/gateway-telemetry/src/metrics
 Backend ratios, from `gatewayd_upstream_responses_total`, `all` being every class in the window:
   ratio_4xx   = 4xx / all
   ratio_5xx   = 5xx / all     an HTTP 5xx the upstream sent; `error` is NOT folded in
-  ratio_error = error / all   upstream failures: V7's `error` class counts attempts that produced no response
+  ratio_error = error / all   upstream failures: the `error` class counts attempts that produced no response
                               (connect, TLS, timeout or protocol failure, or the total deadline)
 Each is `null` only when the backend had no responses in the window, and all three are in the backend's
 `series`. Every series (routes and backends) also carries `p95_capped`, a list aligned with `t`: `true` when
@@ -156,7 +156,7 @@ _Buckets = dict[float, float]
 
 @dataclass
 class _Reading:
-    """The four V7 families of one scrape, indexed for lookup."""
+    """The four metric families of one scrape, indexed for lookup."""
 
     requests: dict[str, dict[tuple[str, str], float]]  # route -> (status_class, error) -> count
     route_buckets: dict[str, _Buckets]  # route -> le -> cumulative count

@@ -303,7 +303,7 @@ class AuditLog:
 
     def find_outcome(self, operation_id: str) -> dict[str, Any] | None:
         """The record that closed `operation_id`: an apply/rollback `finished` record or an adopt's `single`
-        record. Refusals are never outcomes (a refused request runs again, U3-api-contract §1): `apply_refused`,
+        record. Refusals are never outcomes (a refused request runs again): `apply_refused`,
         `reauth_failed`, and a `finished` record with state `refused` (refused at write time, nothing written).
 
         An id without an outcome is answered from an index of the ids that have one, built once and kept up to

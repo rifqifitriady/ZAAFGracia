@@ -1,4 +1,4 @@
-"""Node-side checks of C2 (spec §5.4, §6) with a real `gatewayd --managed` and a fake control plane
+"""Node-side checks (spec §5.4, §6) with a real `gatewayd --managed` and a fake control plane
 that sends crafted snapshots, plus a fence through the real control plane."""
 
 from __future__ import annotations

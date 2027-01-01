@@ -1,4 +1,4 @@
-"""A node's side of `ConfigurationService.Connect` for distributor tests (C2 spec §11): the sync
+"""A node's side of `ConfigurationService.Connect` for distributor tests: the sync
 grpc API, mutual TLS with a certificate from the test CA, and queues so tests stay synchronous.
 `tests/integration/test_distribution.py` uses it too, as a node that lacks a capability."""
 
@@ -17,7 +17,7 @@ from gateway_distributor.proto.gateway.control.v1 import control_pb2 as pb
 from gateway_distributor.proto.gateway.control.v1 import control_pb2_grpc as rpc
 
 PAYLOAD_FORMAT = "gateway.example.org/v1alpha1+json"
-# The names gatewayd lists in /v1/status (apps/gatewayd/src/serve.rs CAPABILITIES, plus the managed-only one).
+# The names a managed gatewayd sends in Hello: apps/gatewayd/src/serve.rs CAPABILITIES plus MANAGED_ONLY_CAPABILITIES.
 GATEWAYD_CAPABILITIES = (
     "routing", "https_listeners", "upstream_tls", "streams", "jwt", "local_rate_limit",
     "lua_plugins", "reload", "metrics", "log_level", "total_deadline", "upstream_health", "managed",
@@ -26,6 +26,7 @@ GATEWAYD_CAPABILITIES = (
     "secret_bundle",
     "jwt_identity", "authorization",
     "credential_sets", "api_key",
+    "client_auth", "client_cert", "client_cert_sets", "kubernetes_source",
     "jwt_profile", "introspection",
 )
 

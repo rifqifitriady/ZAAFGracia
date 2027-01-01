@@ -1,6 +1,6 @@
 """A scripted stand-in for gatewayd's admin Unix socket, for tests.
 
-Modelled on the real V6 admin server (apps/gatewayd/src/admin.rs): reason phrases, `cache-control: no-store`,
+Modelled on the real admin server (apps/gatewayd/src/admin.rs): reason phrases, `cache-control: no-store`,
 the problem+json body shape, 404/405 routing, a refused request body (400 `body_not_allowed`) and the
 connection limit (503 `busy`, written without reading the request).
 """

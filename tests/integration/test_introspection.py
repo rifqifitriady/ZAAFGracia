@@ -1,4 +1,4 @@
-"""End to end: opaque bearer tokens are checked against a local HTTPS introspection endpoint (E2 spec 6.3).
+"""End to end: opaque bearer tokens are checked against a local HTTPS introspection endpoint.
 
 A real control plane, a real `gatewayd --managed` and `introspection_server.py`. Introspection is managed only
 (the client secret is a secret reference), so a standalone node refuses it. The tests cover: active, inactive,
@@ -309,6 +309,10 @@ def test_the_total_deadline_of_the_route_ends_the_wait_for_the_endpoint(gateway:
     assert response.status_code == 504 and response.json()["code"] == "deadline_exceeded"
     assert 0.9 <= elapsed < 2.5, "the wait ended with the route's total deadline, not with the policy's timeout"
     assert idp.calls == 1
+    # The request was cut before it was authenticated, so its access log line names no policy outcome.
+    wait_for(lambda: any(line.get("status") == 504 for line in gateway.node.lines()), 10, "the access log line of the cut request")
+    cut = [line for line in gateway.node.lines() if line.get("status") == 504]
+    assert len(cut) == 1 and "policy" in cut[0] and cut[0]["policy"] is None and cut[0]["deadline_exceeded"] is True
     assert gateway.get(None, "/open/x").status_code == 200
     # The cut request did not cancel the call: it ends, caches its answer, and the next
     # request for the token is answered from the cache without another call.

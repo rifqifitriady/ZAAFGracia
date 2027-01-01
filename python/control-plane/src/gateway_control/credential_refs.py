@@ -1,4 +1,4 @@
-"""The key sets a configuration document declares (`spec.credential_sets`, E2 spec 11.1) and the publish-time check
+"""The key sets a configuration document declares (`spec.credential_sets`) and the publish-time check
 that each exists in the deployment set with the kind it declares (`UNKNOWN_REFERENCE`). Never raises on the
 shape of a document: one of an unexpected shape declares nothing (the node's own check stays the last word)."""
 

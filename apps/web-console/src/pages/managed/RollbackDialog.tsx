@@ -235,7 +235,7 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
         {failed && (
           <>
             <OutcomeProblem outcome={failed} text={failedText} />
-            {failed.kind === 'refused' && failed.problem.code === 'revision_invalid' && failed.errors.length > 0 && (
+            {failed.kind === 'refused' && failed.errors.length > 0 && (
               <ul>
                 {failed.errors.map((error, index) => (
                   <li key={index}>

@@ -1,4 +1,4 @@
-"""Key set, consumer and credential endpoints (E2 spec 10.1, 4.4): one transaction per change, a key shown once, nothing secret stored."""
+"""Key set, consumer and credential endpoints: one transaction per change, a key shown once, nothing secret stored."""
 
 from __future__ import annotations
 

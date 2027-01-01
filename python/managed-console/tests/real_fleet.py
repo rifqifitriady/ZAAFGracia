@@ -1,5 +1,5 @@
 """Nodes for the console's real-stack tests: scripted gRPC nodes (the control plane's `FakeNode`) and one real
-`gatewayd serve --managed` process. A trimmed copy of what `tests/integration/control_plane.py` does for the C2 suites:
+`gatewayd serve --managed` process. A trimmed copy of what `tests/integration/control_plane.py` does for the distribution suites:
 that module imports pytest fixtures and a `pki` module that clashes with ours, so it is not imported here.
 
 One document has one listener port, so a document can feed at most one real node; the other nodes of a test are scripted.
@@ -36,7 +36,7 @@ def wait_for(condition: Callable[[], Any], timeout: float, what: str) -> Any:
 
 
 def register_node(stack: RealStack, node_id: str, set_id: str, *, canary: bool) -> None:
-    """Registers a node identity (global admin only, spec C1). A registered canary node is what makes a publish open a canary."""
+    """Registers a node identity (global admin only). A registered canary node is what makes a publish open a canary."""
     response = stack.call("POST", "/node-identities", "root", json={"node_id": node_id, "set_id": set_id, "canary": canary})
     assert response.status_code == 201, response.text
 

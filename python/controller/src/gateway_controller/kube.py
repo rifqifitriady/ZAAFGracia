@@ -1,4 +1,4 @@
-"""A thin asynchronous Kubernetes REST client (K1 design section 4.5).
+"""A thin asynchronous Kubernetes REST client.
 
 Only the verbs the controller needs exist: list with `limit` and `continue`, watch as a JSON-lines
 stream with bookmarks, get, update with a `resourceVersion` precondition, JSON merge patch and the

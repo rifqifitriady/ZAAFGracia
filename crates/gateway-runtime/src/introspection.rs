@@ -151,6 +151,12 @@ pub struct Client {
     flights: Mutex<Flights>,
     /// When `introspection_unavailable` was last written: one line per 10 s.
     last_event: Mutex<Option<Instant>>,
+    /// How many requests took the lead of a call, for the tests that check who does.
+    #[cfg(test)]
+    led: std::sync::atomic::AtomicUsize,
+    /// Every reason `unavailable` was told, before the once-per-window limit.
+    #[cfg(test)]
+    reported: Mutex<Vec<&'static str>>,
 }
 
 impl fmt::Debug for Client {
@@ -170,8 +176,10 @@ impl fmt::Debug for Client {
 /// - `abandon` hands them none, and each of them asks again (a call that was
 ///   never made);
 /// - dropped before either (the task panicked or was torn down with its
-///   runtime), it gives the miss charge back and hands every waiter the
-///   failure answer, so nobody waits for a call that will never end.
+///   runtime), it gives the miss charge back, unless `call` had settled it
+///   already (it clears the charge where it refunds or keeps it), and hands
+///   every waiter the failure answer, so nobody waits for a call that will
+///   never end.
 struct Flight {
     client: Arc<Client>,
     hash: gateway_policy::TokenHash,
@@ -203,6 +211,11 @@ impl Drop for Flight {
         if let Some((client_ip, at)) = self.charged {
             self.client.core.refund_miss(client_ip, at);
         }
+        // Dropped while the thread unwinds: the call panicked. Waiters see the plain
+        // failure answer; the event is what tells the operator why.
+        if std::thread::panicking() {
+            self.client.unavailable("panic");
+        }
         let sender = self.client.flights().remove(&self.hash);
         if let Some(sender) = sender {
             sender.send_replace(Some(Settled {
@@ -215,7 +228,8 @@ impl Drop for Flight {
 }
 
 enum Joined {
-    Leader(Flight, watch::Receiver<Option<Settled>>),
+    /// The flag says whether the lead was paid for already.
+    Leader(Flight, watch::Receiver<Option<Settled>>, bool),
     Follower(watch::Receiver<Option<Settled>>),
 }
 
@@ -235,6 +249,10 @@ impl Client {
             transport,
             flights: Mutex::new(HashMap::new()),
             last_event: Mutex::new(None),
+            #[cfg(test)]
+            led: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            reported: Mutex::new(Vec::new()),
         }
     }
 
@@ -252,14 +270,31 @@ impl Client {
         self.flights.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn join(self: &Arc<Self>, hash: gateway_policy::TokenHash) -> Joined {
+    /// Takes the lead of the call of `hash`, or joins the one in progress. With `pay`
+    /// (a request that asks again), the lead is paid for first, to the miss bucket of
+    /// that client: one that is over budget gets `Err` and takes nothing, so it does
+    /// not wake the others a second time. It pays only when there is no call to join.
+    /// The bucket lock is taken under the one of `flights`, and never the other way
+    /// round.
+    fn join(
+        self: &Arc<Self>,
+        hash: gateway_policy::TokenHash,
+        pay: Option<(Option<IpAddr>, Instant)>,
+    ) -> Result<Joined, u64> {
         let mut flights = self.flights();
         if let Some(sender) = flights.get(&hash) {
-            return Joined::Follower(sender.subscribe());
+            return Ok(Joined::Follower(sender.subscribe()));
+        }
+        if let Some((client_ip, at)) = pay
+            && let Admission::Limited { retry_after_secs } = self.core.charge_miss(client_ip, at)
+        {
+            return Err(retry_after_secs);
         }
         let (sender, receiver) = watch::channel(None);
         flights.insert(hash, sender);
-        Joined::Leader(
+        #[cfg(test)]
+        self.led.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Joined::Leader(
             Flight {
                 client: Arc::clone(self),
                 hash,
@@ -267,7 +302,8 @@ impl Client {
                 done: false,
             },
             receiver,
-        )
+            pay.is_some(),
+        ))
     }
 
     fn answer(&self, result: Shared, outcome: &'static str, call: Option<Duration>) -> Answer {
@@ -302,6 +338,11 @@ impl Client {
             }
         };
         let hash = self.core.hash(token);
+        // Set once a call this request waited for ended without an answer (its leader was
+        // over budget): the request asks again, and pays for the call it may then lead
+        // before it takes the lead, so that one that is over budget itself leaves at once
+        // and a request that can join a new call joins it for free.
+        let mut retrying = false;
         loop {
             match self.core.lookup(&hash, now.monotonic) {
                 Some(Cached::Active(identity)) => {
@@ -312,16 +353,24 @@ impl Client {
                 }
                 None => {}
             }
-            match self.join(hash) {
-                Joined::Follower(receiver) => match settled(receiver).await {
+            let pay = retrying.then_some((client_ip, now.monotonic));
+            match self.join(hash, pay) {
+                Err(retry_after_secs) => {
+                    return self.answer(
+                        Err(Rejection::IntrospectionLimited { retry_after_secs }),
+                        outcome::RATE_LIMITED,
+                        None,
+                    );
+                }
+                Ok(Joined::Follower(receiver)) => match settled(receiver).await {
                     Some(settled) => {
                         return self.answer(settled.result, outcome::COALESCED, None);
                     }
                     // The call was never made (its leader was over budget): ask again.
-                    None => continue,
+                    None => retrying = true,
                 },
-                Joined::Leader(flight, receiver) => {
-                    if let Err(refusal) = self.start(flight, hash, token, client_ip, now) {
+                Ok(Joined::Leader(flight, receiver, charged)) => {
+                    if let Err(refusal) = self.start(flight, hash, token, client_ip, now, charged) {
                         return *refusal;
                     }
                     return match settled(receiver).await {
@@ -337,10 +386,11 @@ impl Client {
         }
     }
 
-    /// Charges the call to the client's miss bucket, takes a place for it and
-    /// starts it as a task of its own. Only the request that leads a call is
-    /// charged: a request that shares a call in progress costs the endpoint
-    /// nothing. The refusal is the answer of the request, when no call is made.
+    /// Charges the call to the client's miss bucket (unless `charged`: the request
+    /// paid already), takes a place for it and starts it as a task of its own.
+    /// Only the request that leads a call is charged: a request that shares a call
+    /// in progress costs the endpoint nothing. The refusal is the answer of the
+    /// request, when no call is made.
     fn start(
         self: &Arc<Self>,
         mut flight: Flight,
@@ -348,12 +398,15 @@ impl Client {
         token: &str,
         client_ip: Option<IpAddr>,
         now: Now,
+        charged: bool,
     ) -> Result<(), Box<Answer>> {
         // A leader over budget drops its flight without an answer; its followers
         // (other clients, asking about the same token) wake and one of them leads a
-        // call of its own, charged to its own address.
-        if let Admission::Limited { retry_after_secs } =
-            self.core.charge_miss(client_ip, now.monotonic)
+        // call of its own, charged to its own address. A follower over budget itself
+        // answers 429 without taking the lead (see `authenticate`).
+        if !charged
+            && let Admission::Limited { retry_after_secs } =
+                self.core.charge_miss(client_ip, now.monotonic)
         {
             flight.abandon();
             return Err(Box::new(self.answer(
@@ -394,7 +447,7 @@ impl Client {
     /// waiting for it, stores what it learned and hands it to them.
     async fn call(
         self: Arc<Self>,
-        flight: Flight,
+        mut flight: Flight,
         permit: Permit,
         hash: gateway_policy::TokenHash,
         token: String,
@@ -421,6 +474,8 @@ impl Client {
                 // answer: the charge is given back, so that an outage moves the clients
                 // behind one address to 503 and never to 429.
                 self.core.refund_miss(client_ip, now.monotonic);
+                // Settled: a panic after this point must not give it back a second time.
+                flight.charged = None;
                 self.unavailable(reason);
                 (
                     Err(Rejection::IntrospectionUnavailable),
@@ -428,6 +483,9 @@ impl Client {
                 )
             }
             Ok(verdict) => {
+                // The endpoint answered: the charge is kept, and a panic after this point must
+                // not give it back. A panic while the body was read (above) still does.
+                flight.charged = None;
                 // The time to live was worked out from the start of the request, so the
                 // entry is anchored there too: it ends by `exp` however long the call took.
                 self.core.store(hash, &verdict, now.monotonic);
@@ -451,6 +509,11 @@ impl Client {
     /// an endpoint that is down cannot flood the event queue. Never carries
     /// the token, the endpoint URL or a credential.
     fn unavailable(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.reported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(reason);
         let mut last = self.last_event.lock().unwrap_or_else(|e| e.into_inner());
         if event_due(&mut last, Instant::now()) {
             emit_unavailable(self.core.policy_id(), reason);
@@ -869,6 +932,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiter_that_is_over_budget_itself_answers_429_without_taking_the_lead() {
+        // The leader of "same" is over budget and drops the flight without an answer. Six
+        // requests from the same address wait for it, with an empty bucket of their own,
+        // and one request from another address. Only the other address leads the call.
+        let fake = Fake::new(|_| Reply::Body(active_body()));
+        let client = client(json!({"miss_limit_per_ip": 1}), fake.clone());
+        assert_eq!(ask(&client, "burn", 9).await.outcome, outcome::ACTIVE);
+        let hash = client.core.hash("same");
+        let Ok(Joined::Leader(flight, _receiver, _)) = client.join(hash, None) else {
+            panic!("the first request leads");
+        };
+        let mut limited = Vec::new();
+        for _ in 0..6 {
+            let client = Arc::clone(&client);
+            limited.push(tokio::spawn(async move { ask(&client, "same", 9).await }));
+        }
+        let other = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { ask(&client, "same", 10).await })
+        };
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.calls(), 1, "nothing but the first call so far");
+        flight.abandon();
+        for task in limited {
+            let answer = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the request ends")
+                .unwrap();
+            // Over budget it is refused; once the other address leads a call it shares that
+            // call for nothing. Either way it never leads.
+            match answer.outcome {
+                outcome::RATE_LIMITED => assert!(matches!(
+                    answer.result,
+                    Err(Rejection::IntrospectionLimited { .. })
+                )),
+                outcome::COALESCED => assert!(answer.result.is_ok()),
+                other => panic!("unexpected outcome {other}"),
+            }
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(5), other)
+            .await
+            .expect("the request ends")
+            .unwrap();
+        assert_eq!(answer.outcome, outcome::ACTIVE);
+        assert_eq!(fake.calls(), 2, "one call for \"burn\", one for \"same\"");
+        // The leader of "burn", the stand-in leader of "same" and the request of the other
+        // address: the six that were over budget never took the lead.
+        assert_eq!(client.led.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_that_can_share_the_new_call_of_its_own_address_is_not_refused() {
+        let fake = Fake::new(|_| Reply::Body(active_body()));
+        let client = client(json!({"miss_limit_per_ip": 1}), fake.clone());
+        let hash = client.core.hash("same");
+        let Ok(Joined::Leader(flight, _receiver, _)) = client.join(hash, None) else {
+            panic!("the first request leads");
+        };
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { ask(&client, "same", 9).await })
+            })
+            .collect();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        flight.abandon();
+        for waiter in waiters {
+            let answer = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("the request ends")
+                .unwrap();
+            assert!(answer.result.is_ok());
+        }
+        assert_eq!(fake.calls(), 1);
+        // Only the one that led the new call paid: the budget of one is spent.
+        assert_eq!(ask(&client, "next", 9).await.outcome, outcome::RATE_LIMITED);
+    }
+
+    #[tokio::test]
     async fn a_failed_call_gives_its_charge_back_so_an_outage_is_503_and_never_429() {
         let fake = Fake::new(|_| Reply::Fail(CallError::Connect));
         let client = client(json!({"miss_limit_per_ip": 2}), fake.clone());
@@ -1094,7 +1240,7 @@ mod tests {
         assert_eq!(fake.calls(), 1);
         assert_eq!(client.core.in_flight(), 1);
         gate.notify_one();
-        let answer = follower.await.unwrap();
+        let answer = within(follower).await.unwrap();
         assert!(answer.result.is_ok());
         assert_eq!(answer.outcome, outcome::COALESCED);
         assert_eq!(fake.calls(), 1);
@@ -1129,7 +1275,7 @@ mod tests {
         settle().await;
         assert_eq!(fake.calls(), 1);
         gate.notify_one();
-        let answer = follower.await.unwrap();
+        let answer = within(follower).await.unwrap();
         assert!(answer.result.is_ok());
         assert_eq!(answer.outcome, outcome::COALESCED);
         assert_eq!(fake.calls(), 1, "one call served both");
@@ -1167,7 +1313,10 @@ mod tests {
         assert_eq!(client.core.cache_len(), 0);
         // The charge of address 1 was given back (a budget of one): it can ask again.
         gate.notify_one();
-        assert_eq!(ask(&client, "other", 1).await.outcome, outcome::ACTIVE);
+        assert_eq!(
+            within(ask(&client, "other", 1)).await.outcome,
+            outcome::ACTIVE
+        );
     }
 
     #[tokio::test]
@@ -1190,7 +1339,13 @@ mod tests {
         assert_eq!(client.core.cache_len(), 0);
         // The charge was given back and the token is not stuck behind a dead call.
         gate.notify_one();
-        assert_eq!(ask(&client, "same", 1).await.outcome, outcome::ACTIVE);
+        assert_eq!(
+            within(ask(&client, "same", 1)).await.outcome,
+            outcome::ACTIVE
+        );
+        // The panic is told as an event reason, once per window like the others.
+        let reported = client.reported.lock().unwrap().clone();
+        assert_eq!(reported, vec!["panic"]);
     }
 
     /// A leader (address 1) and three followers of one token, all waiting for the one call.
@@ -1206,10 +1361,18 @@ mod tests {
         asks
     }
 
+    /// `future`, or a failure of the test when it does not end: a guard that stopped
+    /// sending would otherwise hang the suite.
+    async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .expect("the request ended")
+    }
+
     async fn assert_all_refused_as_unavailable(asks: Vec<tokio::task::JoinHandle<Answer>>) {
         let mut outcomes = Vec::new();
         for ask in asks {
-            let answer = ask.await.unwrap();
+            let answer = within(ask).await.unwrap();
             assert_eq!(answer.result, Err(Rejection::IntrospectionUnavailable));
             outcomes.push(answer.outcome);
         }

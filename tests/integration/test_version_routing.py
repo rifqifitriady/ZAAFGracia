@@ -1,4 +1,4 @@
-"""API version routing with the shipped example (E1b, spec section 6): the
+"""API version routing with the shipped example: the
 path-prefix versions rewrite to unversioned upstream paths, the header version
 wins over the path default, and a rewrite never re-routes."""
 

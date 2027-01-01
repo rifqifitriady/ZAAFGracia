@@ -1,4 +1,4 @@
-"""The process: start-up, readiness, watchdog pings, signals and exit codes (C4 spec sections 5.3 and 14)."""
+"""The process: start-up, readiness, watchdog pings, signals and exit codes."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""C3a end to end (C3 spec §16.1 without the readiness-endpoint assertions, §16.4 and the no-secrets
+"""End to end (spec §16.1 without the readiness-endpoint assertions, §16.4 and the no-secrets
 proof): the real Admin API and distributor against PostgreSQL 17, one real `gatewayd --managed` and
 fake nodes. One document has one listener port, so a test runs at most one real node on this host;
 fake nodes stand in for the others and answer as the test tells them.
@@ -354,7 +354,7 @@ def test_temporary_nacks_retry_and_restart_required_blocks_until_the_canary_rest
     restarted = fake_nodes("edge-c")  # the restarted canary applies it
     ack(restarted, "edge-c")
     wait_for(lambda: state(cp, set_id, second) == "promoted", 15, "canary, then promoted")
-    # The default now gets the listener change and NACKs it as in C2.
+    # The default now gets the listener change and NACKs it.
     wait_for(lambda: (cp.node(set_id, "edge-1")["last_result"] or {}).get("generation") == 2, 15, "the default's NACK")
     errors = cp.node(set_id, "edge-1")["last_result"]["errors"]
     assert [(e["code"], e["pointer"]) for e in errors] == [("RESTART_REQUIRED", "/spec/listeners/0/address")]
@@ -494,7 +494,7 @@ def test_a_rollback_reaches_every_node_at_once_and_no_secret_leaks(
 def test_default_nodes_are_unready_on_the_readiness_endpoint_until_promotion(
     cp: ControlPlane, start_node: Callable[..., ManagedNode], fake_nodes: Callable[..., FakeNode], echo: Any
 ) -> None:
-    """C3 spec §16.1, §10.7: first publish on a fresh set with a canary. A default node binds no
+    """First publish on a fresh set with a canary. A default node binds no
     traffic listener, and its admin socket and the plain-HTTP readiness endpoint (`health.address`)
     both answer 503 `no_snapshot`, while `/health/live` stays 200; after the promotion both turn
     ready and the listener serves."""

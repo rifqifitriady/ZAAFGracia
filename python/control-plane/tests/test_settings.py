@@ -253,7 +253,7 @@ def test_a_dsn_libpq_cannot_parse_is_a_config_error_that_does_not_echo_it(files:
     assert "s3cret" not in str(error.value)
 
 
-# --- C2: the distributor section -----------------------------------------------------------------
+# --- the distributor section -----------------------------------------------------------------
 
 
 def distributor(files: dict[str, Path], **overrides: Any) -> dict[str, Any]:
@@ -354,7 +354,7 @@ def test_the_distributor_files_must_be_usable_pem(files: dict[str, Path], tmp_pa
         checked(files, distributor(files, client_ca_file=str(junk)))
 
 
-# --- E2a: the secrets section --------------------------------------------------------------------
+# --- the secrets section --------------------------------------------------------------------
 
 
 def test_the_secrets_section_is_optional_and_parsing_never_opens_a_key_file(files: dict[str, Path]) -> None:

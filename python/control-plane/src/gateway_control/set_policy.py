@@ -1,4 +1,4 @@
-"""The deployment set's rollout policy (C3 spec §7.1): `GET` (viewer) and `PUT` (admin on the set,
+"""The deployment set's rollout policy: `GET` (viewer) and `PUT` (admin on the set,
 `If-Match` on the policy version) `/api/v1/deployment-sets/{id}/policy`.
 
 `canary_soak_seconds` (0-86,400) is how long the canary gate must hold before an automatic

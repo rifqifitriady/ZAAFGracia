@@ -1,4 +1,4 @@
-"""100 reloads at about 100 requests per second without errors (V6a, NFR-04)."""
+"""100 reloads at about 100 requests per second without errors (NFR-04)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import httpx
 from conftest import REPO, backend, make_config
 from jwks_server import JwksServer
 
-# Fixtures and helpers of the V4 policy tests and the V5 Lua tests (pytest
+# Fixtures and helpers of the policy tests and the Lua tests (pytest
 # finds a fixture imported into the module).
 from test_lua import upstream_headers, with_plugin  # noqa: F401
 from test_policy import (  # noqa: F401
@@ -221,7 +221,7 @@ def test_requests_pinned_to_retired_generations_finish_and_the_oldest_starts_dra
     wait_for(lambda: gw.admin("GET", "/v1/status")[1]["retained_generations"] == [], timeout=30)
 
 
-# V6b: state of unchanged definitions survives a reload; changed state resets
+# State of unchanged definitions survives a reload; changed state resets
 # and is reported as a `state_reset` event.
 
 def stderr_events(gw, event: str) -> list[dict]:
@@ -273,7 +273,7 @@ def test_an_unchanged_rate_limit_keeps_its_bucket_and_a_changed_one_starts_full(
 
 
 def test_a_changed_health_block_writes_one_state_reset_per_endpoint(start_gateway, echo, port):
-    """E3: an endpoint whose health key changed is reset, and its line names
+    """An endpoint whose health key changed is reset, and its line names
     the endpoint as written in `address`."""
     upstream = echo().address
 
@@ -320,7 +320,7 @@ def jwks_age(gw) -> float | None:
 
 
 def test_jwks_age_follows_a_carried_cache_and_the_registry_refresh(start_gateway, echo, port, jwks, trust, signing_key):
-    """V6b x V7: a carried cache keeps its `jwks_age_seconds` across a reload
+    """A carried cache keeps its `jwks_age_seconds` across a reload
     (no refetch, no reset to 0), and the process-wide refresher's next fetch
     of that cache resets the age, once per refresh period."""
     upstream = echo().address

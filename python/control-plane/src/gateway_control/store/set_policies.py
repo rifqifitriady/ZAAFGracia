@@ -1,4 +1,4 @@
-"""`set_policies` (C3 spec §6): one rollout policy per deployment set, created with the set (0003
+"""`set_policies`: one rollout policy per deployment set, created with the set (0003
 trigger), never deleted. `version` is the ETag of `GET/PUT .../policy`. A change takes effect at the
 next publish or rollback: the soak is copied onto the rollout and the limit onto the revision."""
 

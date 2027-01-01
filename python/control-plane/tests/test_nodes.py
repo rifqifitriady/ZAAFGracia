@@ -1,4 +1,4 @@
-"""Node registry, fence and the nodes view (C2 spec §9)."""
+"""Node registry, fence and the nodes view."""
 
 from __future__ import annotations
 
@@ -410,7 +410,7 @@ def test_nodes_paging_limits_and_unknown_sets(client: TestClient, database: str,
     assert client.get(f"/api/v1/deployment-sets/{payments}/nodes", headers=admin).json()["items"] == []
 
 
-# --- C3: canary flag and the rollout view (spec §7.1, §11) ---------------------------------------
+# --- canary flag and the rollout view (spec §7.1, §11) ---------------------------------------
 
 
 def test_the_canary_flag_on_a_registration(client: TestClient, database: str, payments: str, admin: dict[str, str], token_for: Headers) -> None:

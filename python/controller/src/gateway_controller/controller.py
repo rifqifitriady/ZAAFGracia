@@ -1,4 +1,4 @@
-"""Wiring: informers, the work queue, leader election, health and metrics (K1 design sections 5, 8, 9, 15).
+"""Wiring: informers, the work queue, leader election, health and metrics.
 
 Every replica runs the informers, so a new leader starts from warm stores. Only the leader runs workers
 and the resync. The handler a worker calls is a `Reconciler`; without a `service` the controller only

@@ -1,5 +1,5 @@
 """The controller and a real `gatewayd serve --managed` node: snapshot, ACK, status, an empty route table, a TLS certificate
-from a Secret and the source check (K1 design 5, 9, 12 and 17)."""
+from a Secret and the source check."""
 
 from __future__ import annotations
 

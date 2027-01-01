@@ -1,4 +1,4 @@
-"""The controller's config file (K1 design sections 4.6 and 9.3): JSON, read once at startup,
+"""The controller's config file: JSON, read once at startup,
 unknown keys rejected.
 
 Every error is a `ConfigError` whose message names the key, never the value. A key is added to the
@@ -176,7 +176,7 @@ class SecretSettings:
 
 @dataclass(frozen=True)
 class ValidatorSettings:
-    """The `gatewayd check` run that vets every document before it is sent (K1 design 4.4)."""
+    """The `gatewayd check` run that vets every document before it is sent."""
 
     binary: str = "gatewayd"  # a bare name is looked up on PATH
     timeout_seconds: int = 5

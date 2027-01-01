@@ -1,4 +1,4 @@
-"""Secret endpoints (E2 spec 9.2, 10.4): write-only, `admin` on the set, every action audited. A value is
+"""Secret endpoints: write-only, `admin` on the set, every action audited. A value is
 checked for form, sealed and stored; it is never returned, logged, put in an error or in the audit row."""
 
 from __future__ import annotations

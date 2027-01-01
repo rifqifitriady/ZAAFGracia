@@ -1,7 +1,7 @@
-"""`outbox` (spec §10): the transactional hand-off from publish (C1) to the distributor (C2).
+"""`outbox` (spec §10): the transactional hand-off from publish to the distributor.
 
 Write side: `insert` in the publish transaction, with `pg_notify('gateway_control_outbox', set_id)`,
-which PostgreSQL delivers only on commit. Read side (C2): `claim` inside the consumer's transaction
+which PostgreSQL delivers only on commit. Read side: `claim` inside the consumer's transaction
 (`FOR UPDATE SKIP LOCKED`, so two consumers never get the same row) and `mark_delivered`, which
 stamps every undelivered row of the set up to a generation (newest-full-snapshot delivery).
 At-least-once: the consumer keys its work by (set_id, generation) and is idempotent.
@@ -33,7 +33,7 @@ async def insert(conn: Connection, set_id: UUID, generation: int) -> None:
 
 async def claim(conn: Connection, limit: int, *, after: int = 0) -> list[OutboxItem]:
     """Undelivered rows with `id > after`, oldest first (`after` lets one pass step past rows it
-    could not deliver, C2)."""
+    could not deliver)."""
     cursor = await conn.execute(
         """SELECT id, set_id, generation, created_at FROM outbox WHERE delivered_at IS NULL AND id > %s
            ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED""",

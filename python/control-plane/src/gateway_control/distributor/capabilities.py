@@ -1,7 +1,7 @@
-"""`Snapshot.required_capabilities` derived from the document (C2 spec §7.4). The names match what
+"""`Snapshot.required_capabilities` derived from the document. The names match what
 `gatewayd` lists in `/v1/status`; the node's own check stays the final authority, so a document of
 an unexpected shape requires only `ALWAYS` and never raises. A revision with a staleness limit also
-requires `managed_staleness` (C3 §8), so a node that would ignore the limit is shown incompatible
+requires `managed_staleness`, so a node that would ignore the limit is shown incompatible
 instead of being sent it."""
 
 from __future__ import annotations
@@ -12,13 +12,13 @@ from gateway_control.secret_refs import referenced_secret_ids
 
 ALWAYS = ("routing", "managed")
 # Every name this module can require. Each is one gatewayd lists (checked end to end, the whole list in
-# tests/integration/test_distribution.py), `managed_staleness` (the node-side staleness limit, C3b) included.
+# tests/integration/test_distribution.py), `managed_staleness` (the node-side staleness limit) included.
 # A node that does not list it is shown incompatible for a revision that carries a limit. `python_plugins`
-# is listed by gatewayd since C4b, `response_cache` since E4a.
+# is listed by every gatewayd, and so is `response_cache`.
 NAMES = (
     *ALWAYS, "https_listeners", "upstream_tls", "jwt", "local_rate_limit", "lua_plugins", "upstream_health",
     "client_ip", "ip_access", "cors", "route_filters", "managed_staleness", "python_plugins",
-    "response_cache",  # Listed by every gatewayd since E4a.
+    "response_cache",  # Listed by every gatewayd.
     "secret_bundle",  # Listed by a managed gatewayd only; required when the document references a secret.
     "jwt_identity", "authorization",
     "client_auth", "client_cert",  # listed by every gatewayd that has the downstream client-certificate step.
@@ -28,7 +28,7 @@ NAMES = (
     "introspection",  # the `introspection` policy kind. Listed by a managed gatewayd only.
 )
 
-# The `jwt` policy fields a node without E2b1 rejects at parse time (it denies unknown fields).
+# The `jwt` policy fields a node without `jwt_identity` rejects at parse time (it denies unknown fields).
 JWT_IDENTITY_FIELDS = ("identity", "allow_any_authenticated", "forward_credential")
 # The `jwt` policy fields a node without `jwt_profile` rejects at parse time. `jwt_identity` is not enough: a node
 # that lists it but not `jwt_profile` still denies these two fields.
@@ -54,37 +54,37 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         required.append("jwt")
     if "local_rate_limit" in kinds:
         required.append("local_rate_limit")
-    # C4a: an entry is Python only with `kind: "python"`; any other object is Lua, as before the field existed.
+    # An entry is Python only with `kind: "python"`; any other object is Lua, as before the field existed.
     plugins = _objects(spec.get("plugins"))
     if any(plugin.get("kind") != "python" for plugin in plugins):
         required.append("lua_plugins")
-    # A node without E3 does not know the field: shown as incompatible rather than NACKed.
+    # A node without `upstream_health` does not know the field: shown as incompatible rather than NACKed.
     if any(isinstance(b.get("health"), dict) for b in _objects(spec.get("backends"))):
         required.append("upstream_health")
-    # E1a fields: a node without them would NACK the document at parse time, so it is shown incompatible.
+    # Edge policy fields: a node without them would NACK the document at parse time, so it is shown incompatible.
     if any(isinstance(listener.get("client_ip"), dict) for listener in _objects(spec.get("listeners"))):
         required.append("client_ip")
     if "ip_access" in kinds:
         required.append("ip_access")
     if "cors" in kinds:
         required.append("cors")
-    # E1b: a node without route filters rejects the `filters` key as unknown, even an empty list.
+    # A node without route filters rejects the `filters` key as unknown, even an empty list.
     if any(isinstance(route.get("filters"), list) for route in _objects(spec.get("routes"))):
         required.append("route_filters")
     if max_stale_seconds:
         required.append("managed_staleness")
-    # C4: Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
+    # Python entries and `plugin_servers` are fields an older node rejects at parse time, even an empty
     # list (as for `filters`), so a list is enough to require the name.
     if any(plugin.get("kind") == "python" for plugin in plugins) or isinstance(spec.get("plugin_servers"), list):
         required.append("python_plugins")
-    # E4: `response_cache_store` and the `response_cache` policy kind are fields an older node rejects at
+    # `response_cache_store` and the `response_cache` policy kind are fields an older node rejects at
     # parse time, so either one requires the name.
     if isinstance(spec.get("response_cache_store"), dict) or "response_cache" in kinds:
         required.append("response_cache")
     # A document that references a secret needs the node to take a bundle.
     if referenced_secret_ids(document):
         required.append("secret_bundle")
-    # E2b1: the identity fields of a `jwt` policy are unknown to an older node, which would NACK the document.
+    # The identity fields of a `jwt` policy are unknown to an older node, which would NACK the document.
     # The rate-limit key `consumer` is a value an older node does not know either.
     if any(
         (policy.get("kind") == "jwt" and any(field in policy for field in JWT_IDENTITY_FIELDS))
@@ -92,7 +92,7 @@ def required_capabilities(document: Any, *, max_stale_seconds: int | None = None
         for policy in _objects(spec.get("policies"))
     ):
         required.append("jwt_identity")
-    # E2b1: the `authorization` kind is unknown to an older node, which would NACK the document.
+    # The `authorization` kind is unknown to an older node, which would NACK the document.
     if "authorization" in kinds:
         required.append("authorization")
     # The listener block `client_auth` and the `client_cert` policy kind are unknown to an older node,

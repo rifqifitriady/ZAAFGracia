@@ -286,7 +286,7 @@ def publish(client: TestClient, headers: dict[str, str], set_id: str, generation
     )
 
 
-# --- C2: node identities, publishing without the API, the distributor --------------------------
+# --- node identities, publishing without the API, the distributor --------------------------
 
 
 def register_node(dsn: str, node_id: str, set_id: str, description: str | None = None) -> None:
@@ -298,7 +298,7 @@ def register_node(dsn: str, node_id: str, set_id: str, description: str | None =
 
 
 def add_rollout(conn: psycopg.Connection[Any], set_id: str, generation: int, *, cohort: tuple[str, ...] = (), soak_seconds: int = 300) -> str:
-    """The rollout C3's publish creates for `generation` (C3 spec §4.2): it supersedes the open one;
+    """The rollout a publish creates for `generation`: it supersedes the open one;
     with a `cohort` it is a canary in state `canary`, without one an immediate, promoted rollout.
     Returns its id."""
     conn.execute(

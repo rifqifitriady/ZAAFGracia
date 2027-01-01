@@ -1,4 +1,4 @@
-"""The `gatewayd check` run that vets each document before it is sent (K1 design 4.4, 13 and 17).
+"""The `gatewayd check` run that vets each document before it is sent.
 
 A copy of the control plane's runner, narrowed to what the controller needs (a copy per service by
 project convention, not an import): the bytes go to a private temp dir (0700) as a 0600 file, the
@@ -28,7 +28,7 @@ from typing import Any, Literal
 TIMEOUT_SECONDS = 5.0
 OUTPUT_CAP_BYTES = 1024 * 1024
 MAX_CONCURRENT_CHECKS = 4
-MAX_DOCUMENT_BYTES = 4 * 1024 * 1024  # the node's document cap (K1 design 13); a larger input is not run
+MAX_DOCUMENT_BYTES = 4 * 1024 * 1024  # the node's document cap; a larger input is not run
 DRAIN_SECONDS = 2.0  # how long a killed child's pipes are drained
 SLOT_WAIT_SECONDS = 2.0
 HARD_FAILURES = 3  # timeouts or oversized outputs in a row (of checks, or of `--version`) after which the program counts as not runnable

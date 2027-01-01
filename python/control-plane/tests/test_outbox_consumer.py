@@ -1,4 +1,4 @@
-"""The distributor's data path (C2 spec §7.2–§7.4, C3 spec §9): peer identity, required
+"""The distributor's data path: peer identity, required
 capabilities, plan building and the outbox consumer, against real PostgreSQL 17 without gRPC."""
 
 from __future__ import annotations
@@ -120,7 +120,7 @@ def test_client_certificate_sets_are_required_by_either_the_policy_field_or_the_
 
 
 def test_a_backend_health_block_requires_upstream_health() -> None:
-    """E3 merge note 6: a node without `upstream_health` is shown incompatible, never sent the document."""
+    """A node without `upstream_health` is shown incompatible, never sent the document."""
     with_health = {"spec": {"backends": [{"id": "a"}, {"id": "b", "health": {"active": {"path": "/healthz"}}}]}}
     assert capabilities.required_capabilities(with_health) == ["routing", "managed", "upstream_health"]
     for backends in ([{"id": "a"}], [{"id": "a", "health": None}], [{"id": "a", "health": "on"}]):
@@ -128,7 +128,7 @@ def test_a_backend_health_block_requires_upstream_health() -> None:
 
 
 def test_edge_fields_require_their_capabilities() -> None:
-    """E1a: a node without `client_ip`, `ip_access` or `cors` is shown incompatible, never sent the document."""
+    """A node without `client_ip`, `ip_access` or `cors` is shown incompatible, never sent the document."""
     client_ip = {"spec": {"listeners": [{"id": "l"}, {"id": "m", "client_ip": {"trusted_proxies": ["10.0.0.0/8"]}}]}}
     assert capabilities.required_capabilities(client_ip) == ["routing", "managed", "client_ip"]
     ip_access = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "ip_access", "allow": ["10.0.0.0/8"]}]}}
@@ -142,13 +142,13 @@ def test_edge_fields_require_their_capabilities() -> None:
 
 
 def test_route_filters_require_their_capability() -> None:
-    """E1b: a node without `route_filters` rejects the `filters` key as unknown, so it is shown incompatible."""
+    """A node without `route_filters` rejects the `filters` key as unknown, so it is shown incompatible."""
     one = {"spec": {"routes": [{"id": "a"}, {"id": "b", "filters": [{"type": "url_rewrite", "hostname": "x.internal"}]}]}}
     assert capabilities.required_capabilities(one) == ["routing", "managed", "route_filters"]
     # An empty list is still a key an old node would refuse.
     empty = {"spec": {"routes": [{"id": "a", "filters": []}]}}
     assert capabilities.required_capabilities(empty) == ["routing", "managed", "route_filters"]
-    # Every E1 capability together, in the order of `NAMES`.
+    # Every edge policy capability together, in the order of `NAMES`.
     every = {"spec": {"policies": [{"kind": "cors"}], "routes": [{"filters": []}]}}
     assert capabilities.required_capabilities(every) == ["routing", "managed", "cors", "route_filters"]
     for routes in ([{"id": "a"}], [{"id": "a", "filters": None}], [{"id": "a", "filters": "on"}], [{"filters": {}}], ["x"], "x"):
@@ -156,8 +156,8 @@ def test_route_filters_require_their_capability() -> None:
 
 
 def test_jwt_identity_fields_require_their_capability() -> None:
-    """E2b1: the `identity` block, `allow_any_authenticated` and `forward_credential` are unknown to a node
-    without E2b1, which would NACK the document at parse time; a plain `jwt` policy keeps requiring `jwt` only."""
+    """The `identity` block, `allow_any_authenticated` and `forward_credential` are unknown to a node
+    without the identity fields, which would NACK the document at parse time; a plain `jwt` policy keeps requiring `jwt` only."""
     base = ["routing", "managed", "jwt"]
     plain = {"spec": {"policies": [{"kind": "jwt"}]}}
     assert capabilities.required_capabilities(plain) == base
@@ -181,7 +181,7 @@ def test_jwt_identity_fields_require_their_capability() -> None:
 
 
 def test_the_authorization_kind_requires_its_capability() -> None:
-    """E2b1: a node without the `authorization` kind rejects the document at parse time."""
+    """A node without the `authorization` kind rejects the document at parse time."""
     document = {"spec": {"policies": [{"kind": "jwt"}, {"kind": "authorization"}]}}
     assert capabilities.required_capabilities(document) == ["routing", "managed", "jwt", "authorization"]
     both = {"spec": {"policies": [{"kind": "jwt", "identity": {}}, {"kind": "authorization"}]}}
@@ -191,7 +191,7 @@ def test_the_authorization_kind_requires_its_capability() -> None:
 
 
 def test_plugin_kinds_require_their_own_capability() -> None:
-    """C4a: a Python entry or a plugin server needs `python_plugins` and not `lua_plugins`; a node
+    """A Python entry or a plugin server needs `python_plugins` and not `lua_plugins`; a node
     without the name is shown incompatible, never sent a document it would NACK at parse time."""
     base = ["routing", "managed"]
     lua = {"spec": {"plugins": [{"id": "a"}]}}
@@ -224,7 +224,7 @@ def test_plugin_kinds_require_their_own_capability() -> None:
 
 
 def test_the_response_cache_requires_its_own_capability() -> None:
-    """E4a: the store object or a `response_cache` policy needs `response_cache`; a node without the name
+    """The store object or a `response_cache` policy needs `response_cache`; a node without the name
     is shown incompatible, never sent a document it would NACK at parse time."""
     base = ["routing", "managed"]
     assert capabilities.required_capabilities({"spec": {"response_cache_store": {}}}) == [*base, "response_cache"]

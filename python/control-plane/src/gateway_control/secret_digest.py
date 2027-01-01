@@ -1,4 +1,4 @@
-"""The digest that binds a secret bundle to a snapshot (E2 spec 9.3). The node recomputes it from the bundle
+"""The digest that binds a secret bundle to a snapshot. The node recomputes it from the bundle
 it received (`envelope::secrets_digest`); both must give the shared vector
 `contracts/config/test-vectors/secrets-sha256-v1.json`."""
 

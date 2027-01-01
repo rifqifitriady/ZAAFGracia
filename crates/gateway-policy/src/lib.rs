@@ -28,7 +28,7 @@ pub use identity::{
     is_consumer_id, is_slug,
 };
 pub use introspection::{
-    Bearer, Cached, InFlight, Introspection, MAX_RESPONSE_BYTES,
+    Bearer, Cached, InFlight, Introspection, MAX_CACHE_BYTES, MAX_RESPONSE_BYTES,
     MAX_TOKEN_BYTES as MAX_INTROSPECTION_TOKEN_BYTES, Permit, ResponseError,
     SKEW as INTROSPECTION_SKEW, Settings as IntrospectionSettings, TokenHash, TokenRefusal,
     Verdict, opaque_bearer,

@@ -1,4 +1,4 @@
-"""Rollback (C3 spec §5, §16.4): old content republished as a new generation, re-validated with the
+"""Rollback: old content republished as a new generation, re-validated with the
 running gatewayd, to every node at once; the draft untouched unless `reset_draft` is asked."""
 
 from __future__ import annotations

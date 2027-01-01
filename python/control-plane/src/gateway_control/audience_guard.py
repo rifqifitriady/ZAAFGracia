@@ -1,4 +1,4 @@
-"""`ADMIN_AUDIENCE_REUSE` (E2 spec 6.1): an API policy must not accept the tokens the control plane's own
+"""`ADMIN_AUDIENCE_REUSE`: an API policy must not accept the tokens the control plane's own
 admin sign-in accepts. The control plane refuses a publish in which a `jwt` or `introspection` policy has
 the same `issuer` and `audience` as its own `oidc` settings. It cannot prevent every misuse (an identity
 provider may issue one audience to both), but it removes the configuration where an admin token is

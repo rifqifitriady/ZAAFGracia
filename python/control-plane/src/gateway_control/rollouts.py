@@ -1,4 +1,4 @@
-"""Rollouts (C3 spec §4, §7): list and detail (viewer), forced promotion (admin) and manual halt
+"""Rollouts: list and detail (viewer), forced promotion (admin) and manual halt
 (publisher) of `/api/v1/deployment-sets/{id}/rollouts`.
 
 Promote and halt lock only the rollout row (`lock_timeout` 5 s, 503 `set_busy`), check `If-Match`

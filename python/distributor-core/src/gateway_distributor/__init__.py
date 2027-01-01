@@ -1,5 +1,5 @@
 """The distributor core: the `ConfigurationService.Connect` stream server. The control plane runs on
-it, and the Kubernetes controller will (K1 spec §4.3).
+it, and the Kubernetes controller will.
 
 It owns what a node stream is: mTLS identity from the client certificate, the `Hello` checks, one
 unacknowledged snapshot at a time, the temporary-NACK retry, heartbeats, idle and write deadlines,

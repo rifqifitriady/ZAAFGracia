@@ -1,4 +1,4 @@
-"""TLS Secrets: read by name, checked for shape only, held in memory (K1 design 10.6).
+"""TLS Secrets: read by name, checked for shape only, held in memory.
 
 Only the Secrets a set lists in `tls_secrets` are read, each by `get` from the Gateway's namespace,
 every `secrets.poll_seconds`. A Secret is `kubernetes.io/tls` with `tls.crt` and `tls.key`; the

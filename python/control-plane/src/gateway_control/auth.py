@@ -130,7 +130,7 @@ def _base64url_int(value: Any) -> int | None:
 
 
 def _rsa_problem(entry: dict[str, Any]) -> str | None:
-    """Why this RSA JWK is refused (the same rule as V4 `gateway-policy`: odd e in [65537, 2^64),
+    """Why this RSA JWK is refused (the same rule as `gateway-policy`: odd e in [65537, 2^64),
     odd n of 2048 to 8192 bits), or None."""
     n, e = _base64url_int(entry.get("n")), _base64url_int(entry.get("e"))
     if n is None or e is None:

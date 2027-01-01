@@ -1,4 +1,4 @@
-"""Reconcile of one Gateway (K1 design 9.5), and of a GatewayClass.
+"""Reconcile of one Gateway, and of a GatewayClass.
 
 Idempotent: every step reads the informer stores, never the API, except the ledger, the Secrets and the
 final status patch. The order of a Gateway is the design's:

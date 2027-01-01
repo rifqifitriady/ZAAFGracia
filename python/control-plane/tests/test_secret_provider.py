@@ -1,4 +1,4 @@
-"""Secrets in the snapshot the distributor sends (E2 spec 9.3, 9.6): the pinned values, the bundle
+"""Secrets in the snapshot the distributor sends: the pinned values, the bundle
 digest, and the hold-back of a node from a revoked version."""
 
 from __future__ import annotations

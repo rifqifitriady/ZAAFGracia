@@ -44,7 +44,7 @@ def test_check_reports_rust_errors_with_pointers(gatewayd_bin: Path, example: di
 
 
 def test_check_reports_a_protected_filter_header_at_its_pointer(gatewayd_bin: Path, example: dict) -> None:
-    """E1b: the Rust pointer into `filters` is what the console shows on the table row."""
+    """The Rust pointer into `filters` is what the console shows on the table row."""
     example["spec"]["routes"][0]["filters"] = [
         {"type": "request_header_modifier", "set": [{"name": "host", "value": "evil.example"}]}
     ]

@@ -1,6 +1,5 @@
 """The core must be installable in a process that has no database and no web framework: importing every
-module of it loads none of the host packages (K1 spec §4.3: the controller must not carry `psycopg`,
-`fastapi` or `PyJWT`)."""
+module of it loads none of the host packages."""
 
 from __future__ import annotations
 

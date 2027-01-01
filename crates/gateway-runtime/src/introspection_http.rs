@@ -19,7 +19,7 @@ use gateway_policy::MAX_RESPONSE_BYTES;
 use http::HeaderValue;
 use pingora::connectors::http::Connector;
 use pingora::http::RequestHeader;
-use pingora::protocols::ALPN;
+use pingora::protocols::{ALPN, Digest};
 use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Semaphore;
 
@@ -134,6 +134,13 @@ impl HttpsTransport {
                 _ => CallError::Connect,
             })
         })?;
+        // Pingora's client accepts TLS 1.0 and has no setting for a floor, so the version
+        // is checked here, before the request (and the credential in it) is written. The
+        // version is the connection's own: a session is never reused, so this is a new
+        // handshake each time.
+        if !connection_may_carry_the_credential(session.digest()) {
+            return Err(Failure::Connect(CallError::Tls));
+        }
         let io = |_| Failure::Final(CallError::Io);
         let body = form_body(token);
         let mut request =
@@ -196,6 +203,15 @@ impl HttpsTransport {
         }
         Ok(out)
     }
+}
+
+/// Whether the credential may be sent over the connection described by `digest`: it
+/// must have negotiated TLS 1.2 or 1.3 (as OpenSSL names them). A connection without
+/// a TLS digest, or with a version of another name, is refused.
+fn connection_may_carry_the_credential(digest: Option<&Digest>) -> bool {
+    digest
+        .and_then(|digest| digest.ssl_digest.as_ref())
+        .is_some_and(|tls| matches!(tls.version.as_ref(), "TLSv1.2" | "TLSv1.3"))
 }
 
 /// A failure that tries the next address, or one that ends the call.
@@ -548,10 +564,23 @@ mod tests {
         certificate: &openssl::x509::X509,
         ca: CaBundle,
     ) -> Endpoint {
+        serve_versions(reply, key, certificate, ca, |_| {})
+    }
+
+    /// `serve`, with `tune` applied to the acceptor before it is built (to limit the
+    /// protocol versions the endpoint speaks).
+    fn serve_versions(
+        reply: impl Fn() -> Vec<u8> + Send + Sync + 'static,
+        key: &openssl::pkey::PKey<openssl::pkey::Private>,
+        certificate: &openssl::x509::X509,
+        ca: CaBundle,
+        tune: impl FnOnce(&mut openssl::ssl::SslAcceptorBuilder),
+    ) -> Endpoint {
         use openssl::ssl::{SslAcceptor, SslMethod};
         use std::io::{Read, Write};
 
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        tune(&mut acceptor);
         acceptor.set_private_key(key).unwrap();
         acceptor.set_certificate(certificate).unwrap();
         let acceptor = Arc::new(acceptor.build());
@@ -814,5 +843,77 @@ mod tests {
         let refused = transport_trusting(&signed_by_other, Some(bundle), bearer());
         assert_eq!(refused.introspect("tok").await, Err(CallError::Tls));
         assert!(signed_by_other.seen.lock().unwrap().is_empty());
+    }
+
+    fn endpoint_speaking(min: openssl::ssl::SslVersion, max: openssl::ssl::SslVersion) -> Endpoint {
+        let key = new_key();
+        let certificate = certificate(&key, "localhost", None, false);
+        let bundle = Arc::new(vec![certificate.clone()].into_boxed_slice());
+        serve_versions(
+            || http_reply("200 OK", &["Content-Type: application/json"], b"{}"),
+            &key,
+            &certificate,
+            bundle,
+            |acceptor| {
+                acceptor.set_min_proto_version(Some(min)).unwrap();
+                acceptor.set_max_proto_version(Some(max)).unwrap();
+                acceptor.set_cipher_list("ALL:@SECLEVEL=0").unwrap();
+            },
+        )
+    }
+
+    fn digest_of(version: &'static str) -> Digest {
+        Digest {
+            ssl_digest: Some(Arc::new(pingora::protocols::tls::SslDigest::new(
+                "cipher",
+                version,
+                None,
+                None,
+                Vec::new(),
+            ))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_tls_1_2_and_1_3_may_carry_the_credential() {
+        for version in ["TLSv1.2", "TLSv1.3"] {
+            assert!(
+                connection_may_carry_the_credential(Some(&digest_of(version))),
+                "{version}"
+            );
+        }
+        for version in ["TLSv1", "TLSv1.1", "SSLv3", "DTLSv1", "", "unknown"] {
+            assert!(
+                !connection_may_carry_the_credential(Some(&digest_of(version))),
+                "{version}"
+            );
+        }
+        // No digest at all, and a digest of a connection without TLS, are refused.
+        assert!(!connection_may_carry_the_credential(None));
+        assert!(!connection_may_carry_the_credential(Some(
+            &Digest::default()
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_that_speaks_tls_1_2_is_accepted() {
+        use openssl::ssl::SslVersion;
+        let endpoint = endpoint_speaking(SslVersion::TLS1_2, SslVersion::TLS1_2);
+        let transport = transport_to(&endpoint, true, bearer());
+        assert_eq!(transport.introspect("tok").await.unwrap(), b"{}");
+    }
+
+    /// Pins the outcome (`Tls`, and nothing received by the endpoint) whichever layer
+    /// refuses. On a default build OpenSSL's security level refuses the handshake before
+    /// the version check runs, so the check itself is pinned by
+    /// `only_tls_1_2_and_1_3_may_carry_the_credential`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_endpoint_that_speaks_only_a_version_before_tls_1_2_gets_no_credential() {
+        use openssl::ssl::SslVersion;
+        let endpoint = endpoint_speaking(SslVersion::TLS1, SslVersion::TLS1_1);
+        let transport = transport_to(&endpoint, true, bearer());
+        assert_eq!(transport.introspect("tok").await, Err(CallError::Tls));
+        assert!(endpoint.seen.lock().unwrap().is_empty());
     }
 }
