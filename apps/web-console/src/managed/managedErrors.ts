@@ -1,7 +1,8 @@
 import { ApiError, BackendUnavailable, NoAnswer } from '../api/client';
 import { managedStrings } from '../i18n/managed';
 import { writeProblems } from '../i18n/managedPublish';
-import { cleanText } from './untrusted';
+import { isRecord } from './shape';
+import { cleanShort, cleanText } from './untrusted';
 
 const p = managedStrings.problems;
 
@@ -15,6 +16,22 @@ export interface ProblemView {
   /** Seconds the server asked to wait (Retry-After); null when it did not. */
   retryAfter: number | null;
 }
+
+/** One entry of a 422's `errors` list, cleaned and cut. */
+export interface ProblemItem {
+  code: string;
+  pointer: string;
+  message: string;
+}
+
+/** At most 50 entries of a server's `errors` list; anything that is not an object is skipped. */
+export const itemsOf = (value: unknown): ProblemItem[] =>
+  Array.isArray(value)
+    ? value
+        .filter(isRecord)
+        .slice(0, 50)
+        .map((entry) => ({ code: cleanShort(entry.code, 64), pointer: cleanShort(entry.pointer, 200), message: cleanShort(entry.message, 300) }))
+    : [];
 
 const requiredRoleOf = (body: Record<string, unknown>) =>
   typeof body.required_role === 'string' ? cleanText(body.required_role) : null;

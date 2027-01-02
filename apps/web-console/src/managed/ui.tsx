@@ -5,7 +5,7 @@ import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import buttons from '../ui/Button.module.css';
 import type { FleetState } from './fleet';
-import { describeProblem, type ProblemView } from './managedErrors';
+import { describeProblem, type ProblemItem, type ProblemView } from './managedErrors';
 import styles from './Managed.module.css';
 import { UntrustedText } from './untrusted';
 
@@ -110,6 +110,20 @@ export function ProblemCardBody({ problem }: { problem: ProblemView }) {
         )}
       </p>
     </>
+  );
+}
+
+/** The entries a 422 names, one line each: where (pointer), what (code) and the server's message, always as text. Nothing when there are none. */
+export function ProblemErrorList({ errors }: { errors: ProblemItem[] }) {
+  if (errors.length === 0) return null;
+  return (
+    <ul>
+      {errors.map((error, index) => (
+        <li key={index}>
+          <UntrustedText value={error.pointer} code /> <UntrustedText value={error.code} code /> <UntrustedText value={error.message} />
+        </li>
+      ))}
+    </ul>
   );
 }
 

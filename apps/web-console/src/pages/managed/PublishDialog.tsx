@@ -13,7 +13,7 @@ import { stepUpFresh } from '../../managed/stepUp';
 import { useRecheckWait } from '../../managed/useRecheckWait';
 import { typedMatches } from '../../managed/TypedConfirm';
 import type { PublishedRevision } from '../../managed/types';
-import { ProblemCardBody } from '../../managed/ui';
+import { ProblemCardBody, ProblemErrorList } from '../../managed/ui';
 import { publishEffect, type ReviewSnapshot } from '../../managed/useReviewData';
 import { Button } from '../../ui/Button';
 import dialog from '../../ui/ConfirmDialog.module.css';
@@ -230,6 +230,7 @@ function Outcome({ outcome }: { outcome: Settled }) {
         <p>{outcome.kind === 'not_published' ? (idpDown ? t.notPublishedIdp : t.notPublished) : t.nothingPublished}</p>
         {outcome.kind === 'not_published' && outcome.problem.retryAfter !== null && outcome.problem.retryAfter > 0 && <p>{idpDown ? t.retryAfterIdp(outcome.problem.retryAfter) : t.retryAfter(outcome.problem.retryAfter)}</p>}
         <ProblemCardBody problem={outcome.problem} />
+        {outcome.kind === 'refused' && <ProblemErrorList errors={outcome.errors} />}
       </div>
       {outcome.kind === 'refused' && outcome.problem.code === 'step_up_required' && <StepUpPanel />}
     </>

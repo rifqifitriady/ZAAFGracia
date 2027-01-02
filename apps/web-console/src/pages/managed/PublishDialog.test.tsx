@@ -98,6 +98,52 @@ describe('PublishDialog', () => {
     expect(api.publish).not.toHaveBeenCalled();
   });
 
+  describe('the errors of a 422', () => {
+    const refuse = (code: string, errors?: unknown) => {
+      const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(422, code, 't', { code, ...(errors === undefined ? {} : { errors }) })) }, 'publisher');
+      mount(api);
+      return api;
+    };
+
+    it.each([
+      ['admin_audience_reuse', 'ADMIN_AUDIENCE_REUSE', '/spec/policies/2', 'use the API own audience'],
+      ['secret_unavailable', 'SECRET_UNAVAILABLE', '/spec/policies/3/secret', 'the secret is not stored'],
+      ['secret_kind_mismatch', 'SECRET_KIND_MISMATCH', '/spec/policies/4/secret', 'the secret is not a bearer token'],
+      ['credential_set_unknown', 'CREDENTIAL_SET_UNKNOWN', '/spec/routes/1/credentials', 'no such credential set'],
+    ])('lists the pointer, the code and the message of each entry of a %s refusal', async (code, entryCode, pointer, message) => {
+      refuse(code, [{ code: entryCode, pointer, message }, { code: 'OTHER', pointer: '/spec/other', message: 'another problem' }]);
+      await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('Nothing was published.');
+      expect(screen.getByText(pointer)).toBeVisible();
+      expect(screen.getByText(entryCode)).toBeVisible();
+      expect(screen.getByText(message)).toBeVisible();
+      expect(screen.getByText('/spec/other')).toBeVisible();
+      expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    });
+
+    it.each([
+      ['no errors at all', undefined],
+      ['an empty list', []],
+    ])('shows a 422 with %s as before, without a list', async (_name, errors) => {
+      refuse('request_invalid', errors);
+      await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('Nothing was published.');
+      expect(alert).toHaveTextContent('request_invalid');
+      expect(screen.queryByRole('list')).toBeNull();
+    });
+
+    it('shows the entries as text, never as HTML', async () => {
+      refuse('secret_unavailable', [{ code: 'SECRET_UNAVAILABLE', pointer: '/spec/<img src=x onerror=alert(1)>', message: '<b>bold</b> <script>alert(1)</script>' }]);
+      await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+      await screen.findByRole('alert');
+      expect(screen.getByText(/<b>bold<\/b>/)).toBeVisible();
+      expect(screen.getByText('/spec/<img src=x onerror=alert(1)>')).toBeVisible();
+      expect(document.querySelector('dialog img, [role="alertdialog"] img, [role="alertdialog"] b, [role="alertdialog"] script')).toBeNull();
+    });
+  });
+
   it('shows a refusal with the request id, says nothing was published, and offers a new review for a conflict', async () => {
     const api = fakeManagedApi({ publish: async () => Promise.reject(new ApiError(412, 'generation_conflict', 't', { code: 'generation_conflict', request_id: 'req-77' })) }, 'publisher');
     const { props } = mount(api);

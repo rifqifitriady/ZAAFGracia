@@ -1,5 +1,5 @@
 import type { ManagedApi } from './ManagedApi';
-import type { ProblemView } from './managedErrors';
+import type { ProblemItem, ProblemView } from './managedErrors';
 import { publishStrings } from '../i18n/managedPublish';
 import { classifyPublishFailure } from './publishFailure';
 import type { PublishedRevision, RevisionSummary, RolloutMode } from './types';
@@ -21,8 +21,8 @@ export interface PublishTarget {
 
 export type PublishOutcome =
   | { kind: 'published'; revision: PublishedRevision; recovered: boolean }
-  /** A 4xx: nothing was published. `next` is what the page should offer. */
-  | { kind: 'refused'; problem: ProblemView; next: 'review_again' | 'reload' | 'none' }
+  /** A 4xx: nothing was published. `next` is what the page should offer; `errors` is the list a 422 names, else empty. */
+  | { kind: 'refused'; problem: ProblemView; next: 'review_again' | 'reload' | 'none'; errors: ProblemItem[] }
   /** 503 `set_busy` or `validator_busy`: raised before any write, so trying again is safe, and only a person does it. */
   | { kind: 'not_published'; problem: ProblemView }
   /** No answer, and two reads of the revisions agree that no new generation exists. */
@@ -80,11 +80,11 @@ export async function publishDraft(
     });
     return { kind: 'published', revision, recovered: false };
   } catch (error) {
-    const { kind, problem } = classifyPublishFailure(error);
+    const { kind, problem, errors } = classifyPublishFailure(error);
     if (kind === 'not_published') return { kind: 'not_published', problem };
     if (kind === 'refused') {
       const next = REVIEW_AGAIN.includes(problem.code) ? 'review_again' : RELOAD.includes(problem.code) ? 'reload' : 'none';
-      return { kind: 'refused', problem, next };
+      return { kind: 'refused', problem, next, errors };
     }
     return reconcile(api, target, wait, problem);
   }

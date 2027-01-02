@@ -103,4 +103,37 @@ describe('classifyPublishFailure', () => {
     expect(problem.text).toBe(publishStrings.draftChangedAfterReview);
     expect(problem.text).not.toBe(writeProblems.version_conflict);
   });
+  describe('the errors of a refusal', () => {
+    const entries = [
+      { code: 'ADMIN_AUDIENCE_REUSE', pointer: '/spec/policies/2', message: 'use the API own audience' },
+      { code: 'SECRET_UNAVAILABLE', pointer: '/spec/policies/3/secret', message: 'no such secret' },
+    ];
+
+    it('keeps the entries a 422 names, with pointer, code and message', () => {
+      const { kind, errors } = classifyPublishFailure(api(422, 'admin_audience_reuse', { errors: entries }));
+      expect(kind).toBe('refused');
+      expect(errors).toEqual(entries);
+    });
+
+    it.each(['secret_unavailable', 'secret_kind_mismatch', 'credential_set_unknown'])('keeps the entries of a 422 %s', (code) => {
+      expect(classifyPublishFailure(api(422, code, { errors: entries })).errors).toHaveLength(2);
+    });
+
+    it('carries an empty list for a 422 without errors, with an empty list or with something that is not a list', () => {
+      expect(classifyPublishFailure(api(422, 'request_invalid')).errors).toEqual([]);
+      expect(classifyPublishFailure(api(422, 'request_invalid', { errors: [] })).errors).toEqual([]);
+      expect(classifyPublishFailure(api(422, 'request_invalid', { errors: 'nope' })).errors).toEqual([]);
+    });
+
+    it('skips entries that are not objects and keeps at most 50', () => {
+      const many = Array.from({ length: 60 }, (_v, i) => ({ code: 'C', pointer: `/p/${i}`, message: 'm' }));
+      expect(classifyPublishFailure(api(422, 'request_invalid', { errors: ['x', null, ...many] })).errors).toHaveLength(50);
+    });
+
+    it('carries no entries for an outcome that is not a refusal', () => {
+      expect(classifyPublishFailure(api(503, 'set_busy', { errors: entries })).errors).toEqual([]);
+      expect(classifyPublishFailure(api(500, 'internal', { errors: entries })).errors).toEqual([]);
+      expect(classifyPublishFailure(new Error('boom')).errors).toEqual([]);
+    });
+  });
 });
