@@ -14,8 +14,8 @@ import { StepUpPanel } from '../../managed/StepUpPanel';
 import { stepUpFresh } from '../../managed/stepUp';
 import { useRecheckWait } from '../../managed/useRecheckWait';
 import type { Revision } from '../../managed/types';
-import { cleanShort, UntrustedText } from '../../managed/untrusted';
-import { ProblemCardBody } from '../../managed/ui';
+import { cleanShort } from '../../managed/untrusted';
+import { ProblemCardBody, ProblemErrorList } from '../../managed/ui';
 import { Button } from '../../ui/Button';
 import styles from '../../managed/Managed.module.css';
 import { RollbackResultCard, type RollbackShown } from './RollbackResultCard';
@@ -235,15 +235,7 @@ export function RollbackAction({ generation, onRolledBack }: { generation: numbe
         {failed && (
           <>
             <OutcomeProblem outcome={failed} text={failedText} />
-            {failed.kind === 'refused' && failed.errors.length > 0 && (
-              <ul>
-                {failed.errors.map((error, index) => (
-                  <li key={index}>
-                    <UntrustedText value={error.pointer} code /> <UntrustedText value={error.code} code /> <UntrustedText value={error.message} />
-                  </li>
-                ))}
-              </ul>
-            )}
+            {failed.kind === 'refused' && <ProblemErrorList errors={failed.errors} />}
             {(failed.kind === 'cannot_tell' || failed.kind === 'not_applied') && (
               <Link to={revisionsTabPath} onClick={close}>
                 {t.openRevisions}

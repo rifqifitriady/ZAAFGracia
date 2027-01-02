@@ -1,9 +1,8 @@
 import { ApiError } from '../api/client';
 import { opsStrings } from '../i18n/managedOps';
 import type { ManagedApi } from './ManagedApi';
-import { describeProblem, type ProblemView } from './managedErrors';
+import { describeProblem, itemsOf, type ProblemItem, type ProblemView } from './managedErrors';
 import { RECHECK_DELAY_MS } from './publishFlow';
-import { isRecord } from './shape';
 import { cleanShort } from './untrusted';
 import type { RolloutDetail, RolloutPolicy, RollbackResult, RevisionSummary } from './types';
 
@@ -16,12 +15,6 @@ import type { RolloutDetail, RolloutPolicy, RollbackResult, RevisionSummary } fr
 /** `state` is the state a 409 `rollout_not_open` names (a short, cleaned value), else null. */
 export type Refused = { kind: 'refused'; problem: ProblemView; next: 'read_again' | 'step_up' | 'none'; state: string | null; errors: ProblemItem[] };
 
-/** One entry of a 422's `errors` list, cleaned and cut. */
-export interface ProblemItem {
-  code: string;
-  pointer: string;
-  message: string;
-}
 export type NotDone = { kind: 'not_done'; problem: ProblemView };
 
 export type Outcome<T> =
@@ -68,15 +61,6 @@ export function classifyWriteFailure(error: unknown): { kind: 'refused' | 'not_d
   }
   return { kind: 'unknown', problem: { ...problem, retryAfter: null }, next: 'none', state: null, errors: [] };
 }
-
-/** At most 50 entries of a server's `errors` list; anything that is not an object is skipped. */
-const itemsOf = (value: unknown): ProblemItem[] =>
-  Array.isArray(value)
-    ? value
-        .filter(isRecord)
-        .slice(0, 50)
-        .map((entry) => ({ code: cleanShort(entry.code, 64), pointer: cleanShort(entry.pointer, 200), message: cleanShort(entry.message, 300) }))
-    : [];
 
 const unknownText = (problem: ProblemView, text: string): ProblemView => ({ ...problem, text });
 
